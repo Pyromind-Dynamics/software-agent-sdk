@@ -16,6 +16,7 @@ from pyromind_common.platform.llm_gateways import (
     gateway_key,
     normalize_gateway_url,
     save_gateway_key,
+    validated_gateway_key,
 )
 from pyromind_common.sdk.utils.pydantic_secrets import is_redacted_secret
 from pyromind_runtime.domain.content import JsonObject
@@ -40,17 +41,19 @@ class ModelSelection(BaseModel):
     def normalize_url(cls, value: str) -> str:
         return normalize_gateway_url(value)
 
+    def connection_key(self, user_id: str) -> str:
+        if self.api_key is None:
+            return gateway_key(self.base_url, self.key_ref, user_id)
+        if self.key_ref or is_redacted_secret(self.api_key):
+            raise ValueError("密钥配置冲突")
+        return validated_gateway_key(self.api_key, user_id)
+
     def resolve(self, user_id: str) -> SessionModel:
         url = self.base_url
-        if self.api_key is not None and (
-            self.key_ref or is_redacted_secret(self.api_key)
-        ):
-            raise ValueError("密钥配置冲突")
+        key = self.connection_key(user_id)
         ref = self.key_ref
         if self.api_key is not None:
-            ref = save_gateway_key(url, user_id, self.api_key)
-        else:
-            gateway_key(url, ref, user_id)
+            ref = save_gateway_key(url, user_id, SecretStr(key))
         return SessionModel(
             model=self.model,
             base_url=url,

@@ -100,6 +100,16 @@ async def test_settings_only_affect_new_sessions_even_after_reattach(
                 ctx,
             )
             before = (root / "main/pi/session.json").read_bytes()
+            locked = f"{base}/main/model-settings"
+            expected = {
+                "model": "first-model",
+                "base_url": first,
+                "api_key_configured": True,
+            }
+            assert (await client.get(locked)).json() == expected
+            denied = await client.get(locked, headers={"x-pyromind-debug-user-id": "7"})
+            assert denied.status_code == 404
+            assert "first-model" not in denied.text
             response = await client.get(endpoint)
             token_plan = "https://token-plan-cn-east-1.pyromind-asia.cn/v1"
             assert token_plan in response.json()["gateways"]
@@ -184,6 +194,7 @@ async def test_settings_only_affect_new_sessions_even_after_reattach(
             assert (
                 replacement.status_code == 200 and "new-secret" not in replacement.text
             )
+            assert (await client.get(locked)).json() == expected
             if interrupt:
                 await runtime.submit_command(
                     "main", CancelCommand(command_id="pause"), ctx
@@ -224,6 +235,10 @@ async def test_settings_only_affect_new_sessions_even_after_reattach(
                 == "first-private"
             )
             (vault / f"{initial['key_ref']}.json").unlink()
+            assert (await client.get(locked)).json() == {
+                **expected,
+                "api_key_configured": False,
+            }
             with pytest.raises(ValueError):
                 _restored_model_configuration(json.loads(before))
     finally:
@@ -272,3 +287,85 @@ def test_model_change_only_requeues_failed_model_analysis():
         queued.model_copy(update={"status": "ready"}),
     ):
         assert state.for_model_revision("gpt") == state
+
+
+async def test_connection_probe_is_scoped_stateless_and_redacted(tmp_path, monkeypatch):
+    requests = []
+
+    async def handle(request):
+        payload = await request.json()
+        requests.append((request.headers.get("Authorization"), payload))
+        model = payload["model"]
+        if model == "redirect":
+            raise web.HTTPTemporaryRedirect(location="/v1/chat/completions")
+        if model == "broken":
+            return web.Response(text="not a model response")
+        if model == "denied":
+            return web.json_response({"error": "echo-secret"}, status=401)
+        return web.json_response(
+            {"choices": [{"message": {"role": "assistant", "content": "echo-secret"}}]}
+        )
+
+    gateway = web.Application()
+    gateway.router.add_post("/v1/chat/completions", handle)
+    root = tmp_path / "conversations"
+    runtime = ConversationRuntime(root, PiAdapter(root, terminal_backend="os-sandbox"))
+    api = _app(tmp_path, runtime)
+    api.include_router(create_product_router(ECHOMIND_PRODUCT_PROFILE))
+    path = "/api/v2/echomind/conversations/model-settings"
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("ECHOMIND_LLM_GATEWAYS_FILE", str(tmp_path / "gateways.json"))
+    (tmp_path / "gateways.json").write_text("{}")
+    try:
+        async with (
+            TestServer(gateway) as server,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=api),
+                base_url="http://test",
+                headers={"x-pyromind-debug-user-id": "42"},
+            ) as client,
+        ):
+            base = str(server.make_url("/v1"))
+            monkeypatch.setenv("LLM_BASE_URL", base)
+            monkeypatch.setenv("OPENAI_API_KEY", "preset")
+            draft = {"model": "test", "base_url": base}
+            manual = {**draft, "api_key": "echo-secret"}
+
+            async def check(selection, user="42"):
+                result = await client.post(
+                    path + "/test",
+                    json=selection,
+                    headers={"x-pyromind-debug-user-id": user},
+                )
+                assert result.status_code == 200
+                assert "echo-secret" not in result.text
+                assert result.json()["latency_ms"] >= 0
+                return result.json()
+
+            assert (await check(draft))["ok"]
+            assert (await check(manual))["ok"]
+            assert requests[0][0] == "Bearer preset"
+            assert requests[1][0] == "Bearer echo-secret"
+            assert requests[1][1] == {
+                "model": "test",
+                "messages": [{"role": "user", "content": "Reply OK."}],
+                "max_tokens": 16,
+                "stream": False,
+            }
+            assert not (tmp_path / "model-credentials").exists()
+            assert not list(root.glob("*/pi/session.json"))
+            for model in ("redirect", "broken", "denied"):
+                failure = await check({**manual, "model": model})
+                assert not failure["ok"]
+            assert "401" in failure["message"]
+            saved = (await client.put(path, json=manual)).json()
+            assert (await check(saved))["ok"]
+            assert requests[-1][0] == "Bearer echo-secret"
+            assert not (await check(saved, "7"))["ok"]
+            assert not (await check({**saved, "base_url": base + "/other"}))["ok"]
+            assert not (await check({**saved, "api_key": "conflict"}))["ok"]
+            monkeypatch.setenv("LLM_BASE_URL", "https://different.example/v1")
+            assert not (await check(manual))["ok"]
+            assert len(requests) == 6
+    finally:
+        await runtime.close()

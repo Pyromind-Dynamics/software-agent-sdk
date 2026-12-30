@@ -91,11 +91,16 @@ def _cipher(root: Path, *, create: bool = False) -> Cipher:
     return Cipher(secret)
 
 
-def save_gateway_key(url: str, user_id: str, api_key: SecretStr) -> str:
-    url = normalize_gateway_url(url)
+def validated_gateway_key(api_key: SecretStr, user_id: str) -> str:
     value = api_key.get_secret_value().strip()
     if not re.fullmatch(r"[!-~]{1,4096}", value) or not user_id:
         raise ValueError("密钥格式无效")
+    return value
+
+
+def save_gateway_key(url: str, user_id: str, api_key: SecretStr) -> str:
+    url = normalize_gateway_url(url)
+    value = validated_gateway_key(api_key, user_id)
     root = _vault()
     reference = uuid4().hex
     path = root / f"{reference}.json"
