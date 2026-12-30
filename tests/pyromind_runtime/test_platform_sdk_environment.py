@@ -1673,8 +1673,9 @@ async def test_follower_waits_then_uses_verified_scorer_without_agent(
     runner.assert_not_awaited()
 
 
+@pytest.mark.parametrize("provider_failure", [False, True])
 async def test_checkpoint_summary_waits_for_every_platform_eval_and_retry(
-    eval_session, watched_checkpoint, watch_request, monkeypatch
+    eval_session, watched_checkpoint, watch_request, monkeypatch, provider_failure
 ):
     adapter, session, ledger, exchange = eval_session
     watch, evidence, first = watched_checkpoint
@@ -1738,6 +1739,27 @@ async def test_checkpoint_summary_waits_for_every_platform_eval_and_retry(
     retry, _ = register_ready(ledger, retry_watch, second, directory=path)
     assert ledger.has_active_attempts(**scope)
     ledger.record(retry, completed(20, "eval"))
+    if provider_failure:
+        from pyromind_runtime.ports.harness import StageAnalysisModelError
+
+        runner.side_effect = StageAnalysisModelError(
+            "provider",
+            first_response_received=False,
+            deadline_ms=5000,
+            provider_status=400,
+        )
+        for revision in (None, "changed", "changed"):
+            session.config["model_revision"] = revision
+            await adapter._summarize_checkpoint_watch(
+                session, ledger, watch, storage, steps
+            )
+        assert runner.await_count == 2
+        assert ledger.summary(watch)["error"] == "provider"
+        storage.write.assert_not_called()
+        runner.reset_mock(side_effect=True)
+        session.config["model_revision"] = "restored"
+    await adapter._summarize_checkpoint_watch(session, ledger, watch, storage, steps)
+    session.config["model_revision"] = "after-success"
     await adapter._summarize_checkpoint_watch(session, ledger, watch, storage, steps)
     summary = ledger.summary(watch)
     assert summary and summary["selected_step"] == 10

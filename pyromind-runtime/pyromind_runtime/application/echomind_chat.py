@@ -35,7 +35,7 @@ from pyromind_runtime.domain.snapshot import (
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
 from pyromind_runtime.domain.versions import VersionToolRequest
 from pyromind_runtime.infrastructure.file_product_store import ProductStoreError
-from pyromind_runtime.ports.harness import SessionSpec
+from pyromind_runtime.ports.harness import SessionModelSource, SessionSpec
 
 
 if TYPE_CHECKING:
@@ -184,6 +184,11 @@ class EchoMindChat:
             manager.authorize(context.user_id, MANAGER_PROFILE)
             if self._runtime._store(chat_id).metadata_path.is_file():
                 return await self._runtime.get_snapshot(chat_id, context)
+            # Chat can be opened long after the manager was created.
+            # Never let a new browser preference replace its configuration.
+            adapter = self._runtime._adapter(manager.harness_id())
+            if isinstance(adapter, SessionModelSource):
+                model = adapter.session_model(manager_id).configuration()
             await self._runtime.create_conversation(
                 SessionSpec(
                     conversation_id=chat_id,

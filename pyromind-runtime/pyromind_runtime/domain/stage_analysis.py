@@ -66,3 +66,20 @@ class StageAnalysisJob(ContractModel):
     ) = None
     report_version_id: str | None = None
     result: StageAnalysisResult | None = None
+    model_revision: str | None = None
+
+    def for_model_revision(self, revision: str | None) -> "StageAnalysisJob":
+        if (
+            not revision
+            or self.status != "failed"
+            or self.failure_step != "model"
+            or self.model_revision == revision
+        ):
+            return self
+        return self.model_copy(
+            update={
+                "status": "queued",
+                "failure_step": None,
+                "model_revision": revision,
+            }
+        )

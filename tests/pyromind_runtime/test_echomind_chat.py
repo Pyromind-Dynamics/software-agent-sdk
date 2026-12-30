@@ -787,6 +787,8 @@ async def test_chat_handles_new_requirements_before_busy_main_turn_finishes(
         payload = await request.json()
         if (review := completion_review_response(payload)) is not None:
             return review
+        if any(t["function"]["name"] == ENQUEUE for t in payload.get("tools", [])):
+            return await chat_model(request)
         main_requests.append(payload)
         if not first_main_model.is_set():
             first_main_model.set()
@@ -813,7 +815,6 @@ async def test_chat_handles_new_requirements_before_busy_main_turn_finishes(
 
     models = web.Application()
     models.router.add_post("/main/chat/completions", main_model)
-    models.router.add_post("/chat/chat/completions", chat_model)
     api = _app(tmp_path, runtime)
     api.include_router(router)
 
