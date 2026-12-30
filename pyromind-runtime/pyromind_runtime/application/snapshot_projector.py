@@ -557,12 +557,15 @@ class SnapshotProjector:
             snapshot = self._append(snapshot, item)
         text = self._string(event.payload, "text", allow_empty=True)
         content = item.content
-        if content and isinstance(content[-1], TextContent):
+        if text and content and isinstance(content[-1], TextContent):
             merged = content[-1].model_copy(update={"text": content[-1].text + text})
             content = (*content[:-1], merged)
-        else:
+        elif text:
             content = (*content, TextContent(text=text))
         update: dict[str, object] = {"content": content}
+        reasoning_delta = self._optional_string(event.payload, "reasoning_delta")
+        if item.role == "assistant" and reasoning_delta:
+            update["reasoning"] = (item.reasoning or "") + reasoning_delta
         if isinstance(delta := event.payload.get("preparation_reply_delta"), str):
             update["preparation_reply"] = (item.preparation_reply or "") + delta
         if isinstance(project_delta := event.payload.get("project_reply_delta"), str):
@@ -599,6 +602,9 @@ class SnapshotProjector:
         command_id = event.payload.get("command_id")
         if isinstance(command_id, str):
             update["command_id"] = command_id
+        reasoning = self._optional_string(event.payload, "reasoning")
+        if item.role == "assistant" and reasoning is not None:
+            update["reasoning"] = reasoning or None
         if isinstance(reply := event.payload.get("preparation_reply"), str):
             update["preparation_reply"] = reply
         if "project_reply" in event.payload:

@@ -1475,6 +1475,19 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
             )
             project_answer = "Project evaluation is complete"
             first_chunk = "Project evaluation"
+            reasoning = "display block"
+            store.append(
+                ProductEvent(
+                    conversation_id=conversation_id,
+                    task_id="execution-task",
+                    type="message.delta",
+                    payload={
+                        "message_id": "display",
+                        "text": private,
+                        "reasoning_delta": reasoning,
+                    },
+                )
+            )
             store.append(
                 ProductEvent(
                     conversation_id=conversation_id,
@@ -1492,6 +1505,22 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
             assert partial.status_code == 200
             assert private not in partial.text
             assert first_chunk in partial.text
+            assert partial.json()["timeline"][-2]["reasoning"] == reasoning
+            assert partial.json()["timeline"][-2]["content"] == []
+            store.append(
+                ProductEvent(
+                    conversation_id=conversation_id,
+                    task_id="execution-task",
+                    type="message.completed",
+                    payload={
+                        "role": "assistant",
+                        "message_id": "display",
+                        "content": blocks,
+                        "preparation_reply": private,
+                        "reasoning": reasoning + "!",
+                    },
+                )
+            )
             store.append(
                 ProductEvent(
                     conversation_id=conversation_id,
@@ -1502,6 +1531,7 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
                         "message_id": "project-answer",
                         "content": blocks,
                         "project_reply": project_answer,
+                        "reasoning": reasoning,
                     },
                 )
             )
@@ -1543,8 +1573,11 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
             assert [m["content"] for m in messages] == [
                 [{"type": "text", "text": public_answer}],
                 [{"type": "text", "text": callback_answer}],
+                [],
                 [{"type": "text", "text": project_answer}],
             ]
+            assert messages[2]["reasoning"] == reasoning + "!"
+            assert messages[3]["reasoning"] == reasoning
             assert messages[1]["task_id"] == callback_id
             assert messages[1]["preparation_reply"] == callback_answer
             compact = await client.get(path, params={"compact_tools": True})
@@ -1554,6 +1587,7 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
             assert summary["output_deferred"] and not summary["output"]
             assert summary["details"] == {"task_id": "123"}
             assert private not in compact.text
+            assert reasoning + "!" in compact.text
             url = f"{profile.route_prefix}/{conversation_id}/operation"
             url += "?operation_id=operation"
             detail = await client.get(url)
@@ -1588,6 +1622,25 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
                     for frame in frames
                 )
                 assert any(project_answer in frame for frame in frames)
+                display_frames = [
+                    json.loads(frame.split("data: ")[1])["payload"]
+                    for frame in frames
+                    if '"message_id":"display"' in frame
+                ]
+                assert display_frames == [
+                    {
+                        "message_id": "display",
+                        "role": "assistant",
+                        "text": "",
+                        "reasoning_delta": reasoning,
+                    },
+                    {
+                        "message_id": "display",
+                        "role": "assistant",
+                        "content": [],
+                        "reasoning": reasoning + "!",
+                    },
+                ]
                 assert safe in frames[-1]
             finally:
                 await events.aclose()

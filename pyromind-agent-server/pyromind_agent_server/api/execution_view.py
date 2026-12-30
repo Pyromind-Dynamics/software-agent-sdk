@@ -145,11 +145,11 @@ def execution_snapshot(
             reply = item.project_reply or (
                 item.preparation_reply if not item.task_id or callback else None
             )
-            if not reply:
+            if not reply and not item.reasoning:
                 continue
             item = item.model_copy(
                 update={
-                    "content": (TextContent(text=reply),),
+                    "content": (TextContent(text=reply),) if reply else (),
                     "preparation_reply": item.preparation_reply if callback else None,
                 }
             )
@@ -165,6 +165,7 @@ def execution_snapshot(
             and previous.role == "assistant"
             and previous.status == item.status == "completed"
             and previous.content == item.content
+            and previous.reasoning == item.reasoning
         ):
             continue
         timeline.append(item)
@@ -181,72 +182,54 @@ def execution_snapshot(
     )
 
 
+def _visible_message(event: ProductEvent) -> JsonObject:
+    payload = event.payload
+    if _withdrawn_notice(payload.get("message_id")) or event.type == "message.started":
+        return {}
+    if payload.get("role", "assistant") != "assistant":
+        return {}
+
+    visible: JsonObject = {}
+    if event.type == "message.delta":
+        if isinstance(delta := payload.get("reasoning_delta"), str) and delta:
+            visible["reasoning_delta"] = delta
+            visible["text"] = ""
+        project_delta = payload.get("project_reply_delta")
+        preparation_delta = payload.get("preparation_reply_delta")
+        if isinstance(project_delta, str) and project_delta:
+            visible["text"] = visible["project_reply_delta"] = project_delta
+        elif not event.task_id and isinstance(preparation_delta, str):
+            visible["text"] = preparation_delta
+    else:
+        if isinstance(reasoning := payload.get("reasoning"), str):
+            visible["reasoning"] = reasoning
+        project = payload.get("project_reply")
+        preparation = payload.get("preparation_reply")
+        callback = _preparation_callback(event.task_id)
+        reply = None
+        if "project_reply" in payload and (project is None or isinstance(project, str)):
+            visible["project_reply"] = reply = project
+        elif (not event.task_id or callback) and isinstance(preparation, str):
+            reply = preparation
+            if callback:
+                visible["preparation_reply"] = reply
+        if visible or reply is not None:
+            visible["content"] = [{"type": "text", "text": reply}] if reply else []
+
+    if visible:
+        visible["message_id"] = payload["message_id"]
+        visible["role"] = "assistant"
+    return visible
+
+
 def execution_event(event: ProductEvent) -> ProductEvent:
     payload = event.payload
     if event.type == "message.delta" or (
         event.type in {"message.started", "message.completed"}
         and payload.get("role") != "user"
     ):
-        if _withdrawn_notice(payload.get("message_id")):
-            return event.model_copy(update={"payload": {}})
-        if (
-            event.type == "message.delta"
-            and isinstance(project_delta := payload.get("project_reply_delta"), str)
-            and project_delta
-        ):
-            return event.model_copy(
-                update={
-                    "payload": {
-                        "message_id": payload["message_id"],
-                        "role": "assistant",
-                        "text": project_delta,
-                        "project_reply_delta": project_delta,
-                    }
-                }
-            )
-        if (
-            event.type == "message.completed"
-            and payload.get("role") == "assistant"
-            and "project_reply" in payload
-        ):
-            reply = payload["project_reply"]
-            if reply is None or isinstance(reply, str):
-                return event.model_copy(
-                    update={
-                        "payload": {
-                            "message_id": payload["message_id"],
-                            "role": "assistant",
-                            "content": [{"type": "text", "text": reply}]
-                            if reply
-                            else [],
-                            "project_reply": reply,
-                        }
-                    }
-                )
-        callback = event.type == "message.completed" and _preparation_callback(
-            event.task_id
-        )
-        if not event.task_id or callback:
-            key = (
-                "preparation_reply_delta"
-                if event.type == "message.delta"
-                else "preparation_reply"
-            )
-            reply = payload.get(key)
-            if isinstance(reply, str) and event.type != "message.started":
-                visible: JsonObject = {
-                    "message_id": payload["message_id"],
-                    "role": "assistant",
-                }
-                if event.type == "message.delta":
-                    visible["text"] = reply
-                else:
-                    visible["content"] = [{"type": "text", "text": reply}]
-                    if callback:
-                        visible["preparation_reply"] = reply
-                return event.model_copy(update={"payload": visible})
-        # The view still advances through every event for SSE cursor continuity.
-        return event.model_copy(update={"payload": {}})
+        # Even a hidden message advances the SSE cursor.
+        return event.model_copy(update={"payload": _visible_message(event)})
     if event.type.startswith("operation.") and (
         "thought" in payload or "activity" in payload
     ):

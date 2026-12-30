@@ -161,6 +161,41 @@ test("only the opted-in public reply and publish-tool argument stream", () => {
   assert.deepEqual(tool("publish_echomind_update", "A🚀<think>private"), []);
 });
 
+test("assistant reasoning streams separately from replies and skips redacted and opaque blocks", () => {
+  for (const source of ["main", "platform", undefined] as const) {
+    const normalizer = new PiEventNormalizer("s", "run");
+    const emit = (event: unknown) => normalizer.translate(event as AgentSessionEvent, false, false, true, source);
+    const start = () => emit({ type: "message_start", message: { role: "assistant", content: [] } })[0]!.payload.message_id;
+    const blocks = [
+      { type: "thinking", thinking: "First part", thinkingSignature: "signature" },
+      { type: "thinking", thinking: "hidden", redacted: true, thinkingSignature: "encrypted" },
+      { type: "thinking", thinking: "", thinkingSignature: "opaque" },
+      { type: "text", text: "draft" },
+      { type: "thinking", thinking: "Second part" },
+      { type: "toolCall", id: "a", name: "read", arguments: {} },
+    ];
+    const delta = (contentIndex: number, delta: string) => emit({ type: "message_update", assistantMessageEvent: {
+      type: "thinking_delta", contentIndex, delta, partial: { role: "assistant", content: blocks },
+    } });
+    const finish = (content: unknown[]) => emit({ type: "message_end", message: {
+      role: "assistant", stopReason: "toolUse", content, usage: { input: 1, output: 1, cacheRead: 0, cost: { total: 0 } },
+    } })[0]!.payload;
+    const id = start();
+    assert.deepEqual(delta(0, "First")[0]!.payload, { message_id: id, text: "", reasoning_delta: "First" });
+    assert.equal(delta(0, " part")[0]!.payload.reasoning_delta, " part");
+    for (const index of [1, 2, 3, 5]) assert.deepEqual(delta(index, "hidden"), []);
+    assert.equal(delta(4, "Second part")[0]!.payload.reasoning_delta, "\n\nSecond part");
+    assert.deepEqual(finish(blocks), {
+      message_id: id, role: "assistant", content: [blocks[3]], reasoning: "First part\n\nSecond part",
+    });
+    start();
+    assert.equal(delta(0, "First")[0]!.payload.reasoning_delta, "First");
+    assert.equal(finish([blocks[1]]).reasoning, "");
+    start();
+    assert.equal("reasoning" in finish([blocks[1], blocks[2]]), false);
+  }
+});
+
 test("only a direct preparation turn exposes the Main answer", () => {
   for (const [preparation, taskId, expected] of [
     [true, undefined, "15"], [false, undefined, undefined], [true, "stage-task", undefined],

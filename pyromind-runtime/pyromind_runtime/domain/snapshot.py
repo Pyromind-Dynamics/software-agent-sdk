@@ -92,6 +92,7 @@ class TimelineMessage(TimelineEntry):
     )
     completed_seq: int | None = Field(default=None, ge=1)
     role: Literal["user", "assistant", "system"]
+    reasoning: str | None = Field(default=None, exclude_if=lambda value: value is None)
     content: tuple[ContentBlock, ...] = ()
     status: Literal["streaming", "completed", "failed"] = "streaming"
     run_id: str | None = None
@@ -99,6 +100,12 @@ class TimelineMessage(TimelineEntry):
     execution_notice: ExecutionNoticeLink | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+    @model_validator(mode="after")
+    def validate_reasoning_role(self):
+        if self.reasoning is not None and self.role != "assistant":
+            raise ValueError("Only assistant messages may include reasoning")
+        return self
 
 
 class TimelineOperation(TimelineEntry):

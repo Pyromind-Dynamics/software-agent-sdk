@@ -34,6 +34,7 @@ export class PiEventNormalizer {
   private publicHeader: string | null = "";
   private pendingTag = "";
   private streamedReply?: "preparation" | "project";
+  private reasoningBlock: number | undefined;
   private readonly publishedArguments = new Map<string, string>();
 
   translate(event: AgentSessionEvent, publicUpdates = false, preparation = false, projectDialogue = false, source?: "main" | "platform"): RunnerEvent[] {
@@ -69,7 +70,17 @@ export class PiEventNormalizer {
             message_id: `echomind-update:${this.runId}:${block.id}`, text, public_delta: text,
           })];
         }
-        if (update.type !== "text_delta" || !this.messageId || this.messageRole !== "assistant") return [];
+        if (!this.messageId || this.messageRole !== "assistant") return [];
+        if (update.type === "thinking_delta") {
+          const block = update.partial?.content?.[update.contentIndex];
+          if (!reasoningText(block) || typeof update.delta !== "string" || !update.delta) return [];
+          const separator = this.reasoningBlock !== undefined && this.reasoningBlock !== update.contentIndex ? "\n\n" : "";
+          this.reasoningBlock = update.contentIndex;
+          return [this.make("message.delta", {
+            message_id: this.messageId, text: "", reasoning_delta: separator + update.delta,
+          })];
+        }
+        if (update.type !== "text_delta") return [];
         const text = update.delta;
         const visible = publicUpdates || directReply || projectReply ? this.publicReplyDelta(text) : "";
         const payload: JsonObject = { message_id: this.messageId, text };
@@ -151,6 +162,7 @@ export class PiEventNormalizer {
     this.publicHeader = "";
     this.pendingTag = "";
     this.streamedReply = undefined;
+    this.reasoningBlock = undefined;
     this.publishedArguments.clear();
     this.messageId = randomUUID();
     this.messageRole = message.role;
@@ -181,14 +193,18 @@ export class PiEventNormalizer {
       const prose = marked ? body.replace(INLINE_CODE_SPAN, " ") : body;
       if ((marked || (!relayToolTurn && source !== "platform" && !callbackReply && !this.projectCallback)) && !REASONING_TAG.test(prose)) reply = body.trim();
     }
+    const reasoning = message.role === "assistant" && Array.isArray(message.content)
+      ? message.content.map(reasoningText).filter(Boolean).join("\n\n") : "";
     const events = [this.make("message.completed", {
       message_id: id, role: message.role, ...(this.commandId ? { command_id: this.commandId } : {}), content,
+      ...(reasoning || (message.role === "assistant" && this.reasoningBlock !== undefined) ? { reasoning } : {}),
       ...(relayToolTurn && reply ? { intermediate: true } : {}),
       ...((directReply || callbackReply) && (reply !== undefined || this.streamedReply === "preparation")
         ? { preparation_reply: reply ?? "" } : {}),
       ...(projectDialogue && message.role === "assistant" && (reply || this.streamedReply === "project")
         ? { project_reply: reply || null } : {}),
     })];
+    this.reasoningBlock = undefined;
     this.commandId = undefined;
     this.streamedReply = undefined;
     if (message.role === "assistant") {
@@ -230,6 +246,10 @@ function signedUrlIdentity(value: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function reasoningText(block: AssistantMessage["content"][number] | undefined): string {
+  return block?.type === "thinking" && !block.redacted && typeof block.thinking === "string" ? block.thinking : "";
 }
 
 function messageContent(message: UserMessage | AssistantMessage, restore: (text: string) => string = (text) => text): JsonValue[] {
