@@ -275,6 +275,7 @@ def register_ready(
     evidence: dict,
     *,
     directory: str,
+    recovered_model: str | None = None,
     preparation_failure: CheckpointPreparationFailure | None = None,
 ) -> tuple[str, str]:
     ready = CheckpointReady.model_validate(evidence)
@@ -295,6 +296,9 @@ def register_ready(
     model = PurePosixPath(ready.model_path)
     if not model.is_relative_to("/workspace") or ".." in model.parts:
         raise ValueError("Expected a deployable /workspace model")
+    if recovered_model and ready.model_path != recovered_model:
+        raise ValueError("Recovered model differs from the verified merge")
+    attempt = 2 if recovered_model else 1
     request = CheckpointEvalRequest.model_validate(
         dict(
             {key: value for key, value in watch["config"].items() if key != "managed"},
@@ -302,11 +306,12 @@ def register_ready(
             model_path=ready.model_path,
             kind="checkpoint",
             step=ready.step,
-            attempt=1,
+            attempt=attempt,
         )
     )
     return ledger.register(
         preparation_failure,
+        recovered_model=recovered_model,
         owner=watch["owner"],
         conversation=watch["conversation"],
         project=watch["project"],
@@ -316,7 +321,7 @@ def register_ready(
         checkpoint=ready.checkpoint,
         step=ready.step,
         kind="checkpoint",
-        attempt=1,
+        attempt=attempt,
         config=request.model_dump(exclude={"operation", "expected_cluster"}),
     )
 
@@ -447,6 +452,7 @@ def refresh_watch(
     prepare_adapter: Callable[[str, int], str | None] | None = None,
     steps: set[int] | None = None,
     read_ahead: dict[int, AdapterReads] | None = None,
+    recovered_steps: dict[int, str] | None = None,
 ) -> list[str]:
     directory = to_storage_api_path(watch["directory"])
     invalid = []
@@ -480,6 +486,14 @@ def refresh_watch(
                 raise value
             else:
                 evidence = value
+                # A pre-existing manifest cannot authorize a new binding on its own.
+                if recovered_steps and step in recovered_steps:
+                    if (
+                        not prepare_adapter
+                        or prepare_adapter(f"/workspace{path}", step)
+                        != recovered_steps[step]
+                    ):
+                        continue
             if producer is not None:
                 ready = CheckpointReady.model_validate(evidence)
                 if producer.kind == "full" and ready.model_path != ready.checkpoint:
@@ -496,10 +510,21 @@ def refresh_watch(
                 watch,
                 evidence,
                 directory=f"/workspace{path}",
+                recovered_model=(recovered_steps or {}).get(step),
             )
         except EvaluationStorageMissingError:
             continue
         except CheckpointMergeFailed as error:
+            if recovered_steps and step in recovered_steps:
+                ledger.mark_progress(
+                    watch,
+                    "merge",
+                    step,
+                    attempt=2,
+                    status="failed",
+                    reason="model_preparation",
+                )
+                continue
             _register_preparation_failure(
                 ledger,
                 watch,

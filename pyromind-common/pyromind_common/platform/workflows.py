@@ -10,14 +10,15 @@ import re
 import shlex
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator
+import time
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import get_ident
-from time import monotonic
-from typing import Any, Literal
+from time import monotonic, sleep
+from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -188,13 +189,15 @@ def _submission_rejection_message(error: PyroMindAPIError) -> str:
         r"already have (?P<used>[0-9]+)",
         message,
     )
-    if quota:
+    if quota and submission_capacity_reason(error) == "studio_quota":
         return (
             "Studio 工作流并发配额已满，本次未创建任务。"
             f"当前已占用 {quota['used']}/{quota['limit']} 个名额"
             "（运行中 Running 和排队中 Pending 均计入）。"
             "请等有空余名额后，使用原工作流重试。"
         )
+    if submission_capacity_reason(error) == "rate_limit":
+        return "Studio 提交频率受限，自动重试次数已用完。"
     return "Platform rejected the submission; inspect validation and permissions"
 
 
@@ -1036,7 +1039,139 @@ def studio_task_request(
     )
 
 
+def submission_capacity_reason(error: PyroMindAPIError) -> str | None:
+    """Recognize only explicit throttling without evidence of an accepted write."""
+    if error.status_code not in {400, 429}:
+        return None
+    body = error.response
+    # Both old and new endpoints can attach accepted IDs to an error.
+    pending = [body]
+    while pending:
+        part = pending.pop()
+        if not isinstance(part, dict):
+            continue
+        if part.get("success") is True or any(
+            part.get(key)
+            for key in ("task_id", "job_id", "run_id", "workflow_id", "id")
+        ):
+            return None
+        pending.extend(part.get(k) for k in ("data", "detail", "error", "details"))
+    if error.status_code == 429:
+        return "rate_limit"
+    _, message = payload_error_detail(body)
+    if message.casefold().startswith("instance quota exceeded: studio "):
+        return "studio_quota"
+    return None
+
+
+def _next_capacity_retry(
+    retries: int, *, relaunch: bool = False
+) -> tuple[int, float] | None:
+    """A new Run is more expensive than a rejected POST. Cap relaunches separately."""
+    if not 0 <= retries < (3 if relaunch else 12):
+        return None
+    delay = min(30 * 2**retries, 120)
+    return retries + 1, time.time() + delay
+
+
+def evaluation_capacity_rejected(receipt: dict) -> bool:
+    """A terminal quota rejection with no accepted Studio task is safe to retry."""
+    return (
+        receipt.get("phase") == "failed"
+        and str(receipt.get("task_status")).lower() == "error"
+        and receipt.get("live") is False
+        and not receipt.get("task_id")
+        and str(receipt.get("error", ""))
+        .lstrip()
+        .casefold()
+        .startswith("instance quota exceeded:")
+    )
+
+
+def deferred_run_submission(receipt: dict, attempt: int) -> dict | None:
+    """Handle a quota rejection reported after Eval already allocated a Run."""
+    if (
+        not evaluation_capacity_rejected(receipt)
+        or not receipt.get("run_id")
+        or receipt.get("workflow_id")
+        or not receipt.get("script_sha256")
+    ):
+        return None
+    retry = _next_capacity_retry(attempt - 1, relaunch=True)
+    if retry is None:
+        return None
+    return {
+        "phase": "waiting_submission",
+        "reason": "evaluation_capacity",
+        "submission_retry_at": retry[1],
+    }
+
+
+class SubmissionCapacityError(PyroMindAPIError):
+    """Sanitized rejection for persistent workers, without the raw SDK response."""
+
+    def __init__(self, error: PyroMindAPIError, reason: str, retries: int) -> None:
+        super().__init__(
+            reason, status_code=error.status_code, error_code=error.error_code
+        )
+        self.trace_id = error.trace_id
+        self.original_error = type(error).__name__
+        self.retry: dict | None = None
+        if schedule := _next_capacity_retry(retries):
+            self.retry = {
+                "reason": reason,
+                "status_code": error.status_code,
+                "retries": schedule[0],
+                "retry_at": schedule[1],
+            }
+
+
+# The terminal helper wheel also runs on Python 3.10.
+_Response = TypeVar("_Response")
+
+
+def submit_workflow_request(  # noqa: UP047
+    create: Callable[[], _Response], *, deferred_retries: int | None = None
+) -> _Response:
+    """Submit a single Studio task, Eval Job or Eval Run.
+
+    Passing the persisted retry count (initially zero) yields one attempt
+    and a durable retry decision instead of sleeping inside a worker.
+    """
+    delays = iter((5, 10, 20, 40))
+    while True:
+        try:
+            return create()
+        except PyroMindAPIError as error:
+            reason = submission_capacity_reason(error)
+            if not reason:
+                raise
+            if deferred_retries is not None:
+                raise SubmissionCapacityError(error, reason, deferred_retries) from None
+            delay = next(delays, None)
+            if delay is None:
+                raise
+            logging.getLogger(__name__).warning(
+                "Workflow submission rejected (%s), retrying in %ss", reason, delay
+            )
+        sleep(delay)
+
+
 def create_studio_task(
+    client: PyroMindAPIClient,
+    request: TrainingTaskCreateRequest,
+    *,
+    dsl: str | None = None,
+    deferred_retries: int | None = None,
+) -> TrainingTaskCreateResponse:
+    """Retry only the rejected task, keeping the original out_id."""
+    return submit_workflow_request(
+        lambda: _create_studio_task_once(client, request, dsl=dsl),
+        deferred_retries=deferred_retries,
+    )
+
+
+def _create_studio_task_once(
     client: PyroMindAPIClient,
     request: TrainingTaskCreateRequest,
     *,
@@ -1577,7 +1712,10 @@ def submit_workflow(
         ) from None
     except PyroMindAPIError as exc:
         if exc.status_code is not None and 400 <= exc.status_code < 500:
-            if claim_path and exc.status_code not in {408, 409, 429}:
+            if claim_path and (
+                exc.status_code not in {408, 409, 429}
+                or submission_capacity_reason(exc)
+            ):
                 claim_path.unlink(missing_ok=True)
             raise PyroMindAPIError(
                 _submission_rejection_message(exc),

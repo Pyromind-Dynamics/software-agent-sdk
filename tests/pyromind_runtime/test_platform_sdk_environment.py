@@ -4894,6 +4894,38 @@ async def test_inspect_requires_the_ledger_run_even_with_two_caches(
         assert ledger.attempts(*scope)[0]["receipt"] == proof
 
 
+@pytest.mark.parametrize("local_count", [1, 3])
+async def test_reconcile_quota_receipt_after_restart(attempt_receipts, local_count):
+    adapter, session, ledger, scope, attempt, primary, legacy = attempt_receipts
+
+    def rejected(count):
+        return {
+            "phase": "creating_run",
+            "job_id": 14,
+            "capacity_retries": count,
+            "submission_failure": {
+                "stage": "create_run",
+                "delivery": "capacity_rejected",
+                "trace_id": f"request-{count}",
+            },
+        }
+
+    ledger.record(attempt, rejected(2))
+    primary.read.return_value = rejected(local_count)
+    primary.submit.return_value = {"phase": "submitted", "job_id": 14, "run_id": 41}
+    (row,) = ledger.attempts(*scope)
+    result = await adapter._checkpoint_eval(
+        session, {**row["config"], "operation": "submit"}
+    )
+    if local_count < 2:
+        assert result["receipt_source"] == "database_fallback"
+        primary.submit.assert_not_called()
+    else:
+        primary.submit.assert_called_once()
+        assert result["run_id"] == 41
+    legacy.submit.assert_not_called()
+
+
 async def test_submit_continues_reconciliation_with_matching_job(attempt_receipts):
     adapter, session, ledger, scope, attempt, primary, legacy = attempt_receipts
     proof = {"phase": "creating_run", "job_id": 14}
