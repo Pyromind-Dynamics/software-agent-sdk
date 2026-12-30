@@ -710,6 +710,7 @@ class _ActiveConversation:
     workflow_task_context: set[str] = field(default_factory=set)
     notification_resume_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     chat_dispatching: str | None = None
+    queued_contexts: dict[str, RequestContext] = field(default_factory=dict, repr=False)
     workflow_bindings: WorkflowBindings = field(default_factory=WorkflowBindings)
     watch_rechecks: dict[
         str, tuple[ExperimentExecutionView, ExperimentExecutionView]
@@ -719,6 +720,17 @@ class _ActiveConversation:
 
     def touch(self) -> None:
         self.last_access = time.monotonic()
+
+    def uses_other_credentials(self, context: RequestContext) -> bool:
+        current = self.context
+        return bool(
+            current.cookie or current.authorization or current.platform_access_key
+        ) and (
+            current.cookie != context.cookie
+            or current.authorization != context.authorization
+            or current.platform_access_key != context.platform_access_key
+            or current.x_cluster != context.x_cluster
+        )
 
 
 @dataclass(slots=True)
@@ -5022,6 +5034,16 @@ class ConversationRuntime:
             active.handle, notification, replace(context, execution_trace=trace)
         )
 
+    def _adopt_queued_context(
+        self, active: _ActiveConversation, store: FileProductStore, task_id: str
+    ) -> None:
+        # Queue entries outlive the process, but their senders' credentials must not.
+        context = active.queued_contexts.pop(task_id, None)
+        if context is not None:
+            active.context = context
+            self._task_contexts[active.handle.session_id] = context
+            store.save_x_cluster(context.x_cluster)
+
     async def _dispatch_queued_tasks(
         self, active: _ActiveConversation, store: FileProductStore
     ) -> None:
@@ -5331,6 +5353,7 @@ class ConversationRuntime:
                         ),
                         active.context,
                     )
+            self._adopt_queued_context(active, store, task_id)
             result = await self._notify_with_observation(
                 active,
                 snapshot,
@@ -5389,6 +5412,7 @@ class ConversationRuntime:
             return
         # Acknowledgment can precede the native user message. Keep the durable
         # head until that message is recorded.
+        self._adopt_queued_context(active, store, task_id)
         active.chat_dispatching = command.command_id
         if self.turn_recovery:
             rec = self.turn_recovery.plan(
@@ -5464,6 +5488,8 @@ class ConversationRuntime:
                     )
                 )
                 self._publish(event)
+                if active := self._active.get(conversation_id):
+                    active.queued_contexts[task_id] = context
                 receipt = store.complete_command(
                     receipt.model_copy(
                         update={
@@ -5473,7 +5499,7 @@ class ConversationRuntime:
                     )
                 )
         try:
-            await self._ensure_active(conversation_id, context)
+            await self._ensure_active(conversation_id, context, preserve_login=True)
         except Exception as exc:
             logger.warning("EchoMind chat activation deferred: %s", type(exc).__name__)
             self._schedule_read_recovery(conversation_id, store, context)
@@ -12570,7 +12596,9 @@ class ConversationRuntime:
 
             async def recover() -> None:
                 try:
-                    store = await self._ensure_active(conversation_id, context)
+                    store = await self._ensure_active(
+                        conversation_id, context, preserve_login=True
+                    )
                     active = self._active[conversation_id]
                     self._stage_analysis_dirty.add(conversation_id)
                     await self._recheck_stage_analysis(conversation_id, active, store)
@@ -13006,7 +13034,7 @@ class ConversationRuntime:
         context: RequestContext,
         tool: DashboardAuthoringTool,
     ) -> None:
-        await self._ensure_active(conversation_id, context)
+        await self._ensure_active(conversation_id, context, preserve_login=True)
         active = self._active[conversation_id]
         adapter = active.adapter
         if not isinstance(adapter, ProjectPresentationAgent):
@@ -15912,7 +15940,7 @@ class ConversationRuntime:
                     }
                 )
             if not snapshot.capabilities.read_only:
-                await asyncio.to_thread(store.save_x_cluster, context.x_cluster)
+                await self._save_read_cluster(conversation_id, store, context)
             self._schedule_read_recovery(conversation_id, store, context)
             if self.turn_recovery:
                 snapshot = snapshot.model_copy(
@@ -16222,7 +16250,7 @@ class ConversationRuntime:
             or run.report_state == "ready"
         ):
             return
-        await self._ensure_active(scope, context)
+        await self._ensure_active(scope, context, preserve_login=True)
         active = self._active[scope]
         rows = await self._capture_plan_progress(active, store)
         if rows is None:
@@ -16346,13 +16374,15 @@ class ConversationRuntime:
     ) -> None:
         if self._closing or store.harness_id() not in self.adapters:
             return
+        active = self._active.get(conversation_id)
         if (
             self.turn_recovery
             and (record := store.recovery_record())
             and record.phase != "stopped"
         ):
             if (
-                (context.cookie or context.authorization)
+                (active is None or record.phase == "authorization")
+                and (context.cookie or context.authorization)
                 and context.profile_id == record.profile_id
                 and context.user_id == record.user_id
                 and (not context.x_cluster or context.x_cluster == record.cluster)
@@ -16360,7 +16390,7 @@ class ConversationRuntime:
                 self._task_contexts[conversation_id] = context
                 if record.phase == "authorization":
                     self.turn_recovery.schedule(conversation_id)
-            if record.phase != "executing" or conversation_id not in self._active:
+            if record.phase != "executing" or active is None:
                 return
         adapter = self._adapter(store.harness_id())
         if (
@@ -16369,13 +16399,16 @@ class ConversationRuntime:
             and not adapter.can_recover_on_read(context)
         ):
             return
-        active = self._active.get(conversation_id)
         if recover_execution and active is not None and not active.stopping:
             active.touch()
-            if context.cookie or context.authorization:
+            # A snapshot can predate a new turn. Only its sender may switch logins.
+            if active.uses_other_credentials(context):
+                context = active.context
+            elif context.cookie or context.authorization:
                 active.context = replace(
                     context, x_cluster=context.x_cluster or active.context.x_cluster
                 )
+                self._task_contexts[conversation_id] = active.context
                 if isinstance(adapter, BackgroundExecutionContext):
                     adapter.refresh_execution_context(active.handle, active.context)
         if conversation_id in self._read_recoveries:
@@ -16431,7 +16464,9 @@ class ConversationRuntime:
                 ):
                     try:
                         if active is None:
-                            await self._ensure_active(conversation_id, recovery_context)
+                            await self._ensure_active(
+                                conversation_id, recovery_context, preserve_login=True
+                            )
                         elif (
                             not active.stopping
                             and active.ready.is_set()
@@ -16576,7 +16611,9 @@ class ConversationRuntime:
                 "only within the latest user authorization; if inference is on hold, "
                 "report existing results and the remaining requirements."
             )
-            await self._ensure_active(snapshot.conversation_id, context)
+            await self._ensure_active(
+                snapshot.conversation_id, context, preserve_login=True
+            )
             event = self._queue_task(
                 store,
                 snapshot.conversation_id,
@@ -16713,7 +16750,7 @@ class ConversationRuntime:
         if checked and checked[0] == sequence and checked[1] > time.monotonic():
             return
         self._plan_recovery_checks[cid] = (sequence, time.monotonic() + 60)
-        await self._ensure_active(cid, context)
+        await self._ensure_active(cid, context, preserve_login=True)
         active = self._active.get(cid)
         if not active or active.stopping:
             return
@@ -16912,6 +16949,12 @@ class ConversationRuntime:
         if active is not None:
             try:
                 async with self._use(conversation_id) as current:
+                    if current.uses_other_credentials(context) and isinstance(
+                        current.adapter, PersistedWorkspaceReader
+                    ):
+                        return await current.adapter.read_persisted_workspace_text(
+                            current.handle, path, context, max_bytes=max_bytes
+                        )
                     return await current.adapter.read_workspace_text(
                         current.handle,
                         path,
@@ -17223,7 +17266,9 @@ class ConversationRuntime:
                     )
                 )
                 self._publish(message)
-            await self._ensure_active(conversation_id, context)
+            if active := self._active.get(conversation_id):
+                active.queued_contexts[task_id] = context
+            await self._ensure_active(conversation_id, context, preserve_login=True)
             return store.complete_command(
                 receipt.model_copy(
                     update={"status": "completed", "response": {"task_id": task_id}}
@@ -18568,7 +18613,7 @@ class ConversationRuntime:
             ):
                 self.turn_recovery.schedule(conversation_id)
                 return
-            await self._ensure_active(conversation_id, context)
+            await self._ensure_active(conversation_id, context, preserve_login=True)
 
     async def recover_consolidation_workflow(
         self, conversation_id: str, task_id: str, context: RequestContext
@@ -18987,7 +19032,7 @@ class ConversationRuntime:
     ) -> AsyncGenerator[ProductEvent]:
         store = await self._authorized_store(conversation_id, context)
         context = await self._project_context(conversation_id, store, context)
-        await asyncio.to_thread(store.save_x_cluster, context.x_cluster)
+        await self._save_read_cluster(conversation_id, store, context)
         queue: asyncio.Queue[ProductEvent] = asyncio.Queue(_SUBSCRIBER_QUEUE_MAX)
         self._subscribers.setdefault(conversation_id, set()).add(queue)
         cursor = after_seq
@@ -20043,6 +20088,13 @@ class ConversationRuntime:
                 return replace(context, x_cluster=identity.cluster)
         return context
 
+    async def _save_read_cluster(
+        self, conversation_id: str, store: FileProductStore, context: RequestContext
+    ) -> None:
+        active = self._active.get(conversation_id)
+        if active is None or not active.uses_other_credentials(context):
+            await asyncio.to_thread(store.save_x_cluster, context.x_cluster)
+
     async def _read_store(
         self,
         conversation_id: str,
@@ -20056,7 +20108,6 @@ class ConversationRuntime:
         """
         store = await self._authorized_store(conversation_id, context)
         context = await self._project_context(conversation_id, store, context)
-        self._task_contexts[conversation_id] = context
         if store.harness_id() not in self.adapters:
             return store, context
         adapter = self._adapter(store.harness_id())
@@ -20066,19 +20117,22 @@ class ConversationRuntime:
             and not adapter.can_recover_on_read(context)
         ):
             return store, context
+        await self._save_read_cluster(conversation_id, store, context)
         needs_attach = conversation_id in self._active
         if not needs_attach:
+            self._task_contexts[conversation_id] = context
             snapshot = await asyncio.to_thread(store.load_snapshot)
             needs_attach = self._has_interrupted_turn(
                 snapshot
             ) or self._has_pending_external_work(snapshot, context)
         if needs_attach:
-            store = await self._ensure_active(conversation_id, context)
+            store = await self._ensure_active(
+                conversation_id, context, preserve_login=True
+            )
         else:
             # No live execution in this process: leftover inputs belong to a
             # dead run, so coordinate them without starting a harness session.
             await self._user_input.coordinate_recovery(store, conversation_id)
-        await asyncio.to_thread(store.save_x_cluster, context.x_cluster)
         return store, context
 
     @staticmethod
@@ -20117,6 +20171,8 @@ class ConversationRuntime:
         self,
         conversation_id: str,
         context: RequestContext,
+        *,
+        preserve_login: bool = False,
     ) -> FileProductStore:
         store = self._store(conversation_id)
         if store.metadata_path.is_file():
@@ -20126,7 +20182,9 @@ class ConversationRuntime:
             if active is not None and active.stopping is not None:
                 await active.stopping.wait()
                 continue
-            store = await self._ensure_active_once(conversation_id, context)
+            store = await self._ensure_active_once(
+                conversation_id, context, preserve_login=preserve_login
+            )
             active = self._active.get(conversation_id)
             if active is None:
                 raise ProductRuntimeError(
@@ -20140,19 +20198,28 @@ class ConversationRuntime:
         self,
         conversation_id: str,
         context: RequestContext,
+        *,
+        preserve_login: bool,
     ) -> FileProductStore:
         store = self._store(conversation_id)
         if store.metadata_path.is_file():
             store.authorize(context.user_id, context.profile_id)
         self._ensure_evictor()
-        existing = self._active.get(conversation_id)
-        if existing is not None:
+
+        async def reuse(existing: _ActiveConversation) -> FileProductStore:
             existing.touch()
             await existing.ready.wait()
             if existing.stopping is not None:
                 return store
-            await self._heal_active(existing, context)
+            if preserve_login and existing.uses_other_credentials(context):
+                await self._resume_pending_external_tasks(existing, store)
+            else:
+                await self._heal_active(existing, context)
             return self._store(conversation_id)
+
+        existing = self._active.get(conversation_id)
+        if existing is not None:
+            return await reuse(existing)
         lock = self._activation_locks.setdefault(conversation_id, asyncio.Lock())
         async with lock:
             # A release may have scheduled retention while activation waited
@@ -20160,12 +20227,7 @@ class ConversationRuntime:
             self._cancel_retention(conversation_id)
             existing = self._active.get(conversation_id)
             if existing is not None:
-                existing.touch()
-                await existing.ready.wait()
-                if existing.stopping is not None:
-                    return store
-                await self._heal_active(existing, context)
-                return self._store(conversation_id)
+                return await reuse(existing)
             store = self._store(conversation_id)
             if store.metadata_path.is_file():
                 store.authorize(context.user_id, context.profile_id)
@@ -20233,6 +20295,7 @@ class ConversationRuntime:
         """
         handle = await active.adapter.attach_session(active.handle.session_id, context)
         active.context = context
+        self._task_contexts[active.handle.session_id] = context
         if (
             handle.adapter_session_ref == active.handle.adapter_session_ref
             and handle.session_id == active.handle.session_id

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -21,6 +23,7 @@ from pyromind_runtime.domain.echomind_chat import (
     MANAGER_PROFILE,
 )
 from pyromind_runtime.domain.errors import ProductRuntimeError
+from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.recovery import RecoveryAction, TurnRecovery
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.infrastructure.file_product_store import (
@@ -220,5 +223,124 @@ async def test_default_cluster_intent_cannot_move_on_recovery(tmp_path: Path) ->
         assert (
             current and current.phase == "blocked" and current.reason == "scope_changed"
         )
+    finally:
+        await runtime.close()
+
+
+async def test_other_page_can_watch_a_turn_then_send_the_next_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, record, coordinator = claim(tmp_path)
+    sender = RequestContext(
+        user_id="alice", profile_id=MANAGER_PROFILE, cookie="auth_token=first"
+    )
+    viewer = replace(sender, cookie="auth_token=other")
+    adapter = FakeAdapter()
+    refresh = Mock()
+    monkeypatch.setattr(adapter, "can_recover_on_read", lambda ctx: True, raising=False)
+    monkeypatch.setattr(adapter, "refresh_execution_context", refresh, raising=False)
+    runtime = ConversationRuntime(tmp_path, adapter)
+    runtime.turn_recovery = coordinator
+    try:
+        await runtime._ensure_active("turn", sender)
+        coordinator.admitted(store, record)
+        store.append(
+            ProductEvent(
+                conversation_id="turn",
+                type="status.changed",
+                run_id=record.run_id,
+                payload={"status": "running"},
+            )
+        )
+        await runtime.get_snapshot("turn", viewer)
+        other_cluster = replace(viewer, x_cluster="different")
+        async with aclosing(runtime.stream_events("turn", 0, other_cluster)) as events:
+            await asyncio.wait_for(anext(events), 2)
+        assert store.load_x_cluster() is None
+        assert runtime._active["turn"].context == sender
+        assert runtime.task_monitor_context("turn") == sender
+        refresh.assert_not_called()
+
+        read = AsyncMock(return_value="report")
+        monkeypatch.setattr(
+            adapter, "read_persisted_workspace_text", read, raising=False
+        )
+        assert (
+            await runtime.read_workspace_text("turn", "report.md", viewer) == "report"
+        )
+        read.assert_awaited_once_with(
+            runtime._active["turn"].handle, "report.md", viewer, max_bytes=None
+        )
+        assert runtime._active["turn"].context == sender
+        assert runtime.task_monitor_context("turn") == sender
+
+        coordinator.cancel(store)
+        store.append(
+            ProductEvent(
+                conversation_id="turn",
+                type="status.changed",
+                run_id=record.run_id,
+                payload={"status": "idle"},
+            )
+        )
+        await runtime.get_snapshot("turn", viewer)
+        assert runtime._active["turn"].context == sender
+        refresh.assert_not_called()
+        command = UserMessageCommand(
+            command_id="next", content=(TextContent(text="continue"),)
+        )
+        await runtime.submit_command("turn", command, viewer)
+        await runtime.get_snapshot("turn", sender)
+        assert adapter.sent[-1][2].cookie == viewer.cookie
+        assert runtime._active["turn"].context == viewer
+        assert runtime.task_monitor_context("turn") == viewer
+        refresh.assert_not_called()
+    finally:
+        await runtime.close()
+
+
+async def test_waiting_for_authorization_can_use_a_new_login(tmp_path: Path) -> None:
+    store, record, coordinator = claim(tmp_path)
+    runtime = ConversationRuntime(tmp_path, FakeAdapter())
+    runtime.turn_recovery = coordinator
+    context = RequestContext(
+        user_id="alice", profile_id=MANAGER_PROFILE, authorization="Bearer renewed"
+    )
+    try:
+        await runtime._ensure_active(
+            "turn", replace(context, authorization="Bearer old")
+        )
+        coordinator.save(store, record, phase="authorization", reason="authorization")
+        await runtime.get_snapshot("turn", context)
+        assert runtime.task_monitor_context("turn") == context
+        assert coordinator.index.due() == ["turn"]
+    finally:
+        await runtime.close()
+
+
+async def test_queued_chat_switches_login_only_at_dispatch(tmp_path: Path) -> None:
+    store, record, _ = claim(tmp_path, CHAT_PROFILE)
+    adapter = FakeAdapter()
+    runtime = ConversationRuntime(tmp_path, adapter)
+    first = RequestContext(user_id="alice", profile_id=CHAT_PROFILE, cookie="first")
+    second = replace(first, cookie="second")
+    try:
+        await runtime._ensure_active("turn", first)
+        active = runtime._active["turn"]
+        active.chat_dispatching = record.run_id
+        await runtime.submit_command(
+            "turn",
+            UserMessageCommand(command_id="next", content=(TextContent(text="hi"),)),
+            second,
+        )
+        assert active.context == first
+        assert runtime.task_monitor_context("turn") == first
+        assert not adapter.sent
+
+        active.chat_dispatching = None
+        await runtime._dispatch_queued_tasks(active, store)
+        assert adapter.sent[-1][2].cookie == second.cookie
+        assert active.context == second
+        assert runtime.task_monitor_context("turn") == second
     finally:
         await runtime.close()
