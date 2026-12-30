@@ -932,7 +932,10 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
     model = "openai/deepseek-v4-flash-0731"
     selected = profile.for_model(model)
     assert selected is not profile
-    monkeypatch.setenv("OPENAI_API_KEY", "local-test-key")
+    gateway = "http://localhost:8000/v1"
+    gateways = tmp_path / "gateways.json"
+    gateways.write_text(json.dumps({gateway: "local-test-key"}))
+    monkeypatch.setenv("ECHOMIND_LLM_GATEWAYS_FILE", str(gateways))
     monkeypatch.setenv("LLM_MODEL", "gpt-4o")
     runtime = ConversationRuntime(
         root,
@@ -958,7 +961,7 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
                     json={
                         "llm": {
                             "model": model,
-                            "base_url": "http://localhost:8000/v1",
+                            "base_url": gateway,
                         }
                     },
                 )
