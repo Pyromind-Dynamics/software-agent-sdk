@@ -20,6 +20,7 @@ from pyromind_runtime.ports.checkpoint_evaluations import (
     CheckpointPreparationFailure,
     CheckpointSummaryClaim,
     current_eval_claim,
+    legacy_summary_parse_failure,
 )
 
 
@@ -719,6 +720,8 @@ class CheckpointEvaluations:
             ).fetchall()
         for row in summaries:
             summary = json.loads(row["result"])
+            if legacy_summary_parse_failure(summary):
+                return True
             if summary.get("error"):
                 continue
             ranking = rank_checkpoint_reports(

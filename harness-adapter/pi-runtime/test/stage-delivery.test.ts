@@ -681,3 +681,21 @@ test("stage analysis reports a retryable gateway response without an SDK retry",
   );
   assert.equal(requests.length, 1);
 });
+
+test("checkpoint comparison accepts a single JSON fence and validates its payload", async t => {
+  const result = { summary: "Selected", findings: ["Verified"], selected_step: 165, ranking_order: ["mean_overall_score"] };
+  let reply = "";
+  const { config } = await fixture(t, (_body, response) => text(response, reply));
+  const analyze = () => analyzeStage({ model: config.model, role: "checkpoint_summary", evidence: { approved_comparison: {} } });
+  const json = JSON.stringify(result);
+  const fence = "```json\n" + json + "\n```";
+  for (reply of [json, fence, "  ```JSON\r\n" + json + "\r\n```  ", "```\n" + json + "\n```"]) {
+    assert.deepEqual(await analyze(), result);
+  }
+  for (reply of ["prefix\n" + fence, fence + "\nextra", fence + "\n" + fence,
+    "```json\n" + json, fence.replace("165", '"165"'), fence.replace("ranking_order", "other"),
+    fence.replace('"Verified"', '{"text":"Verified"}')]) {
+    await assert.rejects(analyze(), (error: unknown) =>
+      error instanceof StageAnalysisStreamError && error.failure.reason === "invalid_response");
+  }
+});

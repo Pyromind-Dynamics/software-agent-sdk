@@ -621,6 +621,37 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
     await runtime._register_native_evaluation_reports(store, context)
     assert runtime._plan_attempt(store.load_snapshot(), project, "validation") == saved
 
+    if evidence == "watched_succeeded":
+        assert project.cluster
+        [watch] = ledger.watches(context.user_id, project.cluster)
+
+        # A provisional report has a platform task ID of its own. A failed
+        # comparison must remain visible without discarding that report.
+        async def projection():
+            snapshot = store.load_snapshot().model_copy(update={"project": project})
+            current = await runtime._project_execution_status(snapshot, store)
+            result = runtime._plan_attempt(current, project, "validation")
+            assert (
+                result and result.registered_report_ids == saved.registered_report_ids
+            )
+            assert not result.delivery_outputs
+            return result
+
+        ledger.record_summary(
+            watch, {"attempt_ids": [key], "error": "invalid_response"}
+        )
+        blocked = await projection()
+        assert blocked.state == "failed"
+        assert "选模" in blocked.waiting_reason and "格式" in blocked.waiting_reason
+        assert "等待选模" not in blocked.waiting_reason
+        ledger.record_summary(
+            watch, {"attempt_ids": ["old"], "error": "invalid_response"}
+        )
+        assert (await projection()).state == "waiting_analysis"
+        assert (
+            runtime._plan_attempt(store.load_snapshot(), project, "validation") == saved
+        )
+
     # A workspace claim of completion cannot select this checkpoint implicitly.
     plan = store.conversation_dir / "public_data/workflowPLAN.json"
     plan.parent.mkdir(parents=True, exist_ok=True)
