@@ -59,7 +59,7 @@ test("search never widens the current stage and loaded definitions expire on the
 
 test("search identifies active primary tools without granting them to later tasks", async () => {
   const metrics = new ContextMetrics(100000);
-  const catalog = new ExecutionCatalog(metrics);
+  const catalog = new ExecutionCatalog(metrics, false);
   let active = catalog.reset(["run_checkpoint_eval", "get_available_gpu", "tool_search"]);
   let lookup: any;
   let changes = 0;
@@ -151,7 +151,7 @@ test("one session searches, isolates evidence, refreshes state, folds and reuses
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, "pi/terminal-output"), { recursive: true });
   await writeFile(join(root, "public_data/failures.jsonl"), "CHILD_RAW_DATA example A");
-  for (let i = 4; i <= 14; i++) await writeFile(join(root, "public_data/part" + i), "content " + i + " ".repeat(450) + "END" + i);
+  for (let i = 4; i <= 14; i++) await writeFile(join(root, "public_data/part" + i), "content " + i + " ".repeat(i === 4 ? 8800 : 450) + "END" + i);
   const views: string[] = [];
   t.mock.method(peer, "request", async (method: string, args: any) => {
     if (method === "preparation.version") return 6;
@@ -185,6 +185,7 @@ test("one session searches, isolates evidence, refreshes state, folds and reuses
   assert.doesNotMatch(JSON.stringify(mains), /CHILD_RAW_DATA/);
   assert.match(JSON.stringify(mains.at(-1)), /Failed sample A/);
   assert.equal(observations.at(-1).folding.folded, 1);
+  assert(observations.every(o => o.projection_ms >= o.memory_fetch_ms && o.memory_fetch_ms >= 0));
   assert.equal(observations.at(-1).analysis.completed, 1);
   assert.deepEqual(views.slice(0, 2), ["execution", "decision"]);
   assert(idleSummary);
@@ -238,7 +239,7 @@ test("v0 preparation keeps its plan tool and live Init, hiding optional tools ag
     assert.equal(args.view, "decision");
     return "LATEST_PLAN_" + revision;
   });
-  const names = ["get_available_gpu", "set_preparation_plan", "plan_validate"];
+  const names = ["get_available_gpu", "get_project_reward", "get_storage_url", "set_preparation_plan", "plan_validate"];
   const { session } = await createPiSession({ ...config, preparation_dialogue: true, project_memory: true,
     terminal_backend: "os-sandbox", tool_allowlist: ["read", ...names],
     tools: names.map(name => ({ name, description: name, input_schema: { type: "object", properties: {} } })) }, peer);
@@ -247,13 +248,16 @@ test("v0 preparation keeps its plan tool and live Init, hiding optional tools ag
   await session.prompt("准备训练计划");
   assert(toolsAt(0).includes("set_preparation_plan"));
   assert(toolsAt(0).includes("tool_search"));
-  assert(!toolsAt(0).includes("get_available_gpu"));
+  assert(toolsAt(0).includes("get_available_gpu"));
+  assert(toolsAt(0).includes("get_project_reward"));
+  assert(!toolsAt(0).includes("get_storage_url"));
+  assert.deepEqual(mains[0].tools, mains[1].tools);
   assert(toolsAt(1).includes("get_available_gpu"));
   assert.match(JSON.stringify(mains[1].messages), /KEEP_INIT_4/);
   revision++;
   await session.prompt("只预检计划");
   assert(toolsAt(2).includes("plan_validate"));
-  for (const name of ["tool_search", "set_preparation_plan", "get_available_gpu"]) assert(!toolsAt(2).includes(name));
+  for (const name of ["tool_search", "set_preparation_plan", "get_available_gpu", "get_project_reward"]) assert(!toolsAt(2).includes(name));
   const messages = JSON.stringify(mains[2].messages);
   assert.match(messages, /KEEP_INIT_5/);
   assert.match(messages, /LATEST_PLAN_5/);
@@ -275,7 +279,7 @@ test("a user steering an execution refreshes memory and cannot inherit temporary
     if (mains.length > 1) return text(response, "Done.");
     response.writeHead(200, { "content-type": "text/event-stream" });
     frame(response, { role: "assistant", tool_calls: [{ index: 0, id: "gpu", type: "function",
-      function: { name: "tool_search", arguments: '{"query":"get_available_gpu"}' } }] });
+      function: { name: "tool_search", arguments: '{"query":"training_analysis"}' } }] });
     frame(response, {}, "tool_calls");
     response.end("data: [DONE]\n\n");
   });
@@ -285,7 +289,7 @@ test("a user steering an execution refreshes memory and cannot inherit temporary
     assert.equal(method, "project.memory");
     return "CONTEXT_" + args.view;
   });
-  const names = ["get_project_assets", "set_iteration_plan", "get_available_gpu", "plan_validate"];
+  const names = ["get_project_assets", "set_iteration_plan", "training_analysis", "plan_validate"];
   const { session } = await createPiSession({ ...config, project_dialogue: true, project_memory: true,
     tool_allowlist: ["read", "write", ...names],
     tools: names.map(name => ({ name, description: name, input_schema: { type: "object", properties: {} } })) }, peer);
@@ -294,14 +298,14 @@ test("a user steering an execution refreshes memory and cannot inherit temporary
     details: { kind: "project_continue", task_id: "t", stage_kind: "train" },
     content: "EXECUTE_OLD_REQUEST" }, { triggerTurn: true });
   assert.match(JSON.stringify(mains[1].messages), /CONTEXT_execution/);
-  assert(mains[1].tools.some((t: any) => t.function.name === "get_available_gpu"));
+  assert(mains[1].tools.some((t: any) => t.function.name === "training_analysis"));
   const latest = JSON.stringify(mains[2].messages);
   assert.match(latest, /CONTEXT_decision/);
   assert.match(latest, /只预检计划/);
   assert.doesNotMatch(latest, /EXECUTE_OLD_REQUEST|CONTEXT_execution/);
   const tools = mains[2].tools.map((t: any) => t.function.name);
   assert(tools.includes("read"));
-  for (const name of ["tool_search", "write", "set_iteration_plan", "get_available_gpu", "plan_validate"]) {
+  for (const name of ["tool_search", "write", "set_iteration_plan", "training_analysis", "plan_validate"]) {
     assert(!tools.includes(name), name);
   }
 });

@@ -16118,7 +16118,10 @@ class ConversationRuntime:
             if watch is None:
                 continue
             run = self._plan_attempt(snapshot, project, task.id)
-            if run is not None and run.platform_task_id:
+            provisional = (
+                run is not None and CHECKPOINT_SELECTION_PENDING in run.blockers
+            )
+            if run is not None and run.platform_task_id and not provisional:
                 continue
             registered = run is not None
             if run is None:
@@ -16160,6 +16163,19 @@ class ConversationRuntime:
                 )
             ):
                 comparison = None
+            if provisional:
+                # A single report can have a platform task ID even when the
+                # comparison failed. Keep that report and never infer selection.
+                if comparison and (error := comparison.get("error")):
+                    reason = (
+                        "选模汇总返回的格式无效，尚未选定模型。已保留各检查点报告。"
+                        if error == "invalid_response"
+                        else f"选模汇总失败。{error}"
+                    )
+                    runs[run.run_id] = run.model_copy(
+                        update={"state": "failed", "waiting_reason": reason}
+                    )
+                continue
             if comparison:
                 path = comparison.get("path")
                 if path and registered and run.run_id not in verified_native:

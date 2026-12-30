@@ -119,7 +119,7 @@ function receipt(text: string) {
   } catch { return ""; }
 }
 
-function outputPath(text: string) {
+export function outputPath(text: string) {
   return DIRECTORY + "/business-tool-" + createHash("sha256").update(text).digest("hex") + ".txt";
 }
 
@@ -177,18 +177,25 @@ async function terminalFile(root: string, source: string) {
 
 // Keep the full digest in stored receipts. Give the model an exact short name
 // scoped to this session. Never resolve arbitrary prefixes against the filesystem.
+export function outputAlias(target: string, aliases: Map<string, string>) {
+  const prefix = /^pi\/terminal-output\/business-tool-([a-f0-9]{16})[a-f0-9]{48}\.txt$/.exec(target)?.[1];
+  if (!prefix) return target;
+  const alias = DIRECTORY + "/result-" + prefix + ".txt";
+  const previous = aliases.get(alias);
+  if (previous !== target) {
+    if (previous || aliases.size >= 1024) return target;
+    aliases.set(alias, target);
+  }
+  return alias;
+}
+
 function modelReference(text: string, aliases: Map<string, string>) {
   if (!text.includes("Full output: ")) return text;
   return text.replace(
-    /Full output: (pi\/terminal-output\/business-tool-([a-f0-9]{16})[a-f0-9]{48}\.txt)(?= \(read offset\/limit(?: or grep)?\)\])/g,
-    (original, target: string, prefix: string) => {
-      const alias = DIRECTORY + "/result-" + prefix + ".txt";
-      const previous = aliases.get(alias);
-      if (previous !== target) {
-        if (previous || aliases.size >= 1024) return original;
-        aliases.set(alias, target);
-      }
-      return "Session alias, unavailable in terminal or Python. Full output: " + alias;
+    /Full output: (pi\/terminal-output\/business-tool-[a-f0-9]{64}\.txt)(?= \(read offset\/limit(?: or grep)?\)\])/g,
+    (original, target: string) => {
+      const alias = outputAlias(target, aliases);
+      return alias === target ? original : "Session alias, unavailable in terminal or Python. Full output: " + alias;
     },
   );
 }

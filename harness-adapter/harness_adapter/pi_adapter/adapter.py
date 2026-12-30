@@ -272,6 +272,7 @@ from pyromind_runtime.infrastructure.mounted_lineage import MountedLineageWriter
 from pyromind_runtime.ports.checkpoint_evaluations import (
     CheckpointEvaluationStore,
     current_eval_claim,
+    legacy_summary_parse_failure,
 )
 from pyromind_runtime.ports.harness import (
     AttachRecovery,
@@ -3166,11 +3167,21 @@ class PiAdapter:
                 return
             if not draft.task.cancelled():
                 candidate = draft.task.result()
-        # Keep the evidence identity stable for successful comparisons. Only a
-        # failed provider call may take a fresh lease after an explicit switch.
+        # Keep evidence identity stable. An old parser failure gets one
+        # separately fenced generation with the normal two-attempt budget.
         revision = session.config.get("model_revision")
         claim_key = observation_key
         if (
+            previous
+            and previous.get("error") == "invalid_response"
+            and previous.get("summary_input_key") == observation_key
+            and previous.get("attempt_ids") == attempt_ids
+        ):
+            if not legacy_summary_parse_failure(previous):
+                record_reuse()
+                return
+            claim_key = digest(json.dumps([observation_key, "checkpoint-json-v2"]))
+        elif (
             revision
             and previous
             and previous.get("error") == "provider"
@@ -3356,6 +3367,7 @@ class PiAdapter:
             if receipt is None:
                 receipt = {
                     "error": failure_code,
+                    "summary_parser": 2,
                     "model_revision": revision,
                     "reports": reports,
                     "attempt_ids": attempt_ids,

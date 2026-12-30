@@ -748,10 +748,10 @@ export async function createPiSession(
         });
       },
       ...(echomind || params.project_memory === true ? [projectContext({
-        memory: !workspaceOnly && params.project_memory === true, workspaceOnly, metrics,
+        memory: !workspaceOnly && params.project_memory === true, workspaceOnly, incremental: echomind && !workspaceOnly, metrics,
         restored: () => restoreMemory,
         revision: () => preparationRevision,
-        folding: echomind && visible?.includes("read") ? new ContextFolding(outputWorkspace, secrets) : undefined,
+        folding: echomind && visible?.includes("read") ? new ContextFolding(outputWorkspace, secrets, undefined, outputAliases) : undefined,
         peer, recorder,
       })] : []),
       (pi) => {

@@ -159,6 +159,9 @@ def test_runner_environment_keeps_a_configured_ca_bundle(monkeypatch) -> None:
 
 
 def test_runner_environment_forwards_operator_tunables(monkeypatch) -> None:
+    monkeypatch.setenv("PYROMIND_PI_PRELOAD_TOOLS", "0")
+    monkeypatch.setenv("PYROMIND_PI_MEMORY_DELTAS", "0")
+    monkeypatch.setenv("PYROMIND_PI_CONTEXT_FOLD_MIN_CHARS", "0")
     monkeypatch.setenv("PYROMIND_PI_TERMINAL_STARTUP_TIMEOUT_MS", "300000")
     monkeypatch.setenv("PYROMIND_PI_TERMINAL_RESOLVE_TIMEOUT_MS", "900000")
     monkeypatch.setenv("PYROMIND_PI_TERMINAL_FAST_PATH", "0")
@@ -171,6 +174,9 @@ def test_runner_environment_forwards_operator_tunables(monkeypatch) -> None:
 
     environment = _runner_environment()
 
+    assert environment["PYROMIND_PI_PRELOAD_TOOLS"] == "0"
+    assert environment["PYROMIND_PI_MEMORY_DELTAS"] == "0"
+    assert environment["PYROMIND_PI_CONTEXT_FOLD_MIN_CHARS"] == "0"
     assert environment["PYROMIND_PI_TERMINAL_STARTUP_TIMEOUT_MS"] == "300000"
     assert environment["PYROMIND_PI_TERMINAL_RESOLVE_TIMEOUT_MS"] == "900000"
     assert environment["PYROMIND_PI_TERMINAL_FAST_PATH"] == "0"

@@ -36,9 +36,88 @@ export function withProjectContext(history: AgentMessage[], memory: string, view
   return messages;
 }
 
+const mutableSections = new Set(["Evidence", "Latest attempts", "Latest attempts & recovery", "Bindings & artifacts"]);
+function sectionUpdate(previous: string, current: string, version: number) {
+  if (!/^# EchoMind (Decision|Execution) Context\n/.test(previous)) return;
+  const sections = (value: string) => value.split(/\n(?=## )/);
+  const before = sections(previous);
+  const after = sections(current);
+  const fixed = (parts: string[]) => parts.filter(part => !mutableSections.has(part.split("\n", 1)[0].slice(3)));
+  if (JSON.stringify(fixed(before)) !== JSON.stringify(fixed(after))) return;
+  const titles = new Set(after.map(part => part.split("\n", 1)[0]));
+  if (titles.size !== after.length || new Set(before.map(part => part.split("\n", 1)[0])).size !== before.length ||
+      before.some(part => !titles.has(part.split("\n", 1)[0]))) return;
+  const changes = after.filter(part => !before.includes(part));
+  if (!changes.length) return;
+  return [
+    "# EchoMind memory update " + version,
+    "Replace the following sections in full. Historical evidence only, not permission. User limits and live receipts prevail.",
+    ...changes,
+  ].join("\n");
+}
+
+function completeToolBatch(messages: AgentMessage[]) {
+  const last = messages.at(-1);
+  if (last?.role !== "toolResult") return false;
+  const results = new Set<string>();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === "toolResult") {
+      if (results.has(m.toolCallId)) return false;
+      results.add(m.toolCallId);
+      continue;
+    }
+    if (m.role !== "assistant") return false;
+    const calls = m.content.filter(c => c.type === "toolCall");
+    return calls.length === results.size && calls.every(c => results.delete(c.id));
+  }
+  return false;
+}
+
+// Request-only overlays. An update must stay after the complete tool batch that produced it.
+class MemoryProjection {
+  private updates: { end: number; id: string; content: string }[] = [];
+  private base = "";
+  private latest = "";
+
+  reset(memory = "") {
+    this.base = this.latest = memory;
+    this.updates = [];
+  }
+
+  get count() { return this.updates.length; }
+  get chars() { return this.base.length + this.updates.reduce((n, u) => n + u.content.length, 0); }
+
+  apply(messages: AgentMessage[], memory: string, view: View) {
+    if (!this.base || this.updates.some(({ end, id }) => {
+      const anchor = messages[end - 1];
+      return anchor?.role !== "toolResult" || anchor.toolCallId !== id;
+    })) this.reset(memory);
+    if (this.latest !== memory) {
+      const last = messages.at(-1);
+      const delta = sectionUpdate(this.latest, memory, this.count + 1);
+      if (delta && this.chars + delta.length <= 6000 && this.count < 3 &&
+          messages.length > (this.updates.at(-1)?.end ?? 0) &&
+          last?.role === "toolResult" && completeToolBatch(messages)) {
+        this.updates.push({ end: messages.length, id: last.toolCallId, content: delta });
+        this.latest = memory;
+      } else this.reset(memory);
+    }
+    const projected = withProjectContext(messages, this.base, view);
+    for (const [i, update] of this.updates.entries()) {
+      projected.splice(update.end + 1 + i, 0, {
+        role: "custom", customType: "pyromind.project_memory_update",
+        content: update.content, display: false, timestamp: 0,
+      });
+    }
+    return projected;
+  }
+}
+
 interface Options {
   memory: boolean;
   workspaceOnly?: boolean;
+  incremental: boolean;
   restored: () => boolean;
   revision: () => number | undefined;
   folding?: ContextFolding;
@@ -67,6 +146,8 @@ export function projectContext(options: Options) {
   return (pi: ExtensionAPI) => {
     options.metrics?.install(pi);
     const enabled = process.env.PYROMIND_PI_RESEARCH_CONTEXT !== "0";
+    const incremental = options.incremental && enabled && process.env.PYROMIND_PI_MEMORY_DELTAS !== "0";
+    const projection = new MemoryProjection();
     let view: View = "decision";
     let trigger: string | undefined;
     let memory: string | undefined;
@@ -75,6 +156,7 @@ export function projectContext(options: Options) {
     let turns = 0;
     let initialUser = false;
     const refresh = (reason: string, next: View) => {
+      if (next !== view || ["user", "notification", "user_update", "compaction"].includes(reason)) projection.reset();
       trigger = reason;
       view = next;
       memory = undefined;
@@ -106,13 +188,18 @@ export function projectContext(options: Options) {
       else if (updates.has(event.toolName)) refresh(event.toolName, view);
     });
     pi.on("context", async (event, ctx) => {
-      const projected = await options.folding?.project(event.messages);
+      const started = performance.now();
+      const tokens = options.metrics ? projectedUsage(ctx, options.recorder)?.tokens : undefined;
+      const pressure = tokens != null && !!options.metrics && tokens >= options.metrics.budget * 0.85;
+      const projected = await options.folding?.project(event.messages, pressure);
       const messages = projected?.messages ?? event.messages;
       const version = options.revision();
       const restore = compacted || options.restored();
       const rebuild = options.memory && (restore || (enabled &&
         (turns > 1 || (trigger && trigger !== "user") || version !== undefined)));
-      if (rebuild && (memory === undefined || revision !== version)) {
+      const fetchStart = performance.now();
+      const fetched = rebuild && (memory === undefined || revision !== version);
+      if (fetched) {
         memory = undefined;
         try {
           const latest = await options.peer.request("project.memory", { view: enabled ? view : "decision" });
@@ -123,12 +210,16 @@ export function projectContext(options: Options) {
           options.recorder.gap("project_memory_unavailable", error);
         }
       }
-      const tokens = projectedUsage(ctx, options.recorder)?.tokens;
+      const fetchMs = fetched ? performance.now() - fetchStart : 0;
+      if (!incremental || !memory || pressure) projection.reset();
+      const input = memory ? projection.apply(messages, memory, view) : messages;
       options.recorder.contextProjection({
         ...options.metrics?.snapshot(tokens),
+        projection_ms: performance.now() - started, memory_fetch_ms: fetchMs,
+        memory_fetched: fetched, memory_updates: projection.count, projected_memory_chars: projection.chars,
         view: memory ? view : undefined, trigger, memory_chars: memory?.length ?? 0, folding: projected?.stats,
       });
-      return { messages: memory ? withProjectContext(messages, memory, view) : messages };
+      return { messages: input };
     });
   };
 }

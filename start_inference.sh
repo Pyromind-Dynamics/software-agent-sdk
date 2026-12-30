@@ -92,23 +92,17 @@ export LLM_MODEL="${LLM_MODEL:-gpt-6.2-sol}"
 # export LLM_BASE_URL="${LLM_BASE_URL:-https://token-plan-cn-east-1.pyromind-asia.cn/v1}"
 # export LLM_BASE_URL="https://sub2api.xsclymj.com/v1"
 export LLM_BASE_URL="https://api.aivr.cc/v1"
-# export LLM_BASE_URL="https://openrouter.ai/api/v1"
 export OPENAI_API_KEY="${OPENAI_API_KEY:-}"
 
 
 export LABEL_STUDIO_BASE_URL=https://pre-label-studio.pyromind.ai
 export LABEL_STUDIO_PORTAL_BASE_URL=https://pre-label-studio.pyromind.ai
 
-#export LLM_MODEL="openai/deepseek-v4-pro"
-#export LLM_BASE_URL="https://api.deepseek.com"
 if [[ -z "${OPENAI_API_KEY:-}" ]]; then
   echo "ERROR: OPENAI_API_KEY is required. Export it before running start_inference.sh." >&2
   exit 1
 fi
 
-
-# export DF_API_BASE_URL="https://openrouter.ai/api/v1"
-# export DF_API_URL="https://openrouter.ai/api/v1/chat/completions"
 export DF_API_BASE_URL="https://token-plan-cn-east-1.pyromind-asia.cn/v1"
 export DF_API_URL="https://token-plan-cn-east-1.pyromind-asia.cn/v1/chat/completions"
 export DF_MODEL_NAME="deepseek/deepseek-flash"

@@ -1,7 +1,7 @@
 import asyncio
 import json
 import re
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1677,6 +1677,8 @@ async def test_follower_waits_then_uses_verified_scorer_without_agent(
 async def test_checkpoint_summary_waits_for_every_platform_eval_and_retry(
     eval_session, watched_checkpoint, watch_request, monkeypatch, provider_failure
 ):
+    from pyromind_runtime.ports.harness import StageAnalysisModelError
+
     adapter, session, ledger, exchange = eval_session
     watch, evidence, first = watched_checkpoint
     storage = Mock()
@@ -1740,8 +1742,6 @@ async def test_checkpoint_summary_waits_for_every_platform_eval_and_retry(
     assert ledger.has_active_attempts(**scope)
     ledger.record(retry, completed(20, "eval"))
     if provider_failure:
-        from pyromind_runtime.ports.harness import StageAnalysisModelError
-
         runner.side_effect = StageAnalysisModelError(
             "provider",
             first_response_received=False,
@@ -1767,6 +1767,49 @@ async def test_checkpoint_summary_waits_for_every_platform_eval_and_retry(
     assert not ledger.has_active_attempts(**scope)
     runner.assert_awaited_once()
     exchange.assert_not_awaited()
+    if not provider_failure:
+        # Simulate the old parser exhausting its generation on a fenced
+        # answer. A second malformed response must not cause a polling loop.
+        legacy = {
+            "error": "invalid_response",
+            "summary_input_key": summary["summary_input_key"],
+            "attempt_ids": summary["attempt_ids"],
+            "reports": summary["reports"],
+        }
+        # A restored legacy receipt can outlive its execution lease history.
+        with closing(ledger.connect()) as db, db:
+            db.execute(
+                "DELETE FROM eval_summary_execution WHERE input_key=?",
+                (legacy["summary_input_key"],),
+            )
+        ledger.record_summary(watch, legacy)
+        assert ledger.has_active_attempts(**scope)
+        runner.reset_mock()
+        runner.side_effect = StageAnalysisModelError(
+            "invalid_response", first_response_received=True, deadline_ms=5000
+        )
+        storage.write.reset_mock()
+        for _ in range(3):
+            await adapter._summarize_checkpoint_watch(
+                session, ledger, watch, storage, steps
+            )
+        assert runner.await_count == 2
+        assert ledger.summary(watch)["error"] == "invalid_response"
+        assert not ledger.has_active_attempts(**scope)
+        storage.write.assert_not_called()
+
+        path = f"{watch['directory']}/checkpoint-30"
+        third = {**evidence, "step": 30, "checkpoint": path, "model_path": path}
+        added, _ = register_ready(ledger, watch, third, directory=path)
+        ledger.record(added, completed(30, "eval-stage"))
+        steps = ledger.remember_watch_steps(watch, {30})
+        runner.reset_mock(side_effect=True)
+        await adapter._summarize_checkpoint_watch(
+            session, ledger, watch, storage, steps
+        )
+        runner.assert_awaited_once()
+        assert ledger.summary(watch)["attempt_ids"] == [first, retry, added]
+        assert ledger.summary(watch)["selected_step"] == 10
 
 
 async def test_eval_watch_reports_latest_attempt_and_safe_blocker(

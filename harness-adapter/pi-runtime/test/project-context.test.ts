@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { ContextFolding, foldingSettings } from "../src/context-folding.js";
+import { projectContext } from "../src/project-context.js";
 import { inputBreakdown } from "../src/observability/recorder.js";
 import { createPiSession } from "../src/pi-session.js";
 import { withOutputReads } from "../src/tool-output.js";
@@ -30,7 +31,7 @@ const recent = Array.from({ length: 10 }, (_, i) => round("c" + i, "file" + i)).
 
 test("project only old tool results and read the exact snapshot after the source changed", async t => {
   const root = await workspace(t);
-  const folder = new ContextFolding(root, [], { mode: "read", keep: 10 });
+  const folder = new ContextFolding(root, [], { mode: "read", keep: 10, minChars: 0 });
   const older = round("x", "a");
   const parallel = round("y", "b", "read", body + "v2");
   const first = older[0], second = parallel[0];
@@ -64,7 +65,7 @@ test("project only old tool results and read the exact snapshot after the source
 
 test("preserve errors, receipts, active sources, media, secrets, ambiguous calls and live rules", async t => {
   const root = await workspace(t);
-  const folder = new ContextFolding(root, ["private-example"], { mode: "all", keep: 10 });
+  const folder = new ContextFolding(root, ["private-example"], { mode: "all", keep: 10, minChars: 0 });
   const failed = round("error", "trace");
   const media = round("image", "photo");
   assert.ok(failed[1].role === "toolResult" && media[1].role === "toolResult");
@@ -84,16 +85,16 @@ test("preserve errors, receipts, active sources, media, secrets, ambiguous calls
 
 test("shadow is read-only, expansion is opt-in and missing storage fails open", async t => {
   const root = await workspace(t);
-  assert.deepEqual(foldingSettings({}), { mode: "read", keep: 10 });
+  assert.deepEqual(foldingSettings({}), { mode: "stage", keep: 10, minChars: 8192 });
   assert.equal(foldingSettings({ PYROMIND_PI_CONTEXT_KEEP_ROUNDS: "-1" }).mode, "off");
   const history = [...round("a", "old"), ...round("b", "logs", "terminal"), ...recent];
   for (const mode of ["shadow", "off"] as const) {
-    const result = await new ContextFolding(root, [], { mode, keep: 10 }).project(history);
+    const result = await new ContextFolding(root, [], { mode, keep: 10, minChars: 0 }).project(history);
     assert.equal(result.stats.shadow_chars > 0, mode === "shadow");
     assert.deepEqual(result.messages, history);
   }
   await mkdir(join(root, "pi"));
-  const all = new ContextFolding(root, [], { mode: "all", keep: 10 });
+  const all = new ContextFolding(root, [], { mode: "all", keep: 10, minChars: 0 });
   await writeFile(join(root, "pi/terminal-output"), "blocked");
   assert.equal((await all.project(history)).stats.unavailable, 2);
   await rm(join(root, "pi/terminal-output"));
@@ -154,11 +155,11 @@ test("an EchoMind session can recover old evidence from a projected model reques
       return text(response, '{"continue":false,"next_action":""}');
     }
     let path = "public_data/data-" + step + ".txt";
-    if (step === 11) {
+    if (step === 12) {
       projected = request.messages.find((m: any) => m.tool_call_id === "lookup-0")?.content;
       path = projected.match(/read (pi\/terminal-output\/\S+) /)?.[1] ?? "";
       if (!path) return text(response, "Missing snapshot");
-    } else if (step === 12) {
+    } else if (step === 13) {
       recovered = request.messages.at(-1).content;
       return text(response, "Verified.");
     }
@@ -170,9 +171,9 @@ test("an EchoMind session can recover old evidence from a projected model reques
   });
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, "pi/terminal-output"), { recursive: true });
-  const evidence = "first observation ".repeat(50) + "sample-912";
-  for (let i = 0; i < 11; i++) {
-    await writeFile(join(root, "public_data/data-" + i + ".txt"), i === 0 ? evidence : "result " + i);
+  const evidence = "first observation ".repeat(255) + "sample-912";
+  for (let i = 0; i < 12; i++) {
+    await writeFile(join(root, "public_data/data-" + i + ".txt"), i < 2 ? evidence : "result " + i);
   }
   const { session } = await createPiSession({ ...config, terminal_backend: "os-sandbox",
     project_dialogue: true, tool_allowlist: ["read"] }, peer);
@@ -188,7 +189,7 @@ test("an EchoMind session can recover old evidence from a projected model reques
 
 test("repeated reads need identical bytes and range, and a replaced snapshot cannot be read", async t => {
   const root = await workspace(t);
-  const folder = new ContextFolding(root, [], { mode: "read", keep: 1 });
+  const folder = new ContextFolding(root, [], { mode: "read", keep: 1, minChars: 0 });
   const old = round("before", "probe.txt");
   const changed = round("after", "probe.txt", "read", body + "changed");
   assert.equal((await folder.project([...old, ...changed])).stats.folded, 0);
@@ -209,4 +210,141 @@ test("repeated reads need identical bytes and range, and a replaced snapshot can
   assert.equal((await reader.execute("a", { path })).content[0].text, body);
   await writeFile(join(root, path), "wrong");
   await assert.rejects(reader.execute("b", { path }), /Cannot read tool output/);
+});
+
+test("only batch new savings and preserve verified references across small updates", async t => {
+  const root = await workspace(t);
+  await mkdir(join(root, "pi/terminal-output"), { recursive: true });
+  const folder = new ContextFolding(root, [], { mode: "read", keep: 1, minChars: 1000 });
+  const first = round("a", "chapter1", "read", "A".repeat(800));
+  const next = round("b", "chapter2", "read", "B".repeat(800));
+  const history = [...first, ...next, ...round("c", "chapter3", "read", "C".repeat(800))];
+  const small = await folder.project(history.slice(0, 4));
+  assert.equal(small.stats.pending_chars, 500);
+  assert.equal(small.stats.folded, 0);
+  const batch = await folder.project(history);
+  assert.equal(batch.stats.folded, 2);
+  const active = [...history, ...round("d", "chapter1")];
+  const held = await folder.project(active);
+  assert.deepEqual(held.messages.slice(0, 4), batch.messages.slice(0, 4));
+  assert.equal(held.stats.pending_chars, 500);
+  assert.equal((await folder.project(active, true)).stats.folded, 3);
+  const changed = [...round("a", "chapter1", "read", "x".repeat(800)), ...active.slice(2)];
+  assert.equal((await folder.project(changed)).messages[1], changed[1]);
+  assert.equal(foldingSettings({ PYROMIND_PI_CONTEXT_FOLD_MIN_CHARS: "-1" }).mode, "off");
+});
+
+test("append bounded evidence updates after complete batches and refresh sensitive state immediately", async () => {
+  const handlers = new Map<string, Function>();
+  const base = "# EchoMind Decision Context\n## Constraints & approvals\n- read only\n## Evidence\n- ";
+  let revision = 0;
+  let memory = base + "A";
+  const history: AgentMessage[] = [{ role: "user", content: "check", timestamp: 1 }];
+  projectContext({
+    memory: true, incremental: true, revision: () => revision, restored: () => false,
+    peer: { request: async () => memory } as any,
+    recorder: { gap: () => assert.fail(), contextProjection() {} },
+  })({ on: (name: string, handler: Function) => handlers.set(name, handler) } as any);
+  const render = async () => (await handlers.get("context")!({ messages: history }, {})).messages;
+  const start = await render();
+  for (const letter of ["B", "C", "D"]) {
+    revision++;
+    memory = base + letter;
+    history.push(...round(letter, "evidence"));
+    const result = await render();
+    assert.deepEqual(result.slice(0, 2), start);
+    assert.equal(result.at(-2).toolCallId, letter);
+    assert.equal(result.at(-1).customType, "pyromind.project_memory_update");
+    assert(result.at(-1).content.endsWith("- " + letter));
+    assert.deepEqual(await render(), result);
+  }
+  const refresh = async (value: string) => {
+    memory = value;
+    history.push(...round(String(++revision), "evidence"));
+    const result = await render();
+    assert.equal(result.length, history.length + 1);
+    assert.equal(result[0].content, memory);
+  };
+  await refresh(base + "E");
+  await refresh(base.replace("read only", "stop") + "F");
+  await refresh(base + "G");
+  await refresh(base + "x".repeat(6001));
+  await refresh(base + "H");
+  const [assistant] = round("parallel", "evidence");
+  assert.ok(assistant.role === "assistant");
+  assistant.content.push({ type: "toolCall", id: "other", name: "read", arguments: {} });
+  history.push(assistant, round("parallel", "evidence")[1]);
+  revision++;
+  memory = base + "I";
+  assert.equal((await render())[0].content, memory);
+  history.push(round("other", "evidence")[1]);
+  revision++;
+  memory = base + "J";
+  assert.equal((await render()).at(-1).customType, "pyromind.project_memory_update");
+  handlers.get("session_compact")!({});
+  assert.equal((await render())[0].content, memory);
+  assert(!history.some(m => m.role === "custom"));
+});
+
+test("only a successful stage handoff ages prior evidence and preserves the last two batches", async t => {
+  const root = await workspace(t);
+  const folder = new ContextFolding(root, [], foldingSettings({}));
+  const term = (id: string, sdk: boolean, value = body) => {
+    const pair = round(id, "", "terminal", value);
+    Object.assign(pair[1], { details: { resultCategory: "success", exitCode: 0, sdk_requested: sdk } });
+    return pair;
+  };
+  const prior = [
+    ...term("inspect", false), ...term("sdk", true), ...term("receipt", false, body + " run_id=123"),
+    ...round("evidence", "old.txt"), ...round("one", "one"), ...round("two", "two"),
+  ];
+  const handoff = (kind: string, status: string): AgentMessage => ({
+    role: "custom", customType: "pyromind.external_task", display: false, content: "event",
+    details: { task_id: "x", kind, status }, timestamp: 0,
+  });
+  for (const event of [handoff("project_start", "failed"), handoff("workflow_run", "succeeded")]) {
+    assert.equal((await folder.project([...prior, event])).stats.folded, 0);
+  }
+  const input = [...prior, handoff("project_start", "succeeded")];
+  const result = await folder.project(input);
+  assert.equal(result.stats.stage_folded, 2);
+  assert.equal(result.stats.pending_chars, 0);
+  assert.deepEqual(result.messages.slice(2, 7), prior.slice(2, 7));
+  assert.deepEqual(result.messages.slice(8), input.slice(8));
+  assert.deepEqual((await folder.project(input)).messages, result.messages);
+  const legacy = new ContextFolding(root, [], { mode: "read", minChars: 0, keep: 10 });
+  assert.deepEqual((await legacy.project(input)).messages, input);
+});
+
+test("batch small results aging out after a handoff without rewriting a stable prefix", async t => {
+  const folder = new ContextFolding(await workspace(t), [], foldingSettings({}));
+  const boundary: AgentMessage = {
+    role: "custom", customType: "pyromind.external_task", display: false, content: "event",
+    details: { task_id: "x", kind: "report_handoff", status: "succeeded" }, timestamp: 0,
+  };
+  const before = [...round("early", "early.txt"), ...round("late", "late.txt"), ...round("last", "last.txt"), boundary];
+  const first = await folder.project(before);
+  assert.equal(first.stats.stage_folded, 1);
+  const next = [...before, ...recent];
+  const later = await folder.project(next);
+  assert.deepEqual(later.messages.slice(0, before.length), first.messages);
+  assert.ok(later.stats.pending_chars > 0 && later.stats.pending_chars < 8192);
+  assert.equal((await folder.project(next, true)).stats.stage_folded, 3);
+});
+
+test("folded snapshots use exact short names shared with session reads", async t => {
+  const root = await workspace(t);
+  const aliases = new Map<string, string>();
+  const folder = new ContextFolding(root, [], { mode: "stage", keep: 10, minChars: 0 }, aliases);
+  const history = [...round("old", "source.txt"), ...recent];
+  const result = (await folder.project(history)).messages[1];
+  assert.ok(result.role === "toolResult" && result.content[0].type === "text");
+  const path = result.content[0].text.match(/read (pi\/terminal-output\/result-[a-f0-9]{16}\.txt) for snapshot/)![1];
+  const canonical = aliases.get(path)!;
+  assert.match(canonical, /business-tool-[a-f0-9]{64}\.txt$/);
+  const reader = withOutputReads({ name: "read" } as any, root, {} as any, aliases);
+  assert.equal((await reader.execute("fetch", { path })).content[0].text, body);
+  assert.equal((await folder.project([...history, ...round("fetch", path)])).stats.retrieved, 1);
+  await writeFile(join(root, canonical), "corrupt");
+  await assert.rejects(reader.execute("again", { path }), /Cannot read tool output/);
 });

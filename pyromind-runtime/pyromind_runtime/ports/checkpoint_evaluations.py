@@ -17,6 +17,16 @@ class CheckpointSummaryClaim:
     draft_reserved: bool = False
 
 
+def legacy_summary_parse_failure(summary: dict) -> bool:
+    """Only pre-fence-parser failures with a known input can be replayed."""
+    return (
+        summary.get("error") == "invalid_response"
+        and "summary_parser" not in summary
+        and bool(summary.get("summary_input_key"))
+        and bool(summary.get("attempt_ids"))
+    )
+
+
 # asyncio.to_thread propagates this generation to receipt callbacks.
 current_eval_claim: ContextVar[tuple[str, str] | None] = ContextVar(
     "current_eval_claim", default=None
