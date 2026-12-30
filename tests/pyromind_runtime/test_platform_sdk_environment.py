@@ -4926,6 +4926,41 @@ async def test_reconcile_quota_receipt_after_restart(attempt_receipts, local_cou
     legacy.submit.assert_not_called()
 
 
+@pytest.mark.parametrize("delivery", [None, "capacity_rejected", "not_sent"])
+async def test_job_retry_restores_approved_init_and_preflight(
+    attempt_receipts, delivery, monkeypatch
+):
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.adapter.prepare_full_checkpoint_for_inference",
+        Mock(),
+    )
+    adapter, session, ledger, scope, attempt, primary, legacy = attempt_receipts
+    baseline = {"dataset_sha256": "a" * 64, "evaluation_config_sha256": "b" * 64}
+    adapter._checkpoint_comparison_criteria = AsyncMock(
+        return_value={"baseline": baseline}
+    )
+    preflight = {"script_sha256": "c" * 64, "generation": {"max_tokens": 1024}}
+    failure = {"stage": "create_job", "error": "SSLError", "http_status": None}
+    if delivery:
+        failure["delivery"] = delivery
+    proof = {
+        "phase": "creating_job",
+        "out_id": "x",
+        "preflight": preflight,
+        "submission_failure": failure,
+        "job_missing_since": 100,
+    }
+    ledger.record(attempt, proof)
+    primary.read.return_value = proof
+    primary.submit.return_value = {"phase": "submitted", "job_id": 14, "run_id": 41}
+    (row,) = ledger.attempts(*scope)
+    await adapter._checkpoint_eval(session, {**row["config"], "operation": "submit"})
+    primary.submit.assert_called_once()
+    assert primary.submit.call_args.kwargs["init_baseline"] == baseline
+    assert primary.submit.call_args.kwargs["preflight"] == preflight
+    legacy.submit.assert_not_called()
+
+
 async def test_submit_continues_reconciliation_with_matching_job(attempt_receipts):
     adapter, session, ledger, scope, attempt, primary, legacy = attempt_receipts
     proof = {"phase": "creating_run", "job_id": 14}
