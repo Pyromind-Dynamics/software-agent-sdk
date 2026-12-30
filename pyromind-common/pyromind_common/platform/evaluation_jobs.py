@@ -1981,19 +1981,24 @@ class CheckpointEvaluation:
         if (
             failure.get("stage") != "create_job"
             or failure.get("http_status") is not None
-            or failure.get("error") not in {None, "PyroMindAPIError"}
+            or failure.get("error") not in {None, "PyroMindAPIError", "SSLError"}
             or state.get("out_id") != "echomind-eval-" + self.key
+            or any(state.get(k) for k in ("job_id", "run_id", "workflow_id", "task_id"))
         ):
             return False
-        if "job_missing_since" not in state:
+        # A TLS EOF can happen after the POST. Never treat it as unsent.
+        # Require two complete, empty exact lookups across the visibility window.
+        since = state.get("job_missing_since")
+        if since is not None and time.time() - since < 90:
+            return False
+        page = client.evaluations.list_jobs(out_id=state["out_id"])
+        if page.get("total") != 0 or page.get("items") != []:
+            return False
+        if since is None:
             state["job_missing_since"] = time.time()
             write_receipt(self.receipt, state)
             return False
-        if time.time() - state["job_missing_since"] < 90:
-            return False
-        # Name filters can hide an accepted job. Only retry an empty exact scope.
-        page = client.evaluations.list_jobs(out_id=state["out_id"])
-        return page.get("total") == 0 and page.get("items") == []
+        return True
 
     def _timed_checkpoint_inputs(self, baseline: dict) -> tuple[dict, dict | None, int]:
         started = time.monotonic()

@@ -4779,20 +4779,27 @@ class PiAdapter:
                     request,
                 )
 
+            # A resumed Job can be posted again after reconciliation. Keep
+            # the approved Init parameters and validate the original preflight.
+            resuming_job = recorded.get("phase") == "creating_job"
             criteria = None
             if scoring_watch and (
                 not resume_submission
                 or (
-                    recorded.get("phase") == "creating_job"
-                    and recorded.get("submission_failure", {}).get("delivery")
-                    in {"not_sent", "capacity_rejected"}
+                    resuming_job
+                    and (
+                        recorded.get("preflight")
+                        or recorded.get("job_missing_since") is not None
+                        or recorded.get("submission_failure", {}).get("delivery")
+                        in {"not_sent", "capacity_rejected"}
+                    )
                 )
             ):
                 _, criteria = await self._checkpoint_watch_with_criteria(
                     session, scoring_watch
                 )
             baseline = criteria.get("baseline") if criteria else None
-            preflight = gate.preflight
+            preflight = recorded.get("preflight") if resuming_job else gate.preflight
             candidate = None
             if (
                 scoring_watch
