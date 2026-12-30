@@ -6037,6 +6037,7 @@ class PiAdapter:
             _prepare_pi_runtime_directories(root)
             files = PiSessionFiles(root)
             config = _session_config(spec)
+            api_key = _api_key(spec.model_configuration)
             files.initialize(config)
             session = _PiSession(
                 spec.conversation_id,
@@ -6044,7 +6045,11 @@ class PiAdapter:
                 files,
                 config,
                 context,
-                model_configuration=dict(spec.model_configuration),
+                model_configuration={
+                    **spec.model_configuration,
+                    "base_url": config["model"].get("base_url"),
+                    "api_key": api_key,
+                },
                 extra=dict(spec.extra),
                 user_input_enabled=spec.user_input_enabled,
             )
@@ -6054,7 +6059,7 @@ class PiAdapter:
                 workflow_event_id = await self._stage_xyflow(
                     session, dict(spec.workflow_xyflow)
                 )
-            await self._start_runner(session, _api_key(spec.model_configuration))
+            await self._start_runner(session, api_key)
             if workflow_event_id is not None:
                 await self._append_workflow_context(session, workflow_event_id)
             session.queue.put_nowait(_history_synced(session.session_id))
@@ -6115,7 +6120,7 @@ class PiAdapter:
             await self._recover_inflight(session)
             await self._start_runner(
                 session,
-                _api_key({}),
+                session.model_configuration["api_key"],
                 defer_automatic_turns=bool(recovery and recovery.defer_automatic_turns),
             )
             if self._has_execution_workspace(session):
@@ -6247,6 +6252,10 @@ class PiAdapter:
         _prepare_pi_runtime_directories(root)
         files = PiSessionFiles(root)
         config = files.load_session()
+        if require_api_key and (base_url := os.getenv("LLM_BASE_URL")):
+            model = config["model"]
+            model["base_url"] = base_url
+            model["provider"], model["id"] = _resolve_model(model["id"], base_url)
         files.ensure_session_log()
         return _PiSession(
             conversation_id,
@@ -9655,7 +9664,7 @@ def _session_config(spec: SessionSpec) -> dict[str, Any]:
     model = str(
         spec.model_configuration.get("model") or os.getenv("LLM_MODEL") or "gpt-4o"
     )
-    base_url = spec.model_configuration.get("base_url") or os.getenv("LLM_BASE_URL")
+    base_url = os.getenv("LLM_BASE_URL") or spec.model_configuration.get("base_url")
     provider, model_id = _resolve_model(
         model, base_url if isinstance(base_url, str) else None
     )
@@ -9873,11 +9882,10 @@ def _is_workflow_mutation(
 
 
 def _api_key(configuration: dict[str, Any]) -> str:
-    value = (
-        configuration.get("api_key")
-        or os.getenv("LLM_API_KEY")
-        or os.getenv("OPENAI_API_KEY")
-    )
+    env_key = os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY")
+    value = configuration.get("api_key") or env_key
+    if env_key and os.getenv("LLM_BASE_URL"):
+        value = env_key
     if not isinstance(value, str) or not value:
         raise ValueError("Pi requires LLM_API_KEY or OPENAI_API_KEY")
     return value

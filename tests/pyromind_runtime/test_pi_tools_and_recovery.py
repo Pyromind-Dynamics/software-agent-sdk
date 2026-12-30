@@ -304,16 +304,25 @@ async def test_runner_resources_remain_deployment_config_across_session_restore(
     adapter = PiAdapter(
         conversations, terminal_backend="os-sandbox", knowledge_root=knowledge
     )
+    monkeypatch.setenv("LLM_BASE_URL", "https://openrouter.ai/api/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "old-key")
     handle = await adapter.create_session(
         SessionSpec(
             conversation_id="conversation-1",
             user_id="42",
             workspace_root=str(conversations / "conversation-1"),
-            model_configuration={"model": "gpt-5", "api_key": "test-key"},
+            model_configuration={
+                "model": "gpt-5",
+                "base_url": "https://client.example/v1",
+                "api_key": "client-key",
+            },
         ),
         RequestContext(user_id="42"),
     )
     try:
+        assert captured["model"]["base_url"] == "https://openrouter.ai/api/v1"
+        assert captured["model"]["provider"] == "openrouter"
+        assert captured["model"]["api_key"] == "old-key"
         assert captured["knowledge_root"] == str(knowledge.resolve())
         assert captured["skills_directory"] == str(adapter._skills_directory)
     finally:
@@ -321,9 +330,12 @@ async def test_runner_resources_remain_deployment_config_across_session_restore(
 
     files = PiSessionFiles(conversations / handle.session_id)
     persisted = files.load_session()
+    assert persisted["model"]["base_url"] == "https://openrouter.ai/api/v1"
     assert {"skills_directory", "skill_roots", "knowledge_root"}.isdisjoint(persisted)
     monkeypatch.setenv("PYROMIND_SKILLS_PATH", str(configured_skills_directory))
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_BASE_URL", "https://new.example/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "new-key")
+    monkeypatch.setenv("LLM_API_KEY", "stale-key")
     restarted = PiAdapter(conversations, terminal_backend="os-sandbox")
     restored = await restarted.attach_session(
         handle.session_id, RequestContext(user_id="42")
@@ -333,6 +345,12 @@ async def test_runner_resources_remain_deployment_config_across_session_restore(
             configured_skills_directory.resolve()
         )
         assert captured["skill_roots"] == []
+        assert captured["model"]["base_url"] == "https://new.example/v1"
+        assert captured["model"]["provider"] == "openai"
+        assert captured["model"]["api_key"] == "new-key"
+        tool_model = restarted._session(restored.session_id).model_configuration
+        assert tool_model["base_url"] == captured["model"]["base_url"]
+        assert tool_model["api_key"] == captured["model"]["api_key"]
         assert files.load_session() == persisted
     finally:
         await restarted.close(restored)
