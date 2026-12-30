@@ -47,3 +47,11 @@ Frozen Reward 同样由 Watch 自动绑定。所有 checkpoint 在同一 Eval �
 分页核对当前关联下的任务和回调。多个分片或尝试可能共用同一关联值，需核对本次任务与已知 ID。
 查到多条或暂未查到时不要选首条或自动重投。确认未创建后再修复重试。
 正常等待依赖回调，避免轮询或读取未完成产物。
+
+## GRPO 独立读取检查
+
+仅在计划要求且授权覆盖独立运行真实样本时执行。仅获调试授权的任务沿用 [debug-workflow](../../debug-workflow/SKILL.md) 的 `test_mode=True`、`workflow_debug` 和 DebugBudget。测试模式可能成功但读取 0 行，不要反复换文件重试或自动升级成真实执行。
+
+1. 另存小图，只连接已审数据读取器、Dataset、冻结 Reward 配置与 `ModelValidateGRPODataloaderNode`，不含训练节点。沿用原训练集，按授权设置小的正数 `limit`（如 2），`rollout_size` 对齐计划的 `num_generations`。检查不同标签的样本，保留独立预览路径。先对齐已审 `training_data.collator_entry`。未声明自定义入口时保留 Vision 的 DatasetExtra 节点并省略显式 `grpo_collator_entry`，不要把默认字符串写成覆盖值。
+2. 对该独立文件调用 `validate_workflow_dsl(dsl_path=reader_path, test_mode=False)`。仅使用本次校验回执和当前会话签名地址，按 workflow-execution 的 SDK 流程提交一次。调用 `submit_validated_workflow(client, validated_workflow_path, dsl_path=reader_path, out_id=json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["workflow_run"])`。不传调试预算，不占用 Train 的 project_task_out_id、attempt 或 Watch。等待终态，先核验已有任务再考虑重试。
+3. 在当前签名工作流终态回调中调用 `sdk_query(operation="inspect_workflow_task", task_id=studio_task_id)`。优先核对 `nodes[].grpo_reader.metrics` 的 `total_rows`、`validated_rows`、`rollout_size`，不另取整份任务或日志。0 行表示未验证真实样本，缺失字段表示未知。`source="inferred_ports"` 只供排查，不能作为校验通过的依据。另用已有校验回执与工作流核实读取节点身份。实际行数须覆盖约定样本，Vision 还要检查 `grpo_collator_loaded`、`grpo_collator_invoked` 均为真。结合预览确认图片顺序、答案隔离、各模拟 rollout 与标注的对应关系。证据不足时停止推进并排查，不自动重投。模拟结果不能证明真实训练效果。正式训练单独校验并绑定计划与 Watch。

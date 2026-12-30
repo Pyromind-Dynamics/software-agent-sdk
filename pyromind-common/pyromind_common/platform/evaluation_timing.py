@@ -1,14 +1,73 @@
 """Optional, read-only Studio timings for successful local Evaluation Runs."""
 
+from concurrent.futures import Future
 from copy import copy
 from datetime import datetime
 from functools import partial
+from threading import BoundedSemaphore, Thread
 
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.client.models import TrainingTaskResponse
 
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_common.platform.workflows import sdk_request_logging
+
+
+# Token exchange can outlive the SDK's task GET timeout. Never queue optional
+# observations behind slow exchanges, or join them on the report's critical path.
+_TIMING_SLOTS = BoundedSemaphore(4)
+
+
+def start_task_timings(
+    client: PyroMindAPIClient, receipt: dict, run: dict
+) -> Future[dict[str, int]] | None:
+    """Offer one independent lookup. Only results ready at scoring are consumed."""
+    studio = getattr(client, "studio", None)
+    key = getattr(studio, "api_key", None)
+    portal = getattr(studio, "exchange_base_url", None)
+    cluster = getattr(studio, "cluster", None)
+    # Never fall back to process-wide credentials or an implicit route.
+    if not all(isinstance(v, str) and v.strip() for v in (key, portal, cluster)):
+        return None
+    # Do not retain the caller's SDK session, full receipt or report data.
+    evidence = {
+        k: receipt[k]
+        for k in (
+            "run_id",
+            "task_id",
+            "platform_user_id",
+            "submitted_at",
+            "execution_timings_ms",
+        )
+        if k in receipt
+    }
+    identity = {k: run[k] for k in ("id", "run_id", "task_id", "user_id") if k in run}
+    result: Future[dict[str, int]] = Future()
+
+    def probe() -> None:
+        timings: dict[str, int] = {}
+        try:
+            if not result.set_running_or_notify_cancel():
+                return
+            # The caller may close its SDK client as soon as publication returns.
+            with PyroMindAPIClient(
+                api_key=key, base_url=portal, cluster=cluster, timeout=2, max_retries=0
+            ) as isolated:
+                timings = read_task_timings(isolated, evidence, identity)
+        except Exception:
+            timings = {}
+        finally:
+            _TIMING_SLOTS.release()
+        result.set_result(timings)
+
+    if not _TIMING_SLOTS.acquire(blocking=False):
+        return None
+    try:
+        Thread(target=probe, name="eval-task-timings", daemon=True).start()
+    except RuntimeError:
+        _TIMING_SLOTS.release()
+        return None
+    return result
 
 
 def _timestamp(value: datetime | str | None) -> int | None:

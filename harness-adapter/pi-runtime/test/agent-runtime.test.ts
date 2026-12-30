@@ -339,14 +339,17 @@ test("stage tasks queue behind replies, wait for their exact round, and cancel o
   assert.equal(aborts, 0);
 });
 
-function interruptedTurn() {
+function interruptedTurn(prompt = "once", notification?: string) {
   const events: RunnerEvent[] = [];
   const runtime = new PiAgentRuntime({
     emit: (event: RunnerEvent) => events.push(event),
   } as unknown as JsonlRpcPeer);
   const manager = SessionManager.inMemory();
-  manager.appendCustomEntry("pyromind.turn", { runId: "original" });
-  manager.appendMessage({role: "user", content: "once", timestamp: 1});
+  if (notification) manager.appendCustomEntry("pyromind.notification", {
+    runId: notification, message: { details: { kind: "report_handoff" } },
+  });
+  manager.appendCustomEntry("pyromind.turn", { runId: "original", ...(notification && { notification }) });
+  manager.appendMessage({role: "user", content: prompt, timestamp: 1});
   const sent: unknown[] = [];
   Object.assign(runtime, {
     sessionId: "session",
@@ -358,7 +361,7 @@ function interruptedTurn() {
   });
   const request = {
     run_id: "recovery:1", root_run_id: "original", recovery_id: "repair",
-    commands: [{command_id: "original", content: [{type:"text", text:"once"}]}],
+    commands: [{command_id: "original", content: [{type:"text", text:prompt}]}],
     user_recorded: true,
   };
   return { runtime, manager, events, sent, request };
@@ -366,11 +369,93 @@ function interruptedTurn() {
 
 test("missing write receipts prevent dispatch even with the original prompt available", async () => {
   const {runtime, manager, request, events, sent} = interruptedTurn();
+  Object.assign(runtime, {localToolSearch: true});
   manager.appendMessage({...assistant("toolUse") as AssistantMessage,
     content: [{type:"toolCall", id:"call-1", name:"write", arguments:{path:"output"}}]});
   assert.equal(await runtime.handle("turn.recover", {...request,open_operations:["call-1"]}), "submission_unknown");
   assert.equal(sent.length, 0);
   assert.equal(events.length, 0);
+});
+
+test("recovery ignores an aborted generation's unissued write without replaying it", async () => {
+  const { runtime, manager, request, sent } = interruptedTurn("continue", "deferred");
+  manager.appendMessage({ ...assistant("toolUse") as AssistantMessage,
+    content: [{ type: "toolCall", id: "saved", name: "write", arguments: {path: "ready"} }] });
+  manager.appendMessage({ role: "toolResult", toolCallId: "saved", toolName: "write",
+    content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 });
+  manager.appendMessage({ ...assistant("aborted") as AssistantMessage,
+    content: [{ type: "toolCall", id: "draft", name: "write", arguments: {path: "partial"} }] });
+  assert.equal(await runtime.handle("turn.recover", {
+    ...request, commands: [], completed_operations: ["saved"],
+  }), "accepted");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.length, 1);
+  assert.equal((sent[0] as JsonObject).customType, "pyromind.recovery");
+  assert.equal(manager.getBranch().filter(e => e.type === "message" && e.message.role === "toolResult").length, 1);
+});
+
+test("aborted drafts cannot hide an unacknowledged write or contradictory execution evidence", async () => {
+  for (const evidence of ["open", "completed", "other", "duplicate", "receipt"]) {
+    const {runtime, manager, request, sent} = interruptedTurn();
+    if (evidence === "other" || evidence === "duplicate") {
+      manager.appendMessage({ ...assistant("toolUse") as AssistantMessage,
+        content: [{ type: "toolCall", id: evidence === "other" ? "other" : "draft", name: "write", arguments: {} }] });
+    }
+    manager.appendMessage({ ...assistant("aborted") as AssistantMessage,
+      content: [{ type: "toolCall", id: "draft", name: "write", arguments: {} }] });
+    if (evidence === "receipt") manager.appendMessage({
+      role: "toolResult", toolCallId: "draft", toolName: "write",
+      content: [{ type: "text", text: "ok" }], isError: false, timestamp: 3,
+    });
+    assert.equal(await runtime.handle("turn.recover", {
+      ...request,
+      open_operations: evidence === "open" ? ["draft"] : [],
+      completed_operations: evidence === "completed" ? ['turn:["original","draft"]'] : [],
+    }), "submission_unknown", evidence);
+    assert.equal(sent.length, 0);
+  }
+});
+
+test("only a session-local tool_search can recover without a receipt", async () => {
+  for (const localToolSearch of [false, true]) {
+    const { runtime, manager, request, sent } = interruptedTurn();
+    Object.assign(runtime, { localToolSearch });
+    manager.appendMessage({ ...assistant("toolUse") as AssistantMessage,
+      content: [{ type: "toolCall", id: "lookup", name: "tool_search", arguments: { query: "get_available_gpu" } }] });
+    const outcome = await runtime.handle("turn.recover", { ...request, open_operations: ["lookup"] });
+    assert.equal(outcome, localToolSearch ? "accepted" : "submission_unknown");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sent.length, localToolSearch ? 1 : 0);
+    const interrupted = manager.getBranch().filter(e => e.type === "message" && e.message.role === "toolResult" &&
+      e.message.toolCallId === "lookup" && e.message.toolName === "tool_search" && e.message.isError);
+    assert.equal(interrupted.length, localToolSearch ? 1 : 0);
+  }
+});
+
+test("recovery preserves user preflight scope without copying prompts or replacing notification scope", async () => {
+  for (const [prompt, notification, expected] of [
+    ["只预检当前计划，不要保存", undefined, { plan_preflight: true }],
+    ["校验计划并保存", undefined, {}],
+    ["只预检当前计划，不要保存", "report", { kind: "report_handoff" }],
+  ] as const) {
+    const { runtime, manager, request, sent } = interruptedTurn(prompt, notification);
+    manager.appendMessage({ ...assistant("toolUse") as AssistantMessage,
+      content: [{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "input" } }] });
+    assert.equal(await runtime.handle("turn.recover", { ...request, open_operations: ["read-1"] }), "accepted");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual((sent[0] as JsonObject).details, { recovery_id: "repair", root_run_id: "original", ...expected });
+  }
+});
+
+test("a delivered preflight follow-up keeps recovery read-only", async () => {
+  const { runtime, manager, request, sent } = interruptedTurn();
+  const prompt = "只预检当前计划，不要保存";
+  request.commands.push({ command_id: "follow-up", content: [{ type: "text", text: prompt }] });
+  manager.appendCustomEntry("pyromind.command", { id: "follow-up" });
+  manager.appendMessage({ role: "user", content: prompt, timestamp: 2 });
+  assert.equal(await runtime.handle("turn.recover", request), "accepted");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual((sent[0] as JsonObject).details, { recovery_id: "repair", root_run_id: "original", plan_preflight: true });
 });
 
 test("a read missing its result is paired before resuming without another user turn", async () => {

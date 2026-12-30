@@ -80,7 +80,7 @@ def test_resource_shortage_is_tool_error_and_exposes_only_selected_node_resource
         calls.append((url, kwargs))
         return _valid_response() if url.endswith("/dsl/validate") else response
 
-    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx.Client, "post", staticmethod(post))
     result = ResourceValidatedWorkflowDslExecutor(
         headers={"authorization": "Bearer test"}
     )(ValidateWorkflowDslAction(dsl="train = Train()", name="demo"))
@@ -113,9 +113,9 @@ def test_legacy_node_options_are_not_exposed_to_agent(monkeypatch):
         {"gpu_count": 4, "cpu_cores": 16, "mem_gib": 64, "node": "private-host"}
     ]
     monkeypatch.setattr(
-        httpx,
+        httpx.Client,
         "post",
-        lambda url, **kwargs: (
+        lambda _client, url, **kwargs: (
             _valid_response() if url.endswith("/dsl/validate") else response
         ),
     )
@@ -143,7 +143,7 @@ def test_structural_failure_does_not_query_resources(monkeypatch):
             },
         )
 
-    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx.Client, "post", staticmethod(post))
     result = ResourceValidatedWorkflowDslExecutor()(
         ValidateWorkflowDslAction(dsl="bad")
     )
@@ -184,7 +184,9 @@ def test_resource_malformed_issues_cannot_silently_pass(monkeypatch, issues):
 def test_resource_endpoint_can_be_explicitly_configured(monkeypatch):
     calls = []
     monkeypatch.setattr(
-        httpx, "post", lambda url, **kw: calls.append(url) or _valid_response()
+        httpx.Client,
+        "post",
+        lambda _client, url, **kw: calls.append(url) or _valid_response(),
     )
     executor = ResourceValidatedWorkflowDslExecutor(
         endpoint_url="https://custom/schema",
@@ -234,7 +236,7 @@ async def test_pi_validation_uses_new_resource_checker(tmp_path, monkeypatch):
             _valid_response() if url.endswith("/dsl/validate") else _resource_response()
         )
 
-    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx.Client, "post", staticmethod(post))
     result = await execute_validation_tool(
         LocalWorkspace(working_dir=tmp_path),
         {"dsl_path": "workflow.py"},
@@ -276,7 +278,7 @@ def test_sft_tracking_default_is_in_checked_graph_and_receipt(monkeypatch, defer
         checked.append(kwargs["json"]["workflow"])
         return _resource_response(valid=True)
 
-    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx.Client, "post", staticmethod(post))
     result = ResourceValidatedWorkflowDslExecutor(defer_resource_check=defer)(
         ValidateWorkflowDslAction(dsl="workflow = server_graph()")
     )
@@ -326,7 +328,9 @@ def test_missing_validated_workflow_fails_without_resource_request(
     calls = []
     response = _structure_valid_response()
     response.json()["data"]["workflow"] = workflow
-    monkeypatch.setattr(httpx, "post", lambda url, **kw: calls.append(url) or response)
+    monkeypatch.setattr(
+        httpx.Client, "post", lambda _client, url, **kw: calls.append(url) or response
+    )
     result = ResourceValidatedWorkflowDslExecutor()(
         ValidateWorkflowDslAction(dsl="test")
     )
@@ -347,7 +351,7 @@ def test_sdk_preparation_returns_the_actual_resource_checked_graph(
         checked.append(kwargs["json"]["workflow"])
         return _resource_response(valid=True)
 
-    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx.Client, "post", staticmethod(post))
     result = ResourceValidatedWorkflowDslExecutor()(
         ValidateWorkflowDslAction(dsl="workflow = server_graph()", test_mode=test_mode)
     )
@@ -385,3 +389,66 @@ def test_resource_outage_is_distinct_from_invalid_workflow():
     assert (
         "RESOURCE_CHECK_FAILED" in result.text and "DSL is invalid" not in result.text
     )
+
+
+@pytest.mark.parametrize("cookie", [None, "session=original"])
+def test_validation_transport_is_scoped_and_rejects_response_cookies(
+    monkeypatch, cookie
+):
+    calls = []
+    clients = []
+    original = httpx.Client.send
+
+    def send(client, request, **kwargs):
+        clients.append(client)
+        response = original(client, request, **kwargs)
+        assert not client.cookies
+        return response
+
+    def respond(_transport, request):
+        calls.append(request.url.path)
+        assert request.headers.get("cookie") == cookie
+        assert request.headers["authorization"] == "Bearer original"
+        assert request.headers["x-cluster"] == "example#pre"
+        assert set(request.extensions["timeout"].values()) == {6.25}
+        return httpx.Response(
+            200,
+            json=_valid_response().json(),
+            headers={"Set-Cookie": "session=unexpected; Path=/; Secure"},
+        )
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    headers = {"authorization": "Bearer original", "x-cluster": "example#pre"}
+    if cookie:
+        headers["cookie"] = cookie
+    executor = ResourceValidatedWorkflowDslExecutor(
+        endpoint_url="https://example.invalid/dsl/validate",
+        headers=headers,
+        timeout=6.25,
+    )
+    for _ in range(2):
+        assert executor(ValidateWorkflowDslAction(dsl="test")).valid
+        assert clients[-1].is_closed
+    assert calls == ["/dsl/validate", "/resources/validate"] * 2
+    assert clients[0] is clients[1] and clients[2] is clients[3]
+    assert clients[0] is not clients[2]
+
+
+@pytest.mark.parametrize("failure", ["transport", "resources"])
+def test_validation_transport_error_closes_without_retry(monkeypatch, failure):
+    calls = []
+
+    def post(client, url, **kwargs):
+        calls.append(client)
+        if failure == "transport" or url.endswith("/resources/validate"):
+            raise httpx.ReadTimeout("timeout")
+        return _valid_response()
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    result = ResourceValidatedWorkflowDslExecutor()(
+        ValidateWorkflowDslAction(dsl="test")
+    )
+    assert result.failure_stage == failure and result.retryable and result.is_error
+    assert len(calls) == (1 if failure == "transport" else 2)
+    assert all(client.is_closed for client in calls)

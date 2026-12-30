@@ -58,7 +58,8 @@ class Query(BaseModel):
         default=None,
         pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}$",
         description="Bound Studio ID from context.executions[].platform_task_ids. "
-        "Only get_task also accepts baseline_task_id. Never use plan task_id, "
+        "inspect_workflow_task also accepts the current signed workflow callback "
+        "ID. Only get_task also accepts baseline_task_id. Never use plan task_id, "
         "Eval run_id, attempt_id or out_id.",
     )
     out_id: str | None = Field(default=None, min_length=1, max_length=4096)
@@ -95,7 +96,9 @@ TOOLS = {
         "Before Project activation, get_task "
         "accepts only the verified baseline_task_id from context. In an active "
         "Project, get_task also accepts bound execution task IDs. "
-        "inspect_workflow_task requires an execution task ID. Use iteration_baseline "
+        "inspect_workflow_task requires a bound execution ID or the current "
+        "signed workflow callback ID. It includes grpo_reader metrics when available. "
+        "Use iteration_baseline "
         "only for RL iterations of an active Project (exact task_prompt "
         "before review or approved Reward and prediction "
         "metadata). checkpoint_status reads recorded state. Use attempts[].id "
@@ -315,11 +318,27 @@ def read_platform(client: PyroMindAPIClient, request: Query) -> dict[str, Any]:
         info = inspect_workflow_task(client, request.task_id)
         if info.task_id != request.task_id:
             raise ValueError("Unexpected inspection identity")
-        return {
+        result = {
             "task_id": info.task_id,
             "state": info.task_state,
             "nodes": [n.model_dump(mode="json", exclude={"error"}) for n in info.nodes],
         }
+        readers = [n.grpo_reader for n in info.nodes if n.grpo_reader is not None]
+        if readers:
+            empty = any(
+                reader.metrics.get(key) == 0
+                for reader in readers
+                for key in ("validated_rows", "total_rows")
+            )
+            result["next_action"] = (
+                "Zero rows. No real samples validated. Stop and check the reader. "
+                if empty
+                else "Verify the reviewed reader, sample coverage and rollout. "
+            ) + (
+                "Missing metrics are unknown. inferred_ports is diagnostic only. "
+                "Do not resubmit on missing evidence."
+            )
+        return result
     if not request.out_id:
         raise ValueError("Missing receipt identity")
     items = []

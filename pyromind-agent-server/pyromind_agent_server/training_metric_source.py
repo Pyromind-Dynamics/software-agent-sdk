@@ -57,6 +57,7 @@ from pyromind_runtime.ports.storage import (
 MAX_BYTES = 1024 * 1024
 CHECKPOINT_LOG_BYTES = 2 * MAX_BYTES
 CHECKPOINT_REFRESH_SECONDS = 15
+CHECKPOINT_HISTORY_REFRESH_SECONDS = 60
 PROGRESS_READ_SECONDS = 2
 HISTORY_QUERY = """
 query ProjectTrainingHistory($entity: String!, $project: String!, $run: String!,
@@ -199,6 +200,7 @@ class TaskLogRows:
     epochs: dict[int, dict[str, float]] = field(default_factory=dict)
     gap: bool = False
     progress: TrainingProgress | None = None
+    checkpoint_read_at: float | None = None
 
     def add(self, logs: str, metrics: tuple[MetricConfig, ...]) -> None:
         keys = (
@@ -401,13 +403,28 @@ class TrainingLogState:
 
 
 def checkpoint_history(
-    directory: str, metrics: tuple[MetricConfig, ...], context: RequestContext
+    directory: str,
+    metrics: tuple[MetricConfig, ...],
+    context: RequestContext,
+    previous: TaskLogRows | None = None,
 ) -> TaskLogRows:
     storage = build_evaluation_storage(
         context, timeout=3, max_read_bytes=CHECKPOINT_LOG_BYTES, read_attempts=1
     )
     rows = TaskLogRows()
     steps = sorted(checkpoint_steps(storage, directory), reverse=True)
+    # Keep discovering new checkpoints at the usual cadence. Revalidate even
+    # unchanged paths periodically since a trainer can rewrite its last save.
+    if (
+        steps
+        and previous is not None
+        and previous.checkpoint_read_at is not None
+        and previous.progress is not None
+        and previous.progress.current_step == steps[0]
+        and time.monotonic() - previous.checkpoint_read_at
+        < CHECKPOINT_HISTORY_REFRESH_SECONDS
+    ):
+        return previous
     for step in steps[:2]:
         path = f"{to_storage_api_path(directory)}/checkpoint-{step}/trainer_state.json"
         try:
@@ -437,6 +454,13 @@ def checkpoint_history(
         if isinstance(history, list):
             rows.add("\n".join(json.dumps(item) for item in history), metrics)
             if rows.steps:
+                # Never pin a fallback from an older or incomplete checkpoint.
+                if (
+                    step == steps[0]
+                    and rows.progress.total_steps is not None
+                    and step < rows.progress.total_steps
+                ):
+                    rows.checkpoint_read_at = time.monotonic()
                 break
     return rows
 
@@ -500,6 +524,7 @@ class PlatformTrainingMetricSource:
             hashlib.sha256(
                 json.dumps([context.cookie, context.authorization]).encode()
             ).digest(),
+            binding.project_node_id,
             binding.run_id,
             binding.task_id,
             binding.platform_node_id,
@@ -586,6 +611,10 @@ class PlatformTrainingMetricSource:
                                 state.checkpoint_directory,
                                 metrics,
                                 context,
+                                state.checkpoint_rows
+                                if not binding.is_terminal
+                                and previous_source.startswith("trainer-checkpoint:")
+                                else None,
                             )
                             if saved.steps or saved.progress is not None:
                                 state.checkpoint_rows = saved

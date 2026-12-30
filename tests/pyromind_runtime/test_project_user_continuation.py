@@ -30,11 +30,12 @@ from pyromind_runtime.application.plan_execution import (
 )
 from pyromind_runtime.application.plan_task_update import PlanTaskUpdate
 from pyromind_runtime.application.preparation import Preparations
+from pyromind_runtime.application.turn_recovery import ConversationRecoveryCoordinator
 from pyromind_runtime.domain.commands import UserMessageCommand
 from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.errors import ProductRuntimeError
-from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.events import HarnessEvent, ProductEvent
 from pyromind_runtime.domain.experiment_plans import PlanInput, PlanOutput, PlanResource
 from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.snapshot import (
@@ -134,6 +135,125 @@ async def stopped_project(preparation_setup, ready_request, tmp_path, monkeypatc
         yield case
     finally:
         await runtime.close()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "finish",
+        "interrupted",
+        "already_supervised",
+        "other_run",
+        "scope_changed",
+        "blocked",
+        "stopped",
+        "suspended",
+        "ambiguous",
+    ],
+)
+async def test_steered_immediate_recovery(stopped_project, tmp_path, scenario):
+    case = stopped_project
+    cid = case.project.conversation_id
+    store = case.store
+    coordinator = ConversationRecoveryCoordinator(tmp_path, AsyncMock(), lambda c: c)
+    case.runtime.turn_recovery = coordinator
+    command = UserMessageCommand(
+        command_id="correction", immediate=True, content=(TextContent(text="continue"),)
+    )
+    running, _ = store.append(
+        ProductEvent(
+            conversation_id=cid,
+            type="status.changed",
+            run_id="callback:plan",
+            payload={"status": "running"},
+        )
+    )
+    # A user gate may have retired supervision while the callback kept running.
+    if scenario == "already_supervised":
+        coordinator.event(store, case.context, running)
+
+    async def steer(*args):
+        nonlocal expected
+        expected = store.recovery_record()
+        assert expected
+        if scenario == "blocked":
+            expected = coordinator.save(
+                store, expected, phase="blocked", reason="submission_unknown"
+            )
+        elif scenario == "stopped":
+            coordinator.cancel(store)
+            expected = store.recovery_record()
+        elif scenario == "scope_changed":
+            store.append(
+                running.model_copy(
+                    update={"seq": 0, "event_id": "next", "run_id": "next"}
+                )
+            )
+        elif scenario == "suspended":
+            store.append(
+                ProductEvent(
+                    conversation_id=cid,
+                    type="execution.policy.updated",
+                    payload={"automatic_turns_suspended": True},
+                )
+            )
+        return {
+            **({} if scenario == "ambiguous" else {"accepted": True}),
+            "steered": True,
+            "run_id": "other" if scenario == "other_run" else running.run_id,
+        }
+
+    expected = None
+    case.adapter.send = AsyncMock(side_effect=steer)
+    receipt = await case.runtime.submit_command(cid, command, case.context)
+    current = store.recovery_record()
+    assert current and expected
+    if scenario not in {"finish", "interrupted"}:
+        assert current == expected
+        if scenario == "already_supervised":
+            assert current.pending_commands == (command,)
+        if scenario == "suspended":
+            assert store.load_snapshot().automatic_turns_suspended
+        return
+    assert current.run_id == coordinator.running[cid] == running.run_id
+    assert current.root_run_id == command.command_id and current.command == command
+    coordinator.probe = AsyncMock(return_value=False)
+    await coordinator.heartbeat(cid, command.command_id)
+    assert store.recovery_record() == current
+    coordinator.finish(
+        store,
+        HarnessEvent(
+            session_id=cid,
+            type="run.finished",
+            run_id=running.run_id,
+            payload={"recoverable": "submission_unknown"}
+            if scenario == "interrupted"
+            else {"status": "idle"},
+        ),
+    )
+    assert cid not in coordinator.running
+    if scenario == "interrupted":
+        deferred = store.recovery_record()
+        assert deferred and deferred.phase == "waiting"
+        assert deferred.reason == "submission_unknown"
+        case.adapter.resume_turn = AsyncMock(return_value="history_missing")
+        case.adapter.stop_recovery = AsyncMock()
+        case.adapter.check_execution = AsyncMock()
+        case.adapter.resume_scheduling = AsyncMock()
+        await case.runtime._recover_turn(cid, deferred)
+        case.adapter.resume_turn.assert_awaited_once()
+        assert case.adapter.resume_turn.await_args is not None
+        request = case.adapter.resume_turn.await_args.args[1]
+        assert request["previous_run_id"] == running.run_id
+        assert request["root_run_id"] == command.command_id
+        assert request["user_recorded"] is True
+        blocked = store.recovery_record()
+        assert blocked and blocked.phase == "blocked"
+        assert blocked.reason == "history_missing"
+    else:
+        assert store.recovery_record() is None
+    assert await case.runtime.submit_command(cid, command, case.context) == receipt
+    case.adapter.send.assert_awaited_once()
 
 
 async def _start_user_turn(case, command, *, context=None):
@@ -1477,6 +1597,70 @@ async def test_training_exit_after_save_recovers_only_verified_completion(
         assert not current.training_artifacts_verified
         assert current.state in {"failed", "cancelled"}
         report.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "case_name", ["train", "other", "unsigned", "failed", "passive", "restricted"]
+)
+async def test_successful_train_callback_groups_watch_checks_before_reporting(
+    stopped_project, monkeypatch, case_name
+):
+    case = stopped_project
+    store = case.store
+    run = case.execution.with_platform_binding("234", ("234",))
+    stage = "dataset" if case_name == "other" else "train"
+    case.runtime._record_execution(
+        store, run.model_copy(update={"stage_snapshot": {"kind": stage}})
+    )
+    policy = store.access_policy()
+    policy["command_allowlist"] = ("enqueue_task",)
+    if case_name != "restricted":
+        policy["tool_allowlist"] = (
+            "sdk_query",
+            "training_analysis",
+            "run_checkpoint_eval",
+        )
+    monkeypatch.setattr(store, "access_policy", lambda: policy)
+    monkeypatch.setattr(case.runtime, "checkpoint_evaluations", Mock())
+    ref = TaskCorrelation(
+        conversation_id=case.project.conversation_id,
+        cluster=case.context.x_cluster,
+        task_kind="workflow_run",
+        execution=ProjectTaskReference(
+            project_id=run.project_id,
+            task_id=run.task_id,
+            plan_sequence=run.plan_sequence,
+            attempt=run.plan_attempt,
+        ),
+    )
+    task = ExternalTaskState(
+        kind="workflow_run",
+        task_id="234",
+        submitted_at="2026-12-29T00:00:00Z",
+        updated_at="2026-12-29T00:20:00Z",
+        status="failed" if case_name == "failed" else "succeeded",
+        correlation=ref
+        if case_name == "unsigned"
+        else store.issue_task_correlation(ref),
+    )
+    notice = await case.runtime._task_notification(
+        case.active,
+        store,
+        task,
+        status=task.status,
+        error_summary=None,
+        auto_run=case_name != "passive",
+    )
+    assert notice.trigger_turn == (case_name != "passive")
+    facts = json.loads(notice.hidden_text)
+    instruction = facts.get("reporting_instruction", "")
+    assert ("managed checkpoint Watch" in instruction) == (case_name == "train")
+    if case_name == "train":
+        assert "training_analysis(operation=artifacts)" in instruction
+        assert "checkpoint_status" in instruction
+        assert "[[echomind:reply]]" in instruction
+    if case_name == "failed":
+        assert "retry_instruction" in facts
 
 
 async def test_projection_reuses_owned_version_project(stopped_project, monkeypatch):

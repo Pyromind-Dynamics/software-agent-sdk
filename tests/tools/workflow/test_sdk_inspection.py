@@ -1,5 +1,7 @@
 """Inspect Studio facts through the SDK's native HTTP transport."""
 
+import json
+
 import pytest
 
 from pyromind_common.platform.inspection import (
@@ -55,6 +57,180 @@ def test_sdk_preserves_raw_execution_state_without_guessing_from_dates(
     assert studio_http.requests == [("/studio/tasks/1304", {})]
     assert studio_http.headers[0]["Authorization"] == "Bearer test-ticket"
     assert "Cookie" not in studio_http.headers[0]
+
+
+@pytest.fixture
+def grpo_reader():
+    # Studio 0.1.24 task detail has a list of named input/output parameters.
+    names = (
+        "dataset_config reward_config limit preview_html_path "
+        "rollout_size verbose check_reasoning"
+    )
+    return {
+        "node_id": 11,
+        "node_code": "probe",
+        "task_id": 1304,
+        "status": "Succeeded",
+        "input": [{"name": key, "value": "private-input"} for key in names.split()],
+        "outputs": [
+            {"name": "metrics_json", "truncated": False},
+            {"name": "output_preview_path", "value": "private-path"},
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("total", "validated", "invoked", "typed"),
+    [
+        (0, 0, False, False),
+        (0, 0, False, True),
+        (1050, 2, True, False),
+        (1050, 2, True, True),
+    ],
+)
+def test_grpo_reader_projection(
+    studio_http,
+    direct_sdk,
+    inspection_payload,
+    grpo_reader,
+    total,
+    validated,
+    invoked,
+    typed,
+):
+    # Redacted scalar samples from two empty debug tasks and one real reader.
+    evidence = dict(
+        total_rows=total,
+        validated_rows=validated,
+        rollout_size=4,
+        grpo_collator_loaded=invoked,
+        grpo_collator_invoked=invoked,
+    )
+    grpo_reader["outputs"][0]["value"] = json.dumps(
+        {
+            **evidence,
+            "sample_keys": ["private-sample"],
+            "reward_validation": {"key": "private-result"},
+        }
+    )
+    task = inspection_payload["data"]
+    task.update(nodes=[grpo_reader], status="Succeeded")
+    if typed:
+        task["workflow"] = {
+            "nodes": [
+                {"id": "probe", "data": {"nodeType": "ModelValidateGRPODataloaderNode"}}
+            ]
+        }
+    studio_http.responses.append((200, inspection_payload))
+    result = inspect_workflow_task(direct_sdk, "1304")
+    assert studio_http.requests == [("/studio/tasks/1304", {})]
+    assert "private-" not in result.model_dump_json()
+    assert result.nodes[0].node_type == (
+        "ModelValidateGRPODataloaderNode" if typed else None
+    )
+    reader = result.nodes[0].grpo_reader
+    assert reader and reader.source == ("node_type" if typed else "inferred_ports")
+    assert reader.metrics == evidence
+    assert reader.metrics["grpo_collator_invoked"] is invoked
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unrelated",
+        "ambiguous",
+        "incomplete_ports",
+        "incomplete_metrics",
+        "definition_only",
+        "conflict",
+        "other_task",
+        "truncated",
+        "duplicate",
+        "duplicate_key",
+        "invalid_json",
+        "oversize",
+        "wrong_shape",
+    ],
+)
+def test_uncertain_grpo_metrics_do_not_change_node_facts(
+    studio_http,
+    direct_sdk,
+    inspection_payload,
+    grpo_reader,
+    case,
+):
+    node = grpo_reader
+    data = inspection_payload["data"]
+    data.update(nodes=[node], status="Succeeded")
+    output = node["outputs"][0]
+    output["value"] = json.dumps(
+        dict(
+            total_rows=3,
+            validated_rows=2,
+            rollout_size=4,
+            grpo_collator_loaded=True,
+            grpo_collator_invoked=True,
+        )
+    )
+    if case == "unrelated":
+        node["node_type"] = "Other"
+    elif case == "ambiguous":
+        data["nodes"].append({**node, "node_id": 12, "node_code": "other"})
+    elif case == "incomplete_ports":
+        node["input"].pop()
+    elif case == "incomplete_metrics":
+        output["value"] = '{"validated_rows": 2}'
+    else:
+        node["node_type"] = "ModelValidateGRPODataloaderNode"
+        if case == "definition_only":
+            data.update(nodes=[], workflow={"nodes": [node]})
+        elif case == "conflict":
+            data["workflow"] = {"nodes": [{"id": "probe", "node_type": "Other"}]}
+        elif case == "other_task":
+            node["task_id"] = 1305
+        elif case == "truncated":
+            output["truncated"] = True
+        elif case == "duplicate":
+            node["outputs"].append(output)
+        elif case == "duplicate_key":
+            output["value"] = '{"validated_rows":0,"validated_rows":2}'
+        elif case == "invalid_json":
+            output["value"] = '{"validated_rows":2,'
+        elif case == "oversize":
+            output["value"] += " " * 65536
+        elif case == "wrong_shape":
+            output["value"] = ["private-value"]
+    studio_http.responses.append((200, inspection_payload))
+    result = inspect_workflow_task(direct_sdk, "1304")
+    assert result.task_state == "succeeded"
+    assert all(
+        n.state == "succeeded" and "grpo_reader" not in n.model_dump()
+        for n in result.nodes
+    )
+    assert len(studio_http.requests) == 1
+
+
+def test_partial_typed_metrics_never_coerce_or_invent_missing_values(
+    studio_http,
+    direct_sdk,
+    inspection_payload,
+    grpo_reader,
+):
+    grpo_reader["node_type"] = "ModelValidateGRPODataloaderNode"
+    grpo_reader["outputs"][0]["value"] = json.dumps(
+        dict(
+            total_rows=True,
+            validated_rows=-1,
+            rollout_size="4",
+            grpo_collator_loaded=1,
+            grpo_collator_invoked=False,
+        )
+    )
+    inspection_payload["data"].update(nodes=[grpo_reader], status="Succeeded")
+    studio_http.responses.append((200, inspection_payload))
+    result = inspect_workflow_task(direct_sdk, "1304")
+    reader = result.nodes[0].grpo_reader
+    assert reader and reader.metrics == {"grpo_collator_invoked": False}
 
 
 def test_sdk_selects_node_code_but_reads_log_with_database_id_and_true_tail(

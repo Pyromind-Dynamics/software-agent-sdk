@@ -839,3 +839,119 @@ def test_fresh_iteration_init_requires_approved_graph_and_claims_run_once(
     with pytest.raises(ValueError, match="iteration-init.json"):
         workflows.submit_workflow(client, graph, out_id="signed")
     submit.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["measured", "estimated", "overflow"])
+def test_prediction_auto_context_sizes_and_freezes_in_one_pass(
+    tmp_path, monkeypatch, mode
+):
+    from PIL import Image
+
+    from pyromind_common.platform import evaluation, token_budget
+
+    (tmp_path / ".agents").symlink_to(Path(__file__).resolve().parents[3] / ".agents")
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "public_data" / "validation.jsonl"
+    source.parent.mkdir()
+    Image.new("RGB", (40, 40)).save(source.parent / "a.png")
+    source.write_text(
+        "".join(
+            json.dumps({"id": str(i), "q": "Inspect", "imgs": ["a.png"]}) + "\n"
+            for i in range(128)
+        )
+    )
+
+    def mounted(cls, path):
+        return cls(Path(path), f"/workspace/{Path(path).relative_to(tmp_path)}")
+
+    calls = []
+
+    def measure(request):
+        calls.append(request)
+        [(name, line, _, vision)] = request["samples"]
+        assert vision and request["instruction"] == "Detect"
+        if mode == "estimated":
+            return "processor unavailable"
+        return [[name, line, 1000, 1500 if mode == "overflow" else 4096]], "python"
+
+    original = token_budget._input_request
+
+    def local_request(stage, model, datasets, fields, instruction, mount):
+        assert str(next(iter(datasets))).endswith("public_data/validation.jsonl")
+        return original(
+            stage, str(tmp_path), {source: 0}, fields, instruction, str(tmp_path)
+        )
+
+    monkeypatch.setattr(StagingDirectory, "mounted", classmethod(mounted))
+    monkeypatch.setattr(evaluation, "_small_dense_vision_model", lambda path: True)
+    monkeypatch.setattr(token_budget, "_input_request", local_request)
+    monkeypatch.setattr(token_budget, "_measure_inputs", measure)
+
+    def stage(expected=None):
+        return evaluation.stage_prediction_init(
+            source_path="public_data/validation.jsonl",
+            expected_dataset_sha256=expected,
+            mapping={"user_prompt_field": "q", "media_field": "imgs"},
+            model_path="/workspace/models/small",
+            model_source={"type": "storage"},
+            task_prompt="Detect",
+            gpu_count=1,
+            gpu_product="H20",
+            max_model_len="auto",
+        )
+
+    with pytest.raises(ValueError, match="changed after split audit"):
+        stage("0" * 64)
+    assert not calls
+    if mode == "overflow":
+        with pytest.raises(ValueError, match="Init requires 2024 tokens"):
+            stage()
+        assert len(calls) == 1
+        assert not list(tmp_path.rglob("workflow.py"))
+        return
+    result = stage(hashlib.sha256(source.read_bytes()).hexdigest())
+    assert len(calls) == 1 and result["context_source"] == mode
+    path = Path(result["workflow_path"])
+    frozen = json.loads((path.parent / "evaluation-definition.json").read_bytes())
+    capacity = int(result["max_model_len"])
+    assert frozen["inference"]["max_model_len"] == capacity
+    assert f"max_model_len={capacity}" in path.read_text()
+    assert frozen["evaluation_config"]["generation"]["workers"] == (
+        8 if mode == "measured" else 4
+    )
+    if mode == "measured":
+        assert frozen["measured_input_tokens"] == 1000 and capacity == 2304
+    else:
+        assert "measured_input_tokens" not in frozen and capacity > 1024
+
+
+@pytest.mark.parametrize("prompt", ["", "  \n", None])
+def test_prediction_init_rejects_blank_instruction_before_manifest_read(
+    tmp_path, monkeypatch, prompt
+):
+    from pyromind_common.platform import evaluation
+
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "public_data" / "validation.jsonl"
+    source.parent.mkdir()
+    source.write_text('{"prompt":"Find", "system_prompt":"Detect"}\n')
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a rejected task_prompt should not read the dataset")
+
+    monkeypatch.setattr(StagingDirectory, "mounted", unexpected)
+    monkeypatch.setattr(evaluation.hashlib, "file_digest", unexpected)
+    with pytest.raises(ValueError, match="task_prompt.*system_prompt_field"):
+        evaluation.stage_prediction_init(
+            source_path="public_data/validation.jsonl",
+            mapping={
+                "user_prompt_field": "prompt",
+                "system_prompt_field": "system_prompt",
+            },
+            model_path="/workspace/models/small",
+            model_source={"type": "storage"},
+            task_prompt=prompt,
+            gpu_count=1,
+            gpu_product="H20",
+        )
+    assert not (tmp_path / "public_data/init").exists()

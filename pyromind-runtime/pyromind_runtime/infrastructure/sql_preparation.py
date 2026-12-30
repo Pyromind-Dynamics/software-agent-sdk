@@ -141,19 +141,49 @@ class SQLPreparationStore:
             )
             return result.rowcount == 1
 
-    def _row(self, conn, owner):
-        row = (
-            conn.execute(
-                sa.select(preparations)
-                .where(preparations.c.owner_key == owner_key(owner))
-                .with_for_update()
-            )
-            .mappings()
-            .first()
+    @staticmethod
+    def _preparation_query(owner: PlanOwner):
+        return (
+            sa.select(preparations)
+            .where(preparations.c.owner_key == owner_key(owner))
+            .with_for_update()
         )
+
+    def _row(self, conn, owner):
+        row = conn.execute(self._preparation_query(owner)).mappings().first()
         if row is None:
             raise PermissionError("preparation not found")
         return row
+
+    def read_preparation_snapshot(
+        self, owner: PlanOwner
+    ) -> tuple[PreparationState, ProjectView | None, ProjectIdentity | None]:
+        # Keep the locking read on preparation only. A reserved project identity
+        # remains visible even before activation or after restarting a plan.
+        prep = self._preparation_query(owner).subquery()
+        query = sa.select(
+            projects,
+            prep.c.document,
+            (prep.c.project_id == projects.c.project_id).label("bound"),
+        ).select_from(
+            prep.outerjoin(projects, prep.c.owner_key == projects.c.owner_key)
+        )
+        with self.engine.connect() as conn:
+            row = conn.execute(query).mappings().first()
+        if row is None:
+            raise PermissionError("preparation not found")
+        state = PreparationState.model_validate(row["document"])
+        if row["project_id"] is None:
+            return state, None, None
+        identity = ProjectIdentity(
+            project_id=row["project_id"], name=row["name"], cluster=row["cluster"]
+        )
+        project = (
+            self._project(row, state)
+            if row["bound"] and row["creation_command_id"]
+            else None
+        )
+        return state, project, identity
 
     def get(self, owner: PlanOwner) -> PreparationState:
         with self.engine.connect() as conn:

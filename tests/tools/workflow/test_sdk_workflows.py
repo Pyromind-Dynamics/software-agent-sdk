@@ -42,6 +42,7 @@ from pyromind_common.platform.workflows import (
     WorkflowPreparationError,
     WorkflowSubmissionUncertain,
     prepare_debug_workflow,
+    prepare_sft_tracking,
     prepare_workflow,
     project_task_out_id,
     submit_debug_workflow,
@@ -125,12 +126,7 @@ def test_managed_main_agent_cannot_submit_studio_evaluation(monkeypatch, data):
     client.studio.create.assert_not_called()
 
 
-def test_managed_sft_init_binds_validated_graph_and_both_receipts(
-    tmp_path, monkeypatch, direct_sdk, studio_http
-):
-    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
-    monkeypatch.setenv("PYROMIND_TRAIN_SUBMISSION_DIRECTORY", str(tmp_path))
-    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+def _staged_init(tmp_path):
     run = uuid4()
     relative = f".pyromind-agent/owner/public_data/init/runs/{run}"
     folder = tmp_path / relative
@@ -161,6 +157,164 @@ def test_managed_sft_init_binds_validated_graph_and_both_receipts(
     )
     graph = DslConverter().from_python(staged.dsl, name=staged.name)
     graph["id"] = "validated-init"
+    return run, folder, staged, graph
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "missing_context",
+        "other_owner",
+        "project",
+        "wrong_mode",
+        "training",
+        "changed",
+        "wrong_declaration",
+        "bad_replay",
+        "missing_receipt",
+        "wrong_receipt",
+        "uncertain",
+        "overlap",
+        "rejected",
+    ],
+)
+def test_submit_prediction_init(
+    case, tmp_path, monkeypatch, direct_sdk, studio_http, capsys
+):
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PYROMIND_PREPARATION_CONVERSATION_ID", "owner")
+    monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", '{"evaluation":"signed-init"}')
+    monkeypatch.setenv("PYROMIND_PROJECT_EXECUTIONS", "[]")
+    client = MagicMock()
+    client.return_value.__enter__.return_value = direct_sdk
+    monkeypatch.setattr(sdk_workflows, "PyroMindAPIClient", client)
+    run, folder, staged, graph = _staged_init(tmp_path)
+    assert staged.replay_declaration_path is not None
+    declaration = staged.replay_declaration_path
+    if case == "missing_context":
+        monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", '{"workflow_run":"other"}')
+    if case == "other_owner":
+        monkeypatch.setenv("PYROMIND_PREPARATION_CONVERSATION_ID", "other")
+    if case == "project":
+        monkeypatch.setenv("PYROMIND_PROJECT_EXECUTIONS", "[{}]")
+    if case == "wrong_mode":
+        (folder / "evaluation_config.json").write_text('{"mode":"agent_rubric"}')
+    if case == "training":
+        graph["nodes"].append({"id": "3", "data": {"nodeType": "ModelTrainSFTNode"}})
+    if case == "wrong_declaration":
+        declaration = tmp_path / "replay-declaration.json"
+        declaration.write_bytes(staged.replay_declaration_path.read_bytes())
+    if case == "bad_replay":
+        declaration.write_text('{"node_bindings":{"unknown":{}}}')
+    document = json.dumps(graph).encode()
+    path = tmp_path / (hashlib.sha256(document).hexdigest() + ".json")
+    path.write_bytes(document + (b" " if case == "changed" else b""))
+    receipt = tmp_path / "agent-runs/owner/prepare-init.json"
+    if case == "missing_receipt":
+        monkeypatch.setattr(
+            sdk_workflows, "_save_submission_receipt", MagicMock(side_effect=OSError)
+        )
+    if case == "wrong_receipt":
+
+        def save(path, data):
+            path.write_text(json.dumps({**data, "run_id": str(uuid4())}))
+
+        monkeypatch.setattr(sdk_workflows, "_save_submission_receipt", save)
+
+    def submit():
+        sdk_workflows.submit_prediction_init(path, declaration)
+
+    if case == "overlap":
+        create = sdk_workflows.create_studio_task
+
+        def overlap(*args, **kwargs):
+            # A second caller has passed the same initial receipt check.
+            monkeypatch.setattr(sdk_workflows, "create_studio_task", create)
+            with pytest.raises(ValueError, match="Do not resubmit"):
+                submit()
+            return create(*args, **kwargs)
+
+        monkeypatch.setattr(sdk_workflows, "create_studio_task", overlap)
+        studio_http.responses.append(
+            (
+                200,
+                {"data": {"task_id": "124", "name": staged.name, "status": "Pending"}},
+            )
+        )
+        submit()
+        assert len(studio_http.requests) == 1
+        assert json.loads(receipt.read_bytes())["task_id"] == "124"
+        return
+    if case == "rejected":
+        studio_http.responses.extend(
+            [
+                (403, {"message": "rejected"}),
+                (
+                    200,
+                    {
+                        "data": {
+                            "task_id": "124",
+                            "name": staged.name,
+                            "status": "Pending",
+                        }
+                    },
+                ),
+            ]
+        )
+        with pytest.raises(PyroMindAPIError):
+            submit()
+        assert not receipt.exists()
+        submit()
+        assert len(studio_http.requests) == 2
+        assert json.loads(receipt.read_bytes())["task_id"] == "124"
+        return
+    if case == "uncertain":
+        studio_http.responses.append((503, {"detail": "not confirmed"}))
+        with pytest.raises(WorkflowSubmissionUncertain):
+            submit()
+        with pytest.raises(ValueError, match="Do not resubmit"):
+            submit()
+        assert len(studio_http.requests) == 1 and not receipt.exists()
+        assert not capsys.readouterr().out
+        return
+    if case not in {"ok", "missing_receipt", "wrong_receipt"}:
+        with pytest.raises(ValueError):
+            submit()
+        assert not studio_http.requests and not receipt.exists()
+        return
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "124", "name": staged.name, "status": "Pending"}})
+    )
+    if case == "ok":
+        submit()
+        assert json.loads(receipt.read_bytes())["run_id"] == str(run)
+        with pytest.raises(ValueError, match="Do not resubmit"):
+            submit()
+    else:
+        with pytest.raises(RuntimeError, match="accepted.*Do not resubmit"):
+            submit()
+    client.assert_called_once_with(max_retries=0)
+    if case != "ok":
+        with pytest.raises(ValueError, match="Do not resubmit"):
+            submit()
+    assert len(studio_http.requests) == 1
+    sent = studio_http.requests[0][1]["workflow"]
+    assert sent["execution_argos"][0] == {"out_id": "signed-init"}
+    assert sdk_workflows.detach_replay_declaration(sent)[1]
+    assert json.loads(capsys.readouterr().out) == {
+        "task_id": "124",
+        "status": "Pending",
+    }
+
+
+def test_managed_sft_init_binds_validated_graph_and_both_receipts(
+    tmp_path, monkeypatch, direct_sdk, studio_http
+):
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PYROMIND_TRAIN_SUBMISSION_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+    run, folder, staged, graph = _staged_init(tmp_path)
     identity: dict = dict(project_id="project", task_id="bench", attempt=2)
     route = dict(
         conversation_id="owner",
@@ -689,8 +843,9 @@ def test_submission_requires_platform_wandb_builder(builder, studio_http, direct
 
 
 @pytest.mark.parametrize("api_key", [None, "Auto-fill", "explicit-test-value"])
-def test_sft_submission_defaults_only_omitted_wandb_key(
-    monkeypatch, studio_http, direct_sdk, api_key
+@pytest.mark.parametrize("node_type", ["ModelTrainSFTNode", "ModelTrainGRPONode"])
+def test_training_submission_defaults_only_omitted_wandb_key(
+    monkeypatch, studio_http, direct_sdk, api_key, node_type
 ):
     monkeypatch.delenv("WANDB_API_KEY", raising=False)
     config = {"wandb_project": "winogrande-sft", "wandb_name": "wg-train-a1"}
@@ -707,13 +862,13 @@ def test_sft_submission_defaults_only_omitted_wandb_key(
                     "config": config,
                 },
             },
-            {"id": "sft", "data": {"nodeType": "ModelTrainSFTNode", "config": {}}},
+            {"id": "train", "data": {"nodeType": node_type, "config": {}}},
         ],
         "edges": [
             {
                 "source": "tracking",
                 "sourceHandle": "wandb_config",
-                "target": "sft",
+                "target": "train",
                 "targetHandle": "wandb_config",
             }
         ],
@@ -744,6 +899,31 @@ def test_sft_submission_defaults_only_omitted_wandb_key(
         "wandb_api_key": api_key or "Auto-fill",
     }
     assert graph["nodes"][0]["data"]["config"] == original
+
+
+def test_grpo_tracking_does_not_opt_in_or_override_disabled_settings():
+    config = {"wandb_project": "explicit"}
+    graph = {
+        "nodes": [
+            {
+                "id": "log",
+                "data": {
+                    "nodeType": "PyroMindWandbConfigBuilderNode",
+                    "config": config,
+                },
+            },
+            {"id": "train", "data": {"nodeType": "ModelTrainGRPONode"}},
+        ],
+        "edges": [],
+    }
+    assert prepare_sft_tracking(graph) is graph
+    assert "wandb_api_key" not in config
+    graph["edges"].append(
+        {"source": "log", "target": "train", "targetHandle": "wandb_config"}
+    )
+    config["wandb_api_key"] = ""
+    assert prepare_sft_tracking(graph) is graph
+    assert config["wandb_api_key"] == ""
 
 
 def _inference_graph(output="/workspace/datasets/eval/run with spaces"):
@@ -2772,6 +2952,77 @@ def test_grpo_reader_probe_never_claims_train(
         {"out_id": "debug"},
         {"execution_mode": "test"},
     ]
+
+
+@pytest.mark.parametrize("reviewed", [None, "project.custom:collate"])
+def test_grpo_reader_real_sample_uses_session_and_reviewed_collator(
+    studio_http, direct_sdk, monkeypatch, tmp_path, reviewed
+):
+    path = "/workspace/train.jsonl"
+    entry = {
+        "project_id": "p",
+        "task_id": "train",
+        "attempt": 1,
+        "is_current_turn": True,
+        "out_ids": {"workflow_run": "train"},
+        "requires_checkpoint_watch": True,
+        "reward_manifest_sha256": "a" * 64,
+        "training_data": {
+            "splits": {"train": path},
+            "train_fields": {"image_field": "images", "assistant_response_field": "gt"},
+            "collator_entry": reviewed,
+        },
+    }
+    monkeypatch.setenv("PYROMIND_PROJECT_EXECUTIONS", json.dumps([entry]))
+    monkeypatch.setenv(
+        "PYROMIND_TASK_CONTEXTS", '{"workflow_debug":"debug","workflow_run":"run"}'
+    )
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+
+    def node(identity, kind, **config):
+        return {"id": identity, "data": {"nodeType": kind, "config": config}}
+
+    extra = node("extra", "DatasetExtraConfigBuilderNode")
+    graph = {
+        "name": "reader-check",
+        "id": "probe",
+        "nodes": [
+            node("vision", "DatasetConfigBuilderVisionNode"),
+            extra,
+            node("data", "DatasetConfigBuilderNode", train_data_path=path),
+            node("probe", "ModelValidateGRPODataloaderNode", limit=2, rollout_size=4),
+        ],
+        "edges": [
+            {"source": source, "target": target, "targetHandle": port}
+            for source, target, port in [
+                ("vision", "data", "dataset_kind_config"),
+                ("extra", "data", "dataset_extra_config"),
+                ("data", "probe", "dataset_config"),
+            ]
+        ],
+    }
+    with pytest.raises(ValueError, match="session workflow_run"):
+        submit_workflow(direct_sdk, graph, out_id="unknown")
+    with pytest.raises(ValueError, match="cannot use Train"):
+        submit_workflow(direct_sdk, graph, out_id="train")
+    if not reviewed:
+        extra["data"]["config"]["grpo_collator_entry"] = (
+            "train.data.default_vision_grpo_collate:create_grpo_collate_fn"
+        )
+    with pytest.raises(ValueError, match="collator differs"):
+        submit_workflow(direct_sdk, graph, out_id="run")
+    assert not studio_http.requests
+    extra["data"]["config"] = {"grpo_collator_entry": reviewed} if reviewed else {}
+    document = json.dumps(graph).encode()
+    receipt = tmp_path / f"{hashlib.sha256(document).hexdigest()}.json"
+    receipt.write_bytes(document)
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "42", "name": "check", "status": "Pending"}})
+    )
+    submit_validated_workflow(direct_sdk, receipt, out_id="run")
+    [(_, request)] = studio_http.requests
+    assert request["workflow"]["execution_argos"] == [{"out_id": "run"}]
+    assert request["workflow"]["nodes"] == graph["nodes"]
 
 
 def test_receipt_integrity_and_debug_are_checked_before_create(

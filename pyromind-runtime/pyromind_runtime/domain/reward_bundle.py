@@ -252,6 +252,7 @@ import json
 import math
 import types
 from pathlib import Path
+from time import perf_counter_ns
 
 {REWARD_CALLBACK_SOURCE}
 _DIRECTORY = Path(__file__).resolve().parent
@@ -272,6 +273,7 @@ def _load():
 
 
 _MANIFEST = (_DIRECTORY / "manifest.json").read_bytes()
+_MANIFEST_SHA256 = hashlib.sha256(_MANIFEST).hexdigest()
 _DECLARED = json.loads(_MANIFEST)["files"]
 if any(_DECLARED.get(name) != digest for name, digest in _MEMBERS.items()):
     raise ValueError("frozen Reward manifest does not match the Studio entry")
@@ -282,16 +284,19 @@ _SCORE = _training_callback(_load())
 
 
 def studio_reward(completions, *args, **kwargs):
+    started = perf_counter_ns()
     scores = _SCORE(completions, *args, **kwargs)
+    scoring_ns = perf_counter_ns() - started
     if not isinstance(scores, list) or len(scores) != len(completions):
         raise ValueError("studio_reward must return one score per completion")
     if any(type(score) not in (int, float) or not math.isfinite(score)
            or not 0 <= score <= 1 for score in scores):
         raise ValueError("studio_reward must return finite scores in [0, 1]")
     if scores:
-        print("frozen_reward manifest_sha256=" + hashlib.sha256(_MANIFEST).hexdigest()
+        print("frozen_reward manifest_sha256=" + _MANIFEST_SHA256
               + " scored_batch=" + str(len(completions))
               + " reward_min=" + str(min(scores))
-              + " reward_max=" + str(max(scores)), flush=True)
+              + " reward_max=" + str(max(scores))
+              + " scoring_ns=" + str(scoring_ns), flush=True)
     return scores
 """

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Mapping
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
@@ -125,12 +126,21 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
             )
         started = time.monotonic()
         self.timings_ms.clear()
-        structure = super().__call__(
-            ValidateWorkflowDslAction(
-                dsl=dsl, name=action.name, test_mode=action.test_mode
-            ),
-            conversation,
-        )
+        # Share only this validation's connection pool. Never let a response
+        # override or supplement the caller's explicit session headers.
+        cookies = CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
+        with httpx.Client(cookies=cookies) as client:
+            return self._validate(action, dsl, headers, client, started)
+
+    def _validate(
+        self,
+        action: ValidateWorkflowDslAction,
+        dsl: str,
+        headers: Mapping[str, str],
+        client: httpx.Client,
+        started: float,
+    ) -> ValidateWorkflowDslObservation:
+        structure = self._validate_structure(action, dsl, headers, client)
         self.timings_ms["dsl_structure"] = round((time.monotonic() - started) * 1000)
         if structure.is_error or structure.valid is not True:
             return structure
@@ -168,7 +178,7 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
                 validated_workflow=workflow,
             )
         started = time.monotonic()
-        resources = self.validate_resources(workflow, headers=headers)
+        resources = self.validate_resources(workflow, headers=headers, client=client)
         self.timings_ms["resources"] = round((time.monotonic() - started) * 1000)
         if resources.validated_workflow is not None:
             workflow = resources.validated_workflow
@@ -205,7 +215,11 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
         )
 
     def validate_resources(
-        self, workflow: dict[str, Any], *, headers: Mapping[str, str] | None = None
+        self,
+        workflow: dict[str, Any],
+        *,
+        headers: Mapping[str, str] | None = None,
+        client: httpx.Client | None = None,
     ) -> WorkflowResourceValidationObservation:
         try:
             workflow = prepare_sft_tracking(workflow)
@@ -221,6 +235,7 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
             self._resource_endpoint_url,
             workflow,
             dict(headers) if headers is not None else self._headers,
+            client,
         )
         return result.model_copy(update={"validated_workflow": workflow})
 
@@ -229,9 +244,11 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
         endpoint: str,
         workflow: dict[str, Any],
         headers: Mapping[str, str],
+        client: httpx.Client | None,
     ) -> WorkflowResourceValidationObservation:
         try:
-            response = httpx.post(
+            post = client.post if client is not None else httpx.post
+            response = post(
                 platform_portal_url(endpoint, headers),
                 headers=platform_headers(headers),
                 json={"workflow": workflow},

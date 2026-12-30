@@ -6,6 +6,7 @@ import math
 import re
 import statistics
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 from typing import Any, cast
 from uuid import UUID
@@ -19,7 +20,11 @@ from pyromind_common.platform.evaluation_dataset_loader import (
 )
 from pyromind_common.platform.evaluation_html import validate_report_fragment
 from pyromind_common.platform.evaluation_jobs import sample_ids_digest
-from pyromind_common.platform.workflow_paths import init_inference, iteration_inference
+from pyromind_common.platform.workflow_paths import (
+    init_inference,
+    iteration_inference,
+    prediction_scorers,
+)
 from pyromind_common.platform.workflow_replay import workflow_sha256
 from pyromind_runtime.application.model_evaluation_plan import (
     evaluation_role,
@@ -41,6 +46,7 @@ from pyromind_runtime.domain.reward_bundle import RewardBundle
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineOperation
 from pyromind_runtime.domain.storage_paths import (
     from_storage_api_path,
+    resolve_conversation_storage_path,
     to_storage_api_path,
 )
 from pyromind_runtime.ports.storage import (
@@ -48,6 +54,14 @@ from pyromind_runtime.ports.storage import (
     EvaluationStorageMissingError,
     StorageReader,
 )
+
+
+def _read_evidence(storage: StorageReader, *paths: str) -> list[bytes]:
+    """Read independent, already bound paths. Preserve input order and errors."""
+    if getattr(storage, "parallel_evaluation_io", False) is not True:
+        return [storage.read(path) for path in paths]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return list(pool.map(storage.read, paths))
 
 
 def _model_reference(model: str) -> str:
@@ -61,8 +75,11 @@ def verify_baseline(
     definition: dict | None = None,
 ) -> PreparationBaseline:
     root = baseline.output_dir
-    report = json.loads(storage.read(f"{root}/report.json"))
-    manifest = json.loads(storage.read(f"{root}/run_manifest.json"))
+    report_bytes, manifest_bytes = _read_evidence(
+        storage, f"{root}/report.json", f"{root}/run_manifest.json"
+    )
+    report = json.loads(report_bytes)
+    manifest = json.loads(manifest_bytes)
     if (
         report.get("status") != "succeeded"
         or report.get("run_id", baseline.run_id) != baseline.run_id
@@ -137,9 +154,13 @@ def verify_baseline(
             measured = definition.get("measured_input_tokens")
             if type(measured) is int and measured > 0:
                 peak = measured
+    mean = report.get("mean_overall_score")
     return baseline.model_copy(
         update={
             "status": "completed",
+            "mean_overall_score": mean
+            if type(mean) in (float, int) and math.isfinite(mean)
+            else None,
             "measured_input_tokens": peak,
             "measured_thinking": template.get("enable_thinking") if peak else None,
             "predictions_sha256": digest,
@@ -427,7 +448,12 @@ def verify_baseline_score(
 ) -> BaselineScore:
     batch = json.loads(storage.read(f"{score.output_dir}/batch_result.json"))
     baseline_score_metrics(baseline, score, batch)
-    source = storage.read(f"{baseline.output_dir}/predictions.jsonl")
+    source, scored_bytes, manifest = _read_evidence(
+        storage,
+        f"{baseline.output_dir}/predictions.jsonl",
+        f"{score.output_dir}/steps/0/predictions.jsonl",
+        f"{score.reward_directory.rstrip('/')}/manifest.json",
+    )
     if hashlib.sha256(source).hexdigest() != baseline.predictions_sha256:
         raise ValueError("Baseline predictions changed after verification")
     predictions = {
@@ -435,12 +461,7 @@ def verify_baseline_score(
         for row in map(json.loads, source.splitlines())
         if row.get("prediction") is not None and not row.get("error")
     }
-    scored = [
-        json.loads(line)
-        for line in storage.read(
-            f"{score.output_dir}/steps/0/predictions.jsonl"
-        ).splitlines()
-    ]
+    scored = [json.loads(line) for line in scored_bytes.splitlines()]
     if (
         len(scored) != len(predictions)
         or {row.get("id"): row.get("prediction") for row in scored} != predictions
@@ -456,7 +477,6 @@ def verify_baseline_score(
         for row in scored
     ):
         raise ValueError("Rescored rows lack valid reward values")
-    manifest = storage.read(f"{score.reward_directory.rstrip('/')}/manifest.json")
     if hashlib.sha256(manifest).hexdigest() != score.reward_manifest_sha256:
         raise ValueError("Approved Reward manifest changed")
     scores = {row["id"]: row["overall_score"] for row in scored}
@@ -477,7 +497,11 @@ def verify_baseline_score(
                 )
             )
     return score.model_copy(
-        update={"status": "completed", "differences": tuple(differences)}
+        update={
+            "status": "completed",
+            "differences": tuple(differences),
+            "mean_overall_score": statistics.mean(scores.values()) if scores else None,
+        }
     )
 
 
@@ -541,6 +565,55 @@ def validated_init_graphs(
         if isinstance(key, str) and isinstance(graph, dict) and graph.get("id") == key:
             graphs[key] = graph
     return graphs
+
+
+def score_submission(
+    snapshot: ConversationSnapshot,
+    *,
+    origin: str | None = None,
+    output: str | None = None,
+) -> tuple[str, dict[str, JsonObject]] | None:
+    """Use a completed submit as a wakeup only. Never read task IDs from its text."""
+    for op in reversed(snapshot.timeline):
+        if not isinstance(op, TimelineOperation) or (
+            not op.run_id
+            or (origin and op.run_id != origin)
+            or op.name != "terminal"
+            or op.status != "completed"
+            or not isinstance(op.details, dict)
+            or op.details.get("execution_mode") != "platform"
+            or not any(
+                part.type == "text"
+                and "Workflow submission: platform_create completed" in part.text
+                for part in op.output
+            )
+        ):
+            continue
+        if any(task.run_id == op.run_id for task in snapshot.external_tasks):
+            return None
+        graphs = validated_init_graphs(snapshot, origin_run_id=op.run_id)
+        candidates = {}
+        for key, graph in graphs.items():
+            nodes = graph.get("nodes")
+            if not isinstance(nodes, list) or len(nodes) != 1:
+                continue
+            args = next(prediction_scorers(nodes), [])
+            if len(args) != 6 or args[2] != "--run-id" or args[4] != "--output-dir":
+                continue
+            run = args[3]
+            if not re.fullmatch(r"[a-f0-9-]{36}", run):
+                continue
+            directory = resolve_conversation_storage_path(
+                snapshot.conversation_id, f"public_data/init/scores/{run}"
+            )
+            if (
+                (output is None or to_storage_api_path(directory) == output)
+                and args[5] == directory
+                and args[1] == f"{directory}/evaluate_predictions.py"
+            ):
+                candidates[key] = graph
+        return (op.run_id, candidates) if candidates else None
+    return None
 
 
 def sft_init_graphs(
@@ -721,7 +794,11 @@ def _init_report_layout(definition: dict) -> str | None:
 
 
 def _init_definition(storage: EvaluationStorage, output: str) -> dict:
-    definition = json.loads(storage.read(f"{output}/evaluation-definition.json"))
+    return _parse_init_definition(storage.read(f"{output}/evaluation-definition.json"))
+
+
+def _parse_init_definition(raw: bytes) -> dict:
+    definition = json.loads(raw)
     if not isinstance(definition, dict):
         raise ValueError("Invalid Init evaluation definition")
     return definition
@@ -733,8 +810,11 @@ def baseline_watch_samples(
     """Recover the actual Init settings, including runs predating token capture."""
     request = baseline.request
     root = baseline.output_dir
-    definition = _init_definition(storage, root)
-    manifest = json.loads(storage.read(f"{root}/run_manifest.json"))
+    definition_bytes, manifest_bytes = _read_evidence(
+        storage, f"{root}/evaluation-definition.json", f"{root}/run_manifest.json"
+    )
+    definition = _parse_init_definition(definition_bytes)
+    manifest = json.loads(manifest_bytes)
     config = definition.get("evaluation_config")
     if (
         not isinstance(config, dict)
@@ -893,6 +973,7 @@ def verify_iteration_init(
         status="completed",
         reward_directory=reward.snapshot.storage_ref,
         reward_manifest_sha256=reward.manifest_digest,
+        mean_overall_score=metrics["mean_overall_score"],
         metrics_sha256=hashlib.sha256(metrics_bytes).hexdigest(),
     )
     # Keep large validation splits in Storage rather than in every plan revision.
@@ -1205,7 +1286,12 @@ def import_init_receipt(
         if score_task == task_id or reward.cluster != cluster:
             raise ValueError("Rescoring awaits its own successful Studio callback")
         score = receipt_score(score_receipt, baseline, reward, conversation_id)
-        if baseline.scoring == score.model_copy(update={"status": "completed"}):
+        if baseline.scoring and baseline.scoring == score.model_copy(
+            update={
+                "status": "completed",
+                "mean_overall_score": baseline.scoring.mean_overall_score,
+            }
+        ):
             return state
         score = verify_baseline_score(baseline, score, storage)
         state = state.model_copy(

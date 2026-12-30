@@ -958,6 +958,62 @@ def test_human_feedback_updates_iteration_context_without_replacing_machine_scor
     ] == pytest.approx(2 / 3)
 
 
+@pytest.mark.parametrize(
+    "width, mask",
+    [(2, 0x7C00), (2, 0x7F80), (4, 0x7F800000), (8, 0x7FF0000000000000)],
+)
+def test_adapter_flags_match_scalar_checks(width, mask, prediction_runtime):
+    flags = importlib.import_module("training_artifacts")._adapter_flags
+    sign = 1 << (width * 8 - 1)
+    for values in (
+        [0, sign] * 32,
+        [1, sign, mask - 1, sign + mask - 1],
+        [mask, 0, sign, 1],
+        [0, 1, sign + mask],
+        [sign + mask + 1],
+        [0] * 1023 + [mask + 1, sign],
+    ):
+        data = b"".join(n.to_bytes(width, "little") for n in values)
+        assert flags(data, width, mask) == (
+            all(n & mask != mask for n in values),
+            all(n & (sign - 1) == 0 for n in values),
+        )
+
+
+def test_artifact_profile_skips_missing_nonfinite_and_mismatched_steps(
+    tmp_path, prediction_runtime
+):
+    discover = importlib.import_module("training_artifacts").discover
+    path = tmp_path / "training/checkpoint-3"
+    path.mkdir(parents=True)
+    (path / "adapter_config.json").write_text('{"base_model_name_or_path":"m"}')
+    (path / "adapter_model.bin").write_bytes(b"model")
+    history = [
+        {"step": 1, "step_time": 2, "completions/max_length": 210, "grad_norm": 1},
+        {"step": 2, "step_time": 4, "completions/clipped_ratio": 0.25, "grad_norm": 0},
+        {"step": 3, "step_time": float("nan"), "grad_norm": True},
+        {"step": 4, "step_time": 999},
+        {"step": 0, "step_time": 999},
+        "bad",
+    ]
+
+    def scan(step):
+        (path / "trainer_state.json").write_text(
+            json.dumps({"global_step": step, "log_history": history})
+        )
+        return discover("/training", mount=str(tmp_path))["checkpoints"][0]
+
+    checkpoint = scan(3)
+    assert checkpoint["complete"]
+    summary = checkpoint["training_log_summary"]
+    assert summary["step_time"] == {"count": 2, "mean": 3, "max": 4, "zero": 0}
+    assert summary["completions/clipped_ratio"]["count"] == 1
+    assert summary["grad_norm"]["zero"] == 1
+    assert summary["grad_norm"]["count"] == 2
+    assert "reward_std" not in summary
+    assert "training_log_summary" not in scan(2)
+
+
 def test_adapter_signal_compares_weights_without_torch(tmp_path, prediction_runtime):
     import struct
 

@@ -88,6 +88,7 @@ from pyromind_common.platform.workflow_replay import (
 
 
 WORKFLOW_ATTEMPT_STATE_KEY = "pyromind_workflow_attempts"
+_GRPO_READER = "ModelValidateGRPODataloaderNode"
 
 
 @contextmanager
@@ -302,7 +303,11 @@ def prepare_workflow(
 
 
 def prepare_sft_tracking(workflow: dict[str, Any]) -> dict[str, Any]:
-    """Make Studio's required WORB input explicit without modifying the source graph."""
+    """Apply the Studio default only to connected SFT or GRPO WORB builders.
+
+    Keep the SDK entry point used by older clients. An optional GRPO edge
+    is never created here, and explicitly supplied GRPO settings are preserved.
+    """
     missing: set[str] = set()
     nodes = {
         str(node["id"]): node["data"]
@@ -318,13 +323,15 @@ def prepare_sft_tracking(workflow: dict[str, Any]) -> dict[str, Any]:
         source = str(edge.get("source"))
         tracking = nodes.get(source, {})
         if (
-            training.get("nodeType") != "ModelTrainSFTNode"
+            training.get("nodeType") not in {"ModelTrainSFTNode", "ModelTrainGRPONode"}
             or tracking.get("nodeType") != "PyroMindWandbConfigBuilderNode"
         ):
             continue
         config = tracking.get("config")
         if isinstance(config, dict) and "wandb_api_key" not in config:
             missing.add(source)
+            continue
+        if training.get("nodeType") == "ModelTrainGRPONode":
             continue
         key = config.get("wandb_api_key") if isinstance(config, dict) else None
         if not isinstance(key, str) or not key.strip():
@@ -586,9 +593,11 @@ def _check_training_data(
     *,
     grpo: bool,
     digests: dict[str, str],
+    reader_probe: bool = False,
 ) -> None:
-    """Verify the configured reader and actual mounted splits before submission."""
+    """Review a probe's collator or check all mounted splits for training."""
     method = "GRPO" if grpo else "SFT"
+    consumer = _GRPO_READER if reader_probe else f"ModelTrain{method}Node"
     nodes = {
         str(n["id"]): n["data"]
         for n in workflow.get("nodes", [])
@@ -596,13 +605,17 @@ def _check_training_data(
     }
     edges = workflow.get("edges", [])
 
-    def source(target: str, port: str) -> dict[str, Any] | None:
+    def source_id(target: str, port: str) -> str | None:
         matches = [
             e
             for e in edges
             if str(e.get("target")) == target and e.get("targetHandle") == port
         ]
-        return nodes.get(str(matches[0]["source"])) if len(matches) == 1 else None
+        return str(matches[0]["source"]) if len(matches) == 1 else None
+
+    def source(target: str, port: str) -> dict[str, Any] | None:
+        found = source_id(target, port)
+        return nodes.get(found) if found is not None else None
 
     checked = False
     for identity, data in nodes.items():
@@ -613,8 +626,7 @@ def _check_training_data(
             for e in edges
             if str(e.get("source")) == identity
             and e.get("targetHandle") == "dataset_config"
-            and nodes.get(str(e.get("target")), {}).get("nodeType")
-            == f"ModelTrain{method}Node"
+            and nodes.get(str(e.get("target")), {}).get("nodeType") == consumer
         ]
         if not trainers:
             continue
@@ -637,6 +649,31 @@ def _check_training_data(
                 "grpo_collator_entry" if grpo else "sft_collator_entry"
             )
         )
+        if reader_probe:
+            # Independent probes may use a different sample file or a dynamic
+            # reader. Only bind a literal check of this turn's reviewed split.
+            path = data.get("config", {}).get("train_data_path")
+            extra_id = source_id(identity, "dataset_extra_config")
+            if (
+                not training_data
+                or not isinstance(path, str)
+                or not path.startswith("/workspace/")
+                or source_id(identity, "train_data_path") is not None
+                or to_storage_api_path(path)
+                != to_storage_api_path(training_data.splits["train"])
+                or extra.get("nodeType") != "DatasetExtraConfigBuilderNode"
+                or extra_id is None
+                or source_id(extra_id, "grpo_collator_entry") is not None
+            ):
+                continue
+        if training_data and collator_entry != training_data.collator_entry:
+            raise ValueError(
+                f"{method} collator differs from the reviewed training_data. "
+                "Keep the reviewed entry. If none was declared, omit the "
+                "explicit override on DatasetExtraConfigBuilderNode."
+            )
+        if reader_probe:
+            continue
         require_inline_images = messages and collator_entry is None
         field = (
             config.get("messages_field", "messages")
@@ -746,10 +783,6 @@ def _check_training_data(
         ):
             fields["image_field"] = training_data.train_fields["image_field"]
         if training_data is not None:
-            if collator_entry != training_data.collator_entry:
-                raise ValueError(
-                    f"{method} collator differs from the reviewed training_data"
-                )
             if (
                 (set(splits) != set(training_data.splits) - {"test"})
                 or fields != training_data.train_fields
@@ -802,7 +835,7 @@ def _check_training_data(
             )
         checked = True
 
-    if training_data is not None and not checked:
+    if training_data is not None and not checked and not reader_probe:
         raise ValueError(
             f"{method} submission requires a supported, connected training reader"
         )
@@ -841,6 +874,7 @@ class _SftInitContext(BaseModel):
 
 
 class _ProjectTaskContext(BaseModel):
+    is_current_turn: bool = False
     sft_init: _SftInitContext | None = None
     training_digests: dict[str, str] = Field(default_factory=dict)
     reward_manifest_sha256: str | None = None
@@ -1212,7 +1246,7 @@ def submit_workflow(
         )
     except ValidationError:
         if any(
-            n.get("data", {}).get("nodeType") == "ModelTrainGRPONode"
+            n.get("data", {}).get("nodeType") in {"ModelTrainGRPONode", _GRPO_READER}
             for n in workflow.get("nodes", [])
         ):
             raise ValueError("Invalid Project context for GRPO") from None
@@ -1243,13 +1277,14 @@ def submit_workflow(
                 "The staged run_id cannot receive callbacks."
             )
         out_id = address
-    if "workflow_debug" in addresses:
-        test_mode = any(
-            isinstance(item, dict) and item.get("execution_mode") == "test"
-            for item in workflow.get("execution_argos") or []
-        )
-        if test_mode != (addresses["workflow_debug"] == out_id):
-            raise ValueError("Test mode requires the workflow_debug callback address")
+    test_mode = any(
+        isinstance(item, dict) and item.get("execution_mode") == "test"
+        for item in workflow.get("execution_argos") or []
+    )
+    if "workflow_debug" in addresses and test_mode != (
+        addresses["workflow_debug"] == out_id
+    ):
+        raise ValueError("Test mode requires the workflow_debug callback address")
     managed_eval = os.environ.get("PYROMIND_EVAL_SUBAGENT_ONLY") == "1"
     if (
         managed_eval
@@ -1294,19 +1329,37 @@ def submit_workflow(
                     "Train policy"
                 )
         _check_dataset_sample(workflow, dataset_sample_dir)
-    if execution is not None and execution.requires_checkpoint_watch:
-        if not has_checkpoint_trainer(workflow) and any(
-            node.get("data", {}).get("nodeType") == "ModelValidateGRPODataloaderNode"
-            for node in workflow.get("nodes", [])
-        ):
+    if not has_checkpoint_trainer(workflow) and any(
+        node.get("data", {}).get("nodeType") == _GRPO_READER
+        for node in workflow.get("nodes", [])
+    ):
+        if execution is not None and execution.requires_checkpoint_watch:
             raise ValueError(
                 "GRPO reader validation cannot use Train's callback. For an "
-                "authorized standalone check, validate_workflow_dsl(test_mode=True) "
-                "then submit_validated_workflow with PYROMIND_TASK_CONTEXTS"
-                "['workflow_debug'] and DebugBudget.load(Path(os.environ"
-                "['PYROMIND_DEBUG_STATE_PATH'])). Verify actual mappings before "
-                "training. Keep the Train attempt and Watch unchanged."
+                "authorized real sample check use a separate reader-only graph, "
+                "test_mode=False and PYROMIND_TASK_CONTEXTS['workflow_run']. "
+                "workflow_debug is only for authorized tests and can read zero "
+                "rows. Keep the Train attempt and Watch unchanged."
             )
+        if managed_eval:
+            kind = "workflow_debug" if test_mode else "workflow_run"
+            if execution is not None or addresses.get(kind) != out_id:
+                raise ValueError(f"Use the session {kind} for a standalone GRPO reader")
+            if not test_mode:
+                for entry in executions:
+                    if (
+                        entry.is_current_turn
+                        and entry.reward_manifest_sha256
+                        and entry.training_data
+                    ):
+                        _check_training_data(
+                            workflow,
+                            entry.training_data,
+                            grpo=True,
+                            digests={},
+                            reader_probe=True,
+                        )
+    if execution is not None and execution.requires_checkpoint_watch:
         if execution.checkpoint_directory is None:
             raise ValueError(
                 "Register the Eval checkpoint watch before starting training"
@@ -1481,15 +1534,31 @@ def submit_workflow(
         )
     ):
         dsl = None
+    # Claim after validation, before the first network write. Prepare Init
+    # has a shared receipt that may be absent after an accepted submission.
+    # Keep a separate marker in the validated run directory so a concurrent
+    # call or an uncertain response cannot submit the same staged run again.
+    claim_path = init_receipt
     if init_receipt:
-        # Claim first so a lost response cannot create two jobs.
         dsl = None
+    elif prepare_receipt is not None:
+        output = to_storage_api_path(prepare_receipt[1]["output_dir"])
+        run_dir = Path(WORKSPACE_ROOT).resolve(strict=True) / output.lstrip("/")
+        claim_path = run_dir / ".prepare-init.claim"
+    if claim_path:
         try:
-            with init_receipt.open("x") as claim:
+            with claim_path.open("x") as claim:
                 json.dump(
-                    {"status": "unconfirmed", "workflow_id": workflow["id"]}, claim
+                    {"status": "unconfirmed", "workflow_id": workflow["id"]}
+                    if init_receipt
+                    else {"run_id": claim_path.parent.name},
+                    claim,
                 )
         except FileExistsError:
+            if prepare_receipt is not None:
+                raise ValueError(
+                    "Check prepare-init.json and Studio status. Do not resubmit."
+                ) from None
             raise ValueError(
                 "Check iteration-init.json and Studio status before resubmitting"
             ) from None
@@ -1497,8 +1566,8 @@ def submit_workflow(
         with _submission_phase("platform_create"), sdk_request_logging():
             response = create_studio_task(client, request, dsl=dsl)
     except DslSubmissionValidationError:
-        if init_receipt:
-            init_receipt.unlink(missing_ok=True)
+        if claim_path:
+            claim_path.unlink(missing_ok=True)
         raise
     except DslSubmissionUnknownError as exc:
         raise WorkflowSubmissionUncertain(
@@ -1508,8 +1577,8 @@ def submit_workflow(
         ) from None
     except PyroMindAPIError as exc:
         if exc.status_code is not None and 400 <= exc.status_code < 500:
-            if init_receipt and exc.status_code not in {408, 409, 429}:
-                init_receipt.unlink(missing_ok=True)
+            if claim_path and exc.status_code not in {408, 409, 429}:
+                claim_path.unlink(missing_ok=True)
             raise PyroMindAPIError(
                 _submission_rejection_message(exc),
                 status_code=exc.status_code,
@@ -1829,6 +1898,91 @@ def submit_validated_workflow(
         init_purpose=init_purpose,
         init_task_prompt=init_task_prompt,
     )
+
+
+def submit_prediction_init(
+    validated_workflow_path: str | Path, replay_declaration_path: str | Path
+) -> None:
+    """Submit one first, prediction-only training Init and verify its local receipt."""
+    owner = os.environ.get("PYROMIND_PREPARATION_CONVERSATION_ID", "")
+    try:
+        contexts = TypeAdapter(dict[str, str]).validate_json(
+            os.environ.get("PYROMIND_TASK_CONTEXTS", "{}")
+        )
+        out_id = contexts.get("evaluation")
+        project = json.loads(os.environ.get("PYROMIND_PROJECT_EXECUTIONS", "[]"))
+    except ValueError:
+        raise ValueError("Invalid Init execution context") from None
+    if not owner or not out_id or not out_id.strip() or project != []:
+        raise ValueError("Use the current preparation session's evaluation context")
+
+    # Check scope first. The common submitter verifies the same content-addressed
+    # file again and binds the staged declaration before any Studio request.
+    path = Path(validated_workflow_path)
+    graph = parse_validation_receipt(path, path.read_bytes())
+    init = init_inference(graph["nodes"], owner)
+    kinds = [
+        n.get("data", {}).get("nodeType")
+        for n in graph["nodes"]
+        if isinstance(n, dict) and isinstance(n.get("data"), dict)
+    ]
+    if (
+        not init
+        or len(kinds) != len(graph["nodes"])
+        or kinds.count("VLLMInference") != 1
+        or kinds.count("CustomCommandCPUNode") != 1
+        or len(kinds) not in (2, 3)
+        or set(kinds)
+        - {
+            "VLLMInference",
+            "CustomCommandCPUNode",
+            "CloneAndCacheModel",
+            "DownloadAndCacheModel",
+            "ModelMergeLoraNode",
+        }
+    ):
+        raise ValueError(
+            "Use a validated stage_prediction_init workflow for this session"
+        )
+    root = Path(WORKSPACE_ROOT).resolve(strict=True)
+    run = root / to_storage_api_path(init.output_dir).lstrip("/")
+    declaration = run / "replay-declaration.json"
+    config = _iteration_init_file(run, "evaluation_config.json")
+    if (
+        Path(replay_declaration_path).resolve(strict=True) != declaration
+        or not isinstance(config, dict)
+        or config.get("mode") != "baseline_predictions"
+    ):
+        raise ValueError(
+            "Use this prediction Init's original staged declaration and config"
+        )
+
+    folder = root / "agent-runs" / owner
+    if (folder / "prepare-init.json").exists():
+        prior = _iteration_init_file(folder, "prepare-init.json")
+        if not isinstance(prior, dict) or prior.get("run_id") == init.run_id:
+            raise ValueError("Check the existing Init receipt. Do not resubmit.")
+    with PyroMindAPIClient(max_retries=0) as client:
+        task = submit_validated_workflow(
+            client, path, out_id=out_id, replay_declaration_path=declaration
+        )
+        print(json.dumps({"task_id": task.task_id, "status": task.status}), flush=True)
+        try:
+            receipt = _iteration_init_file(folder, "prepare-init.json")
+            if (
+                isinstance(receipt, dict)
+                and receipt.get("task_id") == str(task.task_id)
+                and receipt.get("run_id") == init.run_id
+                and receipt.get("output_dir") == init.output_dir
+                and receipt.get("purpose") == "training_plan"
+            ):
+                return
+        except (OSError, ValueError, RuntimeError):
+            pass
+        raise RuntimeError(
+            "Studio accepted this Init. Reconcile prepare-init.json with the "
+            "reported task. Do not resubmit."
+        )
 
 
 def submit_validated_workflows(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import gzip
 import json
@@ -371,7 +372,7 @@ async def test_consume_loop_handler_error_does_not_skip_as_deserialize(monkeypat
 
     handler = AsyncMock()
     handler.handle.side_effect = RuntimeError("biz failed")
-    handler.group_id.return_value = "g1"
+    handler.group_id = MagicMock(return_value="g1")
     bus._handlers["t"] = handler
     send_to_dlq = AsyncMock(return_value=True)
     monkeypatch.setattr(bus, "_send_to_dlq", send_to_dlq)
@@ -407,7 +408,7 @@ async def test_handle_one_retries_then_sends_dlq(monkeypatch):
     bus = KafkaMessageBus()
     handler = AsyncMock()
     handler.handle.side_effect = RuntimeError("handler failed")
-    handler.group_id.return_value = "group-1"
+    handler.group_id = MagicMock(return_value="group-1")
     bus._handlers["topic-a"] = handler
 
     event = MessageEvent(data={"x": 1}, topic="topic-a", message_id="m1", attempt=2)
@@ -705,3 +706,33 @@ async def test_api_lifespan_starts_and_stops_kafka_consumer(tmp_path):
         async with api_lifespan(app):
             mock_kafka.start_consumer.assert_awaited_once()
         mock_kafka.stop.assert_awaited_once()
+
+
+async def test_shutdown_limits_only_consumer_cleanup(non_dev_bus, monkeypatch):
+    from pyromind_agent_server.kafka_bus import kafka_bus
+
+    monkeypatch.setattr(kafka_bus, "_CONSUMER_CLOSE_TIMEOUT", 0.01)
+    drained = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def handle():
+        await asyncio.sleep(0.025)
+        drained.set()
+
+    async def stalled():
+        assert drained.is_set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    non_dev_bus._pending_handlers.add(asyncio.create_task(handle()))
+    slow, fast = AsyncMock(), AsyncMock()
+    slow.stop.side_effect = stalled
+    non_dev_bus._consumers.extend([slow, fast])
+    producer = non_dev_bus._producer = AsyncMock()
+    await asyncio.wait_for(non_dev_bus.stop(), timeout=1)
+    assert cancelled.is_set()
+    fast.stop.assert_awaited_once()
+    producer.stop.assert_awaited_once()
+    assert not non_dev_bus._consumers

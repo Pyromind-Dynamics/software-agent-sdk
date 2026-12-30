@@ -64,6 +64,7 @@ from pyromind_runtime.application.checkpoint_summary import (
     comparison_evidence,
     deliver_checkpoint_comparison,
     load_checkpoint_baseline,
+    verified_comparison_inputs,
 )
 from pyromind_runtime.application.preparation_baseline import import_sdk_baseline
 from pyromind_runtime.domain.context import RequestContext
@@ -193,6 +194,80 @@ def test_optional_timing_lookup_skips_transport_retries_on_this_call_only(monkey
     studio.get_task("7")
     assert send.call_count == 2 and "retry" not in send.call_args.kwargs
     assert timeouts == [2, 30]
+
+
+def test_timing_probe_owns_its_transport_and_skips_work_at_capacity(monkeypatch):
+    from threading import BoundedSemaphore, Event
+
+    from pyromind_sdk.client.studio import StudioClient
+
+    from pyromind_common.platform import evaluation_timing
+
+    started, release = Event(), Event()
+    original = SimpleNamespace(
+        api_key="test-key",
+        exchange_base_url="https://portal.test/api/v1",
+        cluster="test",
+    )
+    client = Mock(studio=original)
+    receipt = {"run_id": 4, "task_id": 7, "platform_user_id": "u"}
+    run = {"id": 4, "task_id": "7", "user_id": "u"}
+    observed = []
+
+    def request(self, method, endpoint, **kwargs):
+        observed.append(
+            (
+                method,
+                endpoint,
+                self.timeout,
+                kwargs.get("retry"),
+                self.api_key,
+                self.exchange_base_url,
+                self.cluster,
+            )
+        )
+        started.set()
+        assert release.wait(3)
+        return {
+            "success": True,
+            "data": {
+                "task_id": "7",
+                "status": "Succeeded",
+                "user_id": "u",
+                "name": "eval",
+                "started_at": "2026-01-01T00:00:00Z",
+                "finished_at": "2026-01-01T00:00:31Z",
+            },
+        }
+
+    monkeypatch.setattr(StudioClient, "_request", request)
+    monkeypatch.setattr(evaluation_timing, "_TIMING_SLOTS", BoundedSemaphore(1))
+    submit = evaluation_timing.start_task_timings
+    for key in ("api_key", "exchange_base_url", "cluster"):
+        missing = SimpleNamespace(**{**vars(original), key: ""})
+        assert submit(Mock(studio=missing), receipt, run) is None
+    first = submit(client, receipt, run)
+    try:
+        assert started.wait(3)
+        assert submit(client, receipt, run) is None
+    finally:
+        release.set()
+    assert first is not None
+    assert first.result(timeout=3) == {"task": 31000}
+    assert observed == [
+        (
+            "GET",
+            "/studio/tasks/7",
+            2,
+            False,
+            "test-key",
+            original.exchange_base_url,
+            "test",
+        )
+    ]
+    other = submit(client, receipt, {**run, "user_id": "other"})
+    assert other is not None and other.result(timeout=3) == {}
+    assert len(observed) == 1
 
 
 def test_request_counts_ignore_broken_or_untrusted_counters():
@@ -647,7 +722,9 @@ def test_tokenizer_service_failure_requires_model_preparation(managed):
     assert can_repair_evaluation(row, model_preparation=managed)
 
 
-@pytest.mark.parametrize("mode", ["ok", "mismatch", "unavailable", "deferred", "draft"])
+@pytest.mark.parametrize(
+    "mode", ["ok", "mismatch", "unavailable", "deferred", "draft", "slow_timing"]
+)
 def test_checkpoint_read_ahead_waits_for_proof(environment, monkeypatch, mode):
     from threading import Event
 
@@ -694,6 +771,26 @@ def test_checkpoint_read_ahead_waits_for_proof(environment, monkeypatch, mode):
                 "dataset_sha256": receipt["dataset_sha256"],
             }
         ).encode()
+    probe_started, release_probe, probe_done = Event(), Event(), Event()
+    if mode == "slow_timing":
+        from pyromind_sdk.client.studio import StudioClient
+
+        def stalled(self, task_id):
+            probe_started.set()
+            try:
+                assert task_id == "7"
+                release_probe.wait(4)
+                raise PyroMindAPIError("optional metric unavailable", status_code=503)
+            finally:
+                probe_done.set()
+
+        monkeypatch.setattr(StudioClient, "get_task", stalled)
+        client.studio = StudioClient(
+            api_key="test-key", base_url="https://portal.test/api/v1", cluster="test"
+        )
+        client.evaluations.get_run.return_value.update(
+            id=8, user_id="test-account", task_id="7"
+        )
     old = storage.read
     started, proof = Event(), Event()
     browser = Mock(return_value={"engine": "chromium", "sample_count": 1})
@@ -701,6 +798,8 @@ def test_checkpoint_read_ahead_waits_for_proof(environment, monkeypatch, mode):
     def read(path):
         if path.endswith("/.runner/result.json") and mode != "deferred":
             assert started.wait(3), "trajectory fetch was serialized after scoring"
+        if mode == "slow_timing" and path.endswith("/.runner/result.json"):
+            assert probe_started.wait(3)
         return old(path)
 
     def preview(run_id):
@@ -730,12 +829,22 @@ def test_checkpoint_read_ahead_waits_for_proof(environment, monkeypatch, mode):
     monkeypatch.setattr(storage, "parallel_evaluation_io", True, raising=False)
     monkeypatch.setattr(storage, "read", read)
     client.evaluations.read_atifs.side_effect = preview
-    result = work.inspect(
-        client,
-        validate_html=browser,
-        status_changed=status,
-        defer_report=mode == "deferred",
-    )
+    try:
+        result = work.inspect(
+            client,
+            validate_html=browser,
+            status_changed=status,
+            defer_report=mode == "deferred",
+        )
+        if mode == "slow_timing":
+            assert not probe_done.is_set(), "optional timing lookup held the report"
+            assert work.read()["phase"] == "report_ready"
+            assert "platform_timings_ms" not in result
+    finally:
+        release_probe.set()
+        if mode == "slow_timing":
+            client.studio.close()
+            assert probe_done.wait(3)
     assert client.evaluations.read_atifs.call_count == (0 if mode == "deferred" else 1)
     assert proof.is_set() == (mode != "mismatch")
     assert "comparison_candidate" not in result
@@ -743,7 +852,7 @@ def test_checkpoint_read_ahead_waits_for_proof(environment, monkeypatch, mode):
         mode == "draft"
     )
     assert candidates == ([result["aggregate_metrics"]] if mode == "draft" else [])
-    if mode in {"ok", "draft"}:
+    if mode in {"ok", "draft", "slow_timing"}:
         assert result["phase"] == "report_ready"
         assert result["report_timings_ms"]["atif_read_total"] >= 0
         browser.assert_called_once()
@@ -3380,7 +3489,11 @@ def frozen_eval(environment, tmp_path):
         "manifest_sha256": hashlib.sha256(raw).hexdigest(),
     }
     request = CheckpointEvalRequest.model_validate(
-        {**request.model_dump(), "frozen_reward": binding}
+        {
+            **request.model_dump(),
+            "checkpoint": "/workspace/checkpoint-1",
+            "frozen_reward": binding,
+        }
     )
     dataset = tmp_path / "valid.jsonl"
     storage["/data/valid.jsonl"] = (
@@ -3436,7 +3549,18 @@ def test_frozen_eval_caps_both_atif_previews_without_sampling_scores(
     assert result["num_samples"] == metrics["num_samples"] == count
 
 
-@pytest.mark.parametrize("tamper", [None, "dataset_sha256", "mean_overall_score"])
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        None,
+        "dataset_sha256",
+        "mean_overall_score",
+        "reward_manifest_sha256",
+        "partial",
+        "stale_preflight",
+        "legacy",
+    ],
+)
 def test_frozen_eval_platform_inference_and_report(
     frozen_eval, environment, tmp_path, monkeypatch, tamper
 ):
@@ -3482,19 +3606,79 @@ def test_frozen_eval_platform_inference_and_report(
     assert metrics["pass_rate"] == 0
     assert metrics["reward_manifest_sha256"] == binding["manifest_sha256"]
     assert metrics["dataset_sha256"] == state["dataset_sha256"]
-    if tamper:
-        metrics[tamper] = 1
+    invalid = tamper in {
+        "dataset_sha256",
+        "mean_overall_score",
+        "reward_manifest_sha256",
+    }
+    if invalid or tamper == "partial":
+        metrics["per_sample" if tamper == "partial" else tamper] = 1
         storage[metrics_key] = json.dumps(metrics).encode()
+    if tamper != "legacy":
+        state["preflight"] = {
+            "frozen": True,
+            "validation_failures": 0,
+            "script_sha256": "old"
+            if tamper == "stale_preflight"
+            else state["script_sha256"],
+            "sample_count": state["expected_sample_count"],
+            "sample_ids_sha256": state["expected_sample_ids_sha256"],
+            "dataset_sha256": state["dataset_sha256"],
+        }
+        write_receipt(work.receipt, state)
     client.evaluations.get_run.return_value = {"task_status": "Succeeded"}
     client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
-    result = work.inspect(client)
-    if tamper:
+    request = work.request
+    watch = {
+        "training_run": request.training_run,
+        "directory": "/workspace",
+        "config": {
+            "managed": True,
+            "node_id": request.node_id,
+            "frozen_reward": binding,
+        },
+    }
+    attempt = {
+        "id": "attempt",
+        "node": request.node_id,
+        "config": request.model_dump(),
+        **request.model_dump(),
+    }
+    drafts = []
+
+    def progress(receipt):
+        if candidate := receipt.pop("comparison_candidate", None):
+            assert "comparison_candidate" not in work.read()
+            assert not receipt.get("report_path") and not receipt.get(
+                "aggregate_metrics"
+            )
+            client.evaluations.update_job.assert_not_called()
+            row = {**attempt, "status": "waiting", "receipt": receipt}
+            assert comparison_evidence(watch, [row], {1}) is None
+            draft = verified_comparison_inputs(
+                watch, [row], {1}, {"attempt": candidate}
+            )
+            assert draft is not None
+            drafts.append(draft)
+
+    result = work.inspect(client, status_changed=progress)
+    assert "comparison_candidate" not in result
+    assert len(drafts) == int(tamper is None)
+    if invalid:
         assert result["phase"] == "failed" and result["result_validation_failed"]
         client.evaluations.update_job.assert_not_called()
     else:
         assert result["phase"] == "report_ready"
         assert result["aggregate_metrics"]["mean_overall_score"] == 0.5
         assert result["verified_sample_ids_sha256"]
+        row = {**attempt, "status": "completed", "receipt": result}
+        actual = verified_comparison_inputs(watch, [row], {1})
+        if drafts:
+            assert actual == drafts[0] == comparison_evidence(watch, [row], {1})
+            result["reward_manifest_sha256"] = "0" * 64
+            assert verified_comparison_inputs(watch, [row], {1}) is None
+        else:
+            assert actual is None
 
 
 def test_frozen_eval_bundles_extensionless_images_only(frozen_eval, tmp_path):

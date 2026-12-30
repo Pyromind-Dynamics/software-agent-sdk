@@ -38,7 +38,7 @@ from pyromind_runtime.domain.user_input import (
     UserInputQuestion,
     UserInputRequest,
 )
-from pyromind_runtime.domain.versions import SnapshotSource, fingerprint
+from pyromind_runtime.domain.versions import SnapshotResult, SnapshotSource, fingerprint
 from pyromind_runtime.ports.versions import ArtifactSnapshotPort
 
 
@@ -78,18 +78,32 @@ async def read_case_html(
 async def _review_batch[Item, Result](
     items: tuple[Item, ...], process: Callable[[Item], Awaitable[Result]]
 ) -> list[Result]:
-    # Drain in-flight writes on error. Never publish a partial review card.
-    results: list[Result] = []
-    for start in range(0, len(items), 4):
-        batch = await asyncio.gather(
-            *(process(item) for item in items[start : start + 4]),
-            return_exceptions=True,
-        )
-        for value in batch:
-            if isinstance(value, BaseException):
-                raise value
-            results.append(value)
-    return results
+    # Refill a free slot without waiting on slow cases. On error, drain the
+    # current writes before failing the whole card.
+    remaining = iter(enumerate(items[4:], start=4))
+    results: dict[int, Result] = {}
+    failed = False
+
+    async def worker(index: int, item: Item) -> None:
+        nonlocal failed
+        while True:
+            try:
+                results[index] = await process(item)
+            except BaseException:
+                failed = True
+                raise
+            if failed or (job := next(remaining, None)) is None:
+                return
+            index, item = job
+
+    workers = await asyncio.gather(
+        *(worker(index, item) for index, item in enumerate(items[:4])),
+        return_exceptions=True,
+    )
+    for error in workers:
+        if isinstance(error, BaseException):
+            raise error
+    return [results[index] for index in range(len(items))]
 
 
 async def snapshot_case_evidence(
@@ -101,7 +115,7 @@ async def snapshot_case_evidence(
     prior: UserInputRequest | None = None,
 ) -> UserInputRequest:
     previous = {q.id: q for q in prior.questions} if prior else {}
-    locks: dict[str, asyncio.Lock] = {}
+    saves: dict[str, asyncio.Task[SnapshotResult]] = {}
 
     async def prepare(question: UserInputQuestion) -> UserInputQuestion:
         artifact = question.evidence
@@ -118,15 +132,17 @@ async def snapshot_case_evidence(
             await read_case_html(read_snapshot, artifact, question.id)
         else:
             html = await read_case_html(read, artifact, question.id)
-            # Equal HTML shares one content-addressed target. Verify each
-            # path independently but serialize writes to the same receipt.
-            async with locks.setdefault(artifact.sha256, asyncio.Lock()):
-                snapshot = await asyncio.to_thread(
-                    snapshots.save,
-                    SnapshotSource(text=html, filename="case.html"),
-                    case_evidence_target(conversation_id, artifact.sha256),
-                    context,
+            # Verify each path independently before joining the same save.
+            if artifact.sha256 not in saves:
+                saves[artifact.sha256] = asyncio.create_task(
+                    asyncio.to_thread(
+                        snapshots.save,
+                        SnapshotSource(text=html, filename="case.html"),
+                        case_evidence_target(conversation_id, artifact.sha256),
+                        context,
+                    )
                 )
+            snapshot = await saves[artifact.sha256]
         return question.model_copy(update={"evidence_snapshot": snapshot})
 
     questions = await _review_batch(request.questions, prepare)

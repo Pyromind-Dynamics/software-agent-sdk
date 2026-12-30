@@ -9,6 +9,7 @@ from pyromind_common.platform.evaluation_jobs import (
     bind_checkpoint_metric_step,
     digest,
     executable_evaluation_script,
+    matches_frozen_preflight,
     rank_checkpoint_reports,
     run_output_path,
     sample_envelope,
@@ -255,7 +256,7 @@ def verified_comparison_inputs(
     delivery evidence. Without candidates, every report must be published.
     """
     config = watch["config"]
-    if not config.get("managed") or config.get("frozen_reward") or not steps:
+    if not config.get("managed") or not steps:
         return None
     latest = latest_watch_attempts(watch, rows)
     if set(latest) != steps:
@@ -283,6 +284,13 @@ def verified_comparison_inputs(
         elif row["status"] != "completed" or receipt.get("phase") != "report_ready":
             return None
         if not _matches_scoring_proof(receipt, identity, report["metrics"]):
+            return None
+        if (reward := config.get("frozen_reward")) and (
+            receipt["scoring_proof"].get("complete_aggregate") is not True
+            or not matches_frozen_preflight(receipt)
+            or report["metrics"].get("reward_manifest_sha256")
+            != reward["manifest_sha256"]
+        ):
             return None
         reports.append(report)
     if (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -16,6 +17,7 @@ from typing import BinaryIO
 
 from aiohttp import WSServerHandshakeError
 from pydantic import PrivateAttr, ValidationError
+from pyromind_sdk.client.models import SandboxExecStreamChunk
 from pyromind_sdk.client.sandbox import SandboxClient
 from pyromind_sdk.exec_stream import SandboxExecStreamError
 from pyromind_sdk.rift.errors import (
@@ -33,6 +35,9 @@ from harness_adapter.pi_adapter.sandbox_workspace import (
     _workspace_path,
 )
 from pyromind_common.sdk.workspace.models import CommandResult
+
+
+logger = logging.getLogger(__name__)
 
 
 _TRANSFER = """\
@@ -117,7 +122,26 @@ class _CommandStream:
 
     def disconnected(self, error: Exception, *, opening: bool) -> AgentConnectionLost:
         if isinstance(error, TokenError) and not self.output_bytes:
-            return self.failure("token_exchange", AgentCommandRejected)
+            rejected = self.failure("token_exchange", AgentCommandRejected)
+            # SDK 0.1.24 preserves the request exception as the cause, but
+            # HTTP status only in the message. Never forward the URL or detail.
+            cause = type(error.__cause__).__name__
+            if rejected.diagnostic is not None:
+                if cause in {
+                    "ReadTimeout",
+                    "ConnectTimeout",
+                    "Timeout",
+                    "ConnectionError",
+                    "ProxyError",
+                    "SSLError",
+                }:
+                    rejected.diagnostic["transport_error"] = cause
+                elif match := re.match(
+                    r"token exchange (?:rejected|failed) \(HTTP ([1-5][0-9]{2})\)",
+                    str(error),
+                ):
+                    rejected.diagnostic["http_status"] = int(match[1])
+            return rejected
         cause = error.__cause__ if isinstance(error, SandboxExecStreamError) else error
         if isinstance(cause, RiftError):
             self.channel = "rift"
@@ -282,20 +306,48 @@ class AgentWorkspace(RemoteSandboxWorkspace):
             use_rift=True,
         )
         stdout, stderr = bytearray(), bytearray()
-        # The first next() also performs the synchronous ticket exchange.
-        while (chunk := await asyncio.to_thread(next, chunks, None)) is not None:
+
+        def first_frame() -> tuple[float, float, SandboxExecStreamChunk | None]:
+            # The SDK exchanges the ticket and opens the tunnel in the first
+            # next(). A silent command also runs to completion before yielding.
+            started = monotonic()
+            chunk = next(chunks, None)
+            return started, monotonic(), chunk
+
+        worker, first, chunk = await asyncio.to_thread(first_frame)
+        first_type = chunk.type if chunk is not None else None
+        forwarded = 0.0
+        while chunk is not None:
             if chunk.channel:
                 stream.channel = chunk.channel
             if chunk.type == "exit":
                 if chunk.returncode is None:
                     break
+                finished = monotonic()
+                if finished - stream.started >= 2:
+                    logger.info(
+                        "agent_sandbox.stream_latency sandbox_id=%s channel=%s "
+                        "first_frame=%s worker_wait_ms=%d first_frame_ms=%d "
+                        "after_first_frame_ms=%d forward_ms=%d total_ms=%d",
+                        stream.sandbox_id,
+                        stream.channel,
+                        first_type,
+                        round((worker - stream.started) * 1000),
+                        round((first - worker) * 1000),
+                        round((finished - first) * 1000),
+                        round(forwarded * 1000),
+                        round((finished - stream.started) * 1000),
+                    )
                 return chunk.returncode, bytes(stdout), bytes(stderr)
             data = chunk.data.encode() if isinstance(chunk.data, str) else chunk.data
             stream.output_bytes += len(data)
             if on_data is not None:
+                sending = monotonic()
                 await on_data(data)
+                forwarded += monotonic() - sending
             else:
                 (stdout if chunk.type == "stdout" else stderr).extend(data)
+            chunk = await asyncio.to_thread(next, chunks, None)
         raise stream.failure("missing_exit")
 
     async def _exec(

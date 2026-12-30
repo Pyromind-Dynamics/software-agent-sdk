@@ -12,7 +12,8 @@ from pyromind_common.sdk.workspace.models import CommandResult
 
 
 def test_actor_sdk_supplies_portable_protobuf(tmp_path, monkeypatch):
-    def unpack(workspace, remote, content, command):
+    def unpack(workspace, remote, content, command, *, cached_archive):
+        assert cached_archive is None
         with ZipFile(BytesIO(content())) as archive:
             assert not any(
                 name.endswith((".so", ".pyd", ".dylib")) for name in archive.namelist()

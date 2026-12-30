@@ -10,6 +10,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+from collections import deque
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -294,9 +295,14 @@ def plan_token_budget(
     mount: str = "/workspace",
     chat_template_kwargs: dict[str, bool] | None = None,
     processor_timeout: float = 90,
+    _init_batch: InitImageBatch | None = None,
 ) -> dict[str, Any]:
     """Size a new configuration only. Dataset limits are row counts (0 = all)."""
-    if stage not in {"Init", "Eval", "SFT", "GRPO"}:
+    # Planning tools also receive lowercase method names from the project.
+    # Canonicalize before checking reserves or assembling supervised answers.
+    stages = {"init": "Init", "eval": "Eval", "sft": "SFT", "grpo": "GRPO"}
+    stage = stages.get(stage.lower(), "") if isinstance(stage, str) else ""
+    if not stage:
         raise ValueError("Expected Init, Eval, SFT or GRPO")
     if type(reserve) is not int or (reserve != 0 if stage == "SFT" else reserve <= 0):
         raise ValueError("Reserve output tokens for generation only (zero for SFT)")
@@ -307,7 +313,7 @@ def plan_token_budget(
     ):
         request["enable_thinking"] = thinking
     estimate, limit = _model_hints(model, Path(request["mount"]))
-    samples = list(_samples(request, estimate=estimate))
+    samples = list(_samples(request, _init_batch, estimate=estimate))
     if not samples:
         raise ValueError("No inputs to size")
     request["samples"] = samples
@@ -324,6 +330,8 @@ def plan_token_budget(
 
     # Keep the answer budget independent of input size. Never silently truncate.
     required = peak + reserve
+    if measured and _init_batch is not None:
+        _init_batch.max_tokens = required
     target = required + (peak * 15 + 99) // 100
     capacity = ((target + 255) // 256) * 256
     if limit:
@@ -547,8 +555,11 @@ def _ranked_rows(
         yield from map(read, rows)
         return
     with ThreadPoolExecutor(max_workers=4) as workers:
-        while batch := list(islice(rows, 8)):
-            yield from workers.map(read, batch)
+        pending = deque(workers.submit(read, row) for row in islice(rows, 8))
+        while pending:
+            yield pending.popleft().result()
+            if (row := next(rows, None)) is not None:
+                pending.append(workers.submit(read, row))
 
 
 def _samples(

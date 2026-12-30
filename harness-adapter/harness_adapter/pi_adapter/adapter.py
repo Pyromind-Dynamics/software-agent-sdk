@@ -43,7 +43,11 @@ from harness_adapter.pi_adapter.actor_workspace import (
 )
 from harness_adapter.pi_adapter.agent_sandbox import AgentSandboxExecutionManager
 from harness_adapter.pi_adapter.agent_sandbox_rpc import AgentSandboxCalls
-from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
+from harness_adapter.pi_adapter.agent_workspace import (
+    AgentCommandRejected,
+    AgentConnectionLost,
+    AgentWorkspace,
+)
 from harness_adapter.pi_adapter.business_tool_host import (
     PLATFORM_SDK_TOOL_NAMES,
     PyromindBusinessToolHost,
@@ -328,7 +332,34 @@ def _sdk_setup_failure(
         "stage": stage,
         "exception": type(error).__name__,
     }
-    if isinstance(error, ActorStartupUnconfirmed):
+    if isinstance(error, AgentConnectionLost) and error.diagnostic:
+        # The same stream diagnostics are exposed on sandbox command failures.
+        for field in (
+            "connection_reason",
+            "channel",
+            "elapsed_ms",
+            "output_bytes",
+            "ws_close_code",
+            "transport_error",
+            "http_status",
+        ):
+            if field in error.diagnostic:
+                details[field] = error.diagnostic[field]
+        if (
+            stage == "debug_budget_sync"
+            and isinstance(error, AgentCommandRejected)
+            and details.get("connection_reason") == "token_exchange"
+            and details.get("transport_error")
+            in {"ReadTimeout", "ConnectTimeout", "Timeout"}
+            and details.get("output_bytes") == 0
+        ):
+            details["next_action"] = (
+                "Timeout before the requested terminal command started. "
+                "If this was the first attempt and no earlier write is unresolved, "
+                "retry the identical command once. Otherwise reconcile the prior "
+                "receipt before proceeding."
+            )
+    elif isinstance(error, ActorStartupUnconfirmed):
         details.update(
             run_id=error.run_id,
             http_status=error.http_status,
@@ -607,6 +638,7 @@ class _PiSession:
         default_factory=dict
     )
     finished_runs: set[str] = field(default_factory=set)
+    finishing_runs: set[str] = field(default_factory=set)
     active_external_tasks: dict[str, str] = field(default_factory=dict)
     checkpoint_wait: tuple[str, str] | None = None
     active_subagents: set[str] = field(default_factory=set)
@@ -743,6 +775,9 @@ class PiAdapter:
         self._project_memory: Callable[[str, RequestContext], Awaitable[str]] | None = (
             None
         )
+        self._execution_memory: (
+            Callable[[str, RequestContext], Awaitable[str]] | None
+        ) = None
         self._preparation_review: (
             Callable[
                 [str, str, JsonObject, str, RequestContext],
@@ -991,11 +1026,13 @@ class PiAdapter:
         | None = None,
         *,
         project_memory: Callable[[str, RequestContext], Awaitable[str]] | None = None,
+        execution_memory: Callable[[str, RequestContext], Awaitable[str]] | None = None,
     ) -> None:
         self._preparation_call = callback
         self._preparation_revision = revision
         self._preparation_review = review
         self._project_memory = project_memory
+        self._execution_memory = execution_memory
 
     @contextmanager
     def stage_report_work(
@@ -4654,6 +4691,16 @@ class PiAdapter:
                             self._checkpoint_eval_changed, session.session_id, None
                         )
 
+                claim = current_eval_claim.get()
+                completion_notified = (
+                    request.kind == "checkpoint"
+                    and claim is not None
+                    and claim[0] == attempt_id
+                    and recorded.get("phase") == "submitted"
+                    and await asyncio.to_thread(
+                        ledger.has_managed_success_event, attempt_id
+                    )
+                )
                 published = False
                 try:
                     result = await _eval_sdk_call(
@@ -4661,6 +4708,7 @@ class PiAdapter:
                         client,
                         lambda sdk: work.inspect(
                             sdk,
+                            completion_notified=completion_notified,
                             status_changed=update_progress,
                             validate_html=validate_html,
                             copy_assets=copy_assets,
@@ -5209,7 +5257,8 @@ class PiAdapter:
                     "name": "get_project_assets",
                     "description": (
                         "Read the active Project goal, approved input bindings, "
-                        "verified baseline, frozen Reward and recent workflow results."
+                        "verified baseline, frozen Reward and recent workflow results. "
+                        "Refresh decision context to reconsider a hypothesis or plan."
                     ),
                     "input_schema": {
                         "type": "object",
@@ -7152,13 +7201,20 @@ class PiAdapter:
 
     async def check_execution(self, handle: SessionHandle, run_id: str) -> bool:
         session = self._session(handle.session_id)
+        # Pi clears activeRunId before emitting run.finished. A queued completion
+        # still belongs to the event pump until it finalizes that exact run.
+        if run_id in session.finishing_runs:
+            return True
         runner = session.runner
         if not runner or not runner.running:
             return False
         try:
             async with asyncio.timeout(45):
-                return await runner.request("turn.probe", {}) == run_id
+                current = await runner.request("turn.probe", {})
+            return current == run_id or run_id in session.finishing_runs
         except TimeoutError:
+            if run_id in session.finishing_runs:
+                return True
             if session.runner is runner:
                 await runner.terminate(reason="unexpected")
             return runner.running
@@ -8290,6 +8346,11 @@ class PiAdapter:
         if method == "project.memory":
             if self._project_memory is None or not self._memory_enabled(session):
                 raise PermissionError("Project memory requires an EchoMind manager")
+            view = params.get("view", "decision")
+            if view not in ("decision", "execution"):
+                raise ValueError("Unknown project context view")
+            if view == "execution" and self._execution_memory is not None:
+                return await self._execution_memory(session.session_id, session.context)
             return await self._project_memory(session.session_id, session.context)
         if method == "preparation.version":
             if (
@@ -9050,6 +9111,7 @@ class PiAdapter:
                 }
             )
             session.queue.put_nowait(completion)
+            session.finishing_runs.add(run_id)
             logger.info(
                 "pi.run_finished conversation_id=%s run_id=%s outcome=%s",
                 session.session_id,
@@ -9369,6 +9431,18 @@ class PiAdapter:
         workflow_event_id: str | None,
     ) -> WorkflowState | None:
         session = self._session(handle.session_id)
+        try:
+            return await self._finalize_run(session, completion, workflow_event_id)
+        finally:
+            if completion.run_id:
+                session.finishing_runs.discard(completion.run_id)
+
+    async def _finalize_run(
+        self,
+        session: _PiSession,
+        completion: HarnessEvent,
+        workflow_event_id: str | None,
+    ) -> WorkflowState | None:
         dsl = completion.payload.get("dsl")
         workflow = None
         if workflow_event_id is not None and completion.payload.get("snapshot_error"):

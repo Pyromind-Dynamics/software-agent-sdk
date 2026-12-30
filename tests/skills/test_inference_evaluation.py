@@ -2915,10 +2915,9 @@ def studio_reward(completions, *, cases):
         trainer_state=object(),
     )
     assert train_scores == [0.75, 0.25]
-    assert (
-        f"manifest_sha256={binding['manifest_sha256']} scored_batch=2"
-        in capsys.readouterr().out
-    )
+    log = capsys.readouterr().out
+    assert f"manifest_sha256={binding['manifest_sha256']} scored_batch=2" in log
+    assert int(log.split(" scoring_ns=")[1].strip()) >= 0
 
     load = frozen_reward.load_reward
     monkeypatch.setattr(

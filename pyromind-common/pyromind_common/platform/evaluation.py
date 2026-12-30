@@ -10,7 +10,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -235,15 +235,24 @@ def stage_prediction_init(
     gpu_product: str,
     gpu_count: int,
     generation: dict[str, Any] | None = None,
-    max_model_len: int | None = None,
+    max_model_len: int | Literal["auto"] | None = None,
     port: int | None = None,
     cpu: int | None = None,
     memory: int | None = None,
     reasoning_parser_env: dict[str, str] | None = None,
     report_html: str | None = None,
+    expected_dataset_sha256: str | None = None,
     report_reference_field: str | None = None,
 ) -> dict[str, str]:
-    """Stage one mounted prediction-only Init. No credentials, validation or submit."""
+    """Stage a prediction-only Init. Use "auto" to size the context during staging."""
+    if not isinstance(task_prompt, str) or not task_prompt.strip():
+        raise ValueError(
+            "Prediction Init requires a nonempty task_prompt even with "
+            "system_prompt_field. Use the agreed task instruction. If the "
+            "mapped system text is uniform and matches that instruction, "
+            "pass it unchanged and keep the field mapping."
+        )
+    auto_context = max_model_len == "auto"
     root = Path.cwd()
     source_path = _mounted_init_source(root, source_path)
     run = uuid4()
@@ -255,6 +264,10 @@ def stage_prediction_init(
         raise ValueError("Prediction Init takes inputs only. Omit reference_field")
     with Path(source_path).open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if expected_dataset_sha256 is not None and digest != expected_dataset_sha256:
+        raise ValueError(
+            "Validation manifest changed after split audit. Recheck inputs."
+        )
     config = EvaluationConfig.model_validate(
         {
             "mode": "baseline_predictions",
@@ -272,7 +285,7 @@ def stage_prediction_init(
             "model_path": model_path,
             "gpu_product": gpu_product,
             "gpu_count": gpu_count,
-            "max_model_len": max_model_len,
+            "max_model_len": None if auto_context else max_model_len,
             "port": port,
             "cpu": cpu,
             "memory": memory,
@@ -308,6 +321,7 @@ def stage_prediction_init(
         staging=staging,
         run_id=run,
         _init_batch=batch,
+        _auto_context=auto_context,
         runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
     )
     if staged.replay_declaration_path is None:
@@ -316,7 +330,17 @@ def stage_prediction_init(
         (inputs / "evaluation_config.json").write_bytes(
             (staging.local / "evaluation_config.json").read_bytes()
         )
+    context = {}
+    if auto_context:
+        frozen = json.loads((staging.local / "evaluation-definition.json").read_bytes())
+        context = {
+            "max_model_len": str(frozen["inference"]["max_model_len"]),
+            "context_source": (
+                "measured" if "measured_input_tokens" in frozen else "estimated"
+            ),
+        }
     return {
+        **context,
         "run_id": str(run),
         "name": staged.name,
         "workflow_path": str(staged.workflow_path.relative_to(root)),
@@ -542,7 +566,11 @@ def stage_iteration_score(*, approval_id: str) -> dict[str, str]:
             }
         ],
     }
-    local = staging.write("source_manifest.json", json.dumps(manifest).encode())
+    # Match the scoring worker's config digest even for byte-level readers.
+    canonical = json.dumps(
+        manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+    local = staging.write("source_manifest.json", canonical)
     staged = stage_evaluation(
         EvaluationOptions(
             operation="score",
@@ -578,6 +606,7 @@ def stage_evaluation(
     report_html: str | None = None,
     report_reference_field: str | None = None,
     _init_batch: InitImageBatch | None = None,
+    _auto_context: bool = False,
 ) -> StagedEvaluation:
     """Freeze evaluation inputs and write DSL without HTTP validation or submission.
 
@@ -782,7 +811,12 @@ def stage_evaluation(
             else None
         )
         dsl = build_inference_dsl(
-            execution_definition, output, str(run_id), files, init_batch=batch
+            execution_definition,
+            output,
+            str(run_id),
+            files,
+            init_batch=batch,
+            auto_context=_auto_context and prior is None,
         )
         if prior is None and "measured_input_tokens" in execution_definition:
             definition["measured_input_tokens"] = execution_definition[

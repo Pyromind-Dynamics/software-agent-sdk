@@ -26,6 +26,7 @@ from pyromind_runtime.ports.checkpoint_evaluations import (
 )
 from pyromind_runtime.ports.storage import (
     BoundedStorageReader,
+    CheckpointDirectoryReader,
     EvaluationStorage,
     EvaluationStorageMissingError,
     EvaluationStorageTooLargeError,
@@ -321,9 +322,15 @@ def register_ready(
 
 
 def checkpoint_steps(storage: EvaluationStorage, directory: str) -> set[int]:
+    prefix = to_storage_api_path(directory)
+    names = (
+        storage.list_checkpoints(prefix)
+        if isinstance(storage, CheckpointDirectoryReader)
+        else storage.list(prefix)
+    )
     return {
         int(name[11:])
-        for name in storage.list(to_storage_api_path(directory))
+        for name in names
         if name.startswith("checkpoint-")
         and name[11:].isascii()
         and name[11:].isdecimal()

@@ -377,6 +377,7 @@ def test_tool_milestones_pair_committed_attempts_without_copying_arguments():
         ("review_iteration_reward", {}, {}),
         ("review_iteration_reward_cases", {}, {}),
         ("terminal", {"command": "stage_iteration_score(secret)"}, {}),
+        ("terminal", {"command": "submit_prediction_init(secret, secret)"}, {}),
         ("terminal", {"command": "echo secret"}, {}),
     ]
     for index, (name, args, details) in enumerate(cases, 1):
@@ -501,6 +502,7 @@ def test_tool_milestones_pair_committed_attempts_without_copying_arguments():
         "Reward · Review Iteration Examples",
         "Reward · Review Iteration Examples",
         "Reward · Build Evaluation Workflow",
+        "Init · Submit Platform Workflow",
     ]
     for index, span in enumerate(spans):
         fields = span.attributes or {}

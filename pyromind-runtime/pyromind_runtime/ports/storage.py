@@ -102,6 +102,13 @@ class BoundedStorageReader(Protocol):
 
 
 @runtime_checkable
+class CheckpointDirectoryReader(Protocol):
+    def list_checkpoints(self, prefix: str) -> set[str]:
+        """List training directory entries or raise if the scan failed."""
+        ...
+
+
+@runtime_checkable
 class DeletableEvaluationStorage(Protocol):
     """Optional garbage-collection capability of a storage implementation."""
 

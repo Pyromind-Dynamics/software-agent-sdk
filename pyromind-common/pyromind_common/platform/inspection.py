@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Literal
 
 from pydantic import (
@@ -80,6 +81,73 @@ def format_workflow_errors(value: object) -> str | None:
     return "\n".join(messages) or None
 
 
+_GRPO_READER = "ModelValidateGRPODataloaderNode"
+_READER_INPUTS = {
+    "dataset_config",
+    "reward_config",
+    "rollout_size",
+    "limit",
+    "check_reasoning",
+    "verbose",
+    "preview_html_path",
+}
+_READER_OUTPUTS = {"metrics_json", "output_preview_path"}
+_COUNTS = ("total_rows", "validated_rows", "rollout_size")
+_COLLATOR_FLAGS = ("grpo_collator_loaded", "grpo_collator_invoked")
+
+
+class GRPOReaderEvidence(BaseModel):
+    source: Literal["node_type", "inferred_ports"]
+    metrics: dict[str, int | bool]
+
+
+def _exact_ports(items: object, names: set[str]) -> bool:
+    return (
+        isinstance(items, list)
+        and len(items) == len(names)
+        and all(isinstance(i, dict) and isinstance(i.get("name"), str) for i in items)
+        and {i["name"] for i in items} == names
+    )
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate metric field")
+    return obj
+
+
+def _reader_metrics(outputs: object) -> dict[str, int | bool]:
+    if not isinstance(outputs, list):
+        return {}
+    matches = [
+        item
+        for item in outputs
+        if isinstance(item, dict) and item.get("name") == "metrics_json"
+    ]
+    if len(matches) != 1 or matches[0].get("truncated") is not False:
+        return {}
+    text = matches[0].get("value")
+    if not isinstance(text, str) or len(text) > 65536:
+        return {}
+    try:
+        data = json.loads(text, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    # Never expose the raw JSON, sample keys, reward output or preview paths.
+    metrics: dict[str, int | bool] = {}
+    for name in _COUNTS:
+        value = data.get(name)
+        if type(value) is int and 0 <= value < 2**63:
+            metrics[name] = value
+    for name in _COLLATOR_FLAGS:
+        if type(data.get(name)) is bool:
+            metrics[name] = data[name]
+    return metrics
+
+
 class WorkflowNodeStatus(BaseModel):
     node_id: str
     node_code: str | None = None
@@ -88,6 +156,9 @@ class WorkflowNodeStatus(BaseModel):
     raw_status: str | None = None
     state: WorkflowExecutionState = "unknown"
     error: str | None = None
+    grpo_reader: GRPOReaderEvidence | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class WorkflowTaskInspection(BaseModel):
@@ -151,6 +222,9 @@ class _Node(_ResponseModel):
     properties: _NodeProperties = Field(default_factory=_NodeProperties)
     data: _NodeData = Field(default_factory=_NodeData)
     error: object = None
+    task_id: object = Field(default=None, exclude=True, repr=False)
+    input: object = Field(default=None, exclude=True, repr=False)
+    outputs: object = Field(default=None, exclude=True, repr=False)
 
     def inspect(self, definition: _Node | None = None) -> WorkflowNodeStatus:
         raw = self.properties.dystatus or self.status or self.data.status
@@ -202,9 +276,46 @@ class _Task(_ResponseModel):
                 definition
             )
         nodes = []
+        inferred: list[tuple[_Node, WorkflowNodeStatus]] = []
         for node in self.nodes or definitions:
             matches = by_code.get(node.node_code, []) if node.node_code else []
-            nodes.append(node.inspect(matches[0] if len(matches) == 1 else None))
+            definition = matches[0] if len(matches) == 1 else None
+            status = node.inspect(definition)
+            nodes.append(status)
+            # Only execution outputs count. Never lift values from a DSL definition.
+            if (
+                not self.nodes
+                or len(matches) > 1
+                or (node.task_id is not None and str(node.task_id) != self.task_id)
+            ):
+                continue
+            types = {
+                t
+                for item in (node, definition)
+                if item is not None
+                for t in (item.node_type, item.data.node_type)
+                if t is not None
+            }
+            if types == {_GRPO_READER}:
+                if metrics := _reader_metrics(node.outputs):
+                    status.grpo_reader = GRPOReaderEvidence(
+                        source="node_type", metrics=metrics
+                    )
+            elif (
+                not types
+                and _exact_ports(node.input, _READER_INPUTS)
+                and _exact_ports(node.outputs, _READER_OUTPUTS)
+            ):
+                inferred.append((node, status))
+        # Older Studio responses omit node types. One exact port signature is
+        # diagnostic only. Never infer a node identity from its name or position.
+        if len(inferred) == 1 and not any(n.node_type == _GRPO_READER for n in nodes):
+            node, status = inferred[0]
+            metrics = _reader_metrics(node.outputs)
+            if len(metrics) == len(_COUNTS) + len(_COLLATOR_FLAGS):
+                status.grpo_reader = GRPOReaderEvidence(
+                    source="inferred_ports", metrics=metrics
+                )
         return WorkflowTaskInspection(
             task_id=self.task_id,
             task_status=self.status,

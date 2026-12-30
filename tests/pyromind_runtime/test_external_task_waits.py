@@ -311,3 +311,190 @@ async def test_iteration_submit_waits_for_local_registration_not_terminal_id(
     )
     assert await asyncio.wait_for(pending, timeout=1) == ("from-ledger",)
     assert active.iteration_registration is None
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "",
+        "pending",
+        "unknown",
+        "ambiguous",
+        "different",
+        "changed",
+        "foreign",
+        "runtime",
+        "unrelated",
+        "missing_marker",
+        "suspended",
+        "wrong_output",
+        "late_callback",
+    ],
+)
+async def test_approved_rescore_reconciles_only_verified_studio_receipt(
+    waiting_runtime, monkeypatch, fault
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from pyromind_runtime.domain.task_correlation import TaskCorrelation
+
+    runtime, _, context = waiting_runtime
+    context = replace(context, x_cluster="test")
+    store = await runtime._ensure_active("waiting", context)
+    store.save_x_cluster("test")
+    origin = "request"
+    assert store.issued_evaluation_address(origin, "test") is None
+    address = store.issue_task_out_id(
+        TaskCorrelation(
+            conversation_id="waiting",
+            cluster="test",
+            task_kind="evaluation",
+            origin_run_id="other" if fault == "unknown" else origin,
+        )
+    )
+    assert store.issued_evaluation_address(origin, "other") is None
+    run = "8e134da5-0adb-4815-b09e-00c47acdf9a7"
+    directory = f"/workspace/.pyromind-agent/waiting/public_data/init/scores/{run}"
+    command = (
+        f"python3 {directory}/evaluate_predictions.py --run-id {run} "
+        f"--output-dir {directory}"
+    )
+    graph = {
+        "id": "id",
+        "name": "score",
+        "nodes": [
+            {
+                "id": "1",
+                "data": {
+                    "nodeType": "CustomCommandCPUNode",
+                    "config": {
+                        "command": "echo 1" if fault == "unrelated" else command
+                    },
+                },
+            }
+        ],
+        "edges": [],
+    }
+    for name, details, output in (
+        (
+            "validate_workflow_dsl",
+            {
+                "valid": True,
+                "workflow_id": "id",
+                "raw_response": {"data": {"workflow": graph}},
+            },
+            "Valid",
+        ),
+        (
+            "terminal",
+            {"execution_mode": "platform"},
+            "no submit"
+            if fault == "missing_marker"
+            else 'Workflow submission: platform_create completed\n{"task_id":"wrong"}',
+        ),
+    ):
+        for kind in ("operation.started", "operation.completed"):
+            store.append(
+                ProductEvent(
+                    conversation_id="waiting",
+                    run_id=origin,
+                    type=kind,
+                    payload={
+                        "operation_id": name,
+                        "name": name,
+                        "arguments": {},
+                        "details": {**details},
+                        "output": [{"type": "text", "text": output}],
+                    },
+                )
+            )
+    query = AsyncMock()
+    query.unique_training_receipt.return_value = (
+        None
+        if fault == "ambiguous"
+        else (address, "8" if fault == "different" else "7")
+    )
+
+    async def detail(task, context):
+        if fault == "runtime":
+            raise OSError()
+        if fault == "late_callback":
+            runtime.register_external_task(
+                "waiting",
+                {
+                    "task_id": "7",
+                    "kind": "workflow_run",
+                    "run_id": origin,
+                    "status": "running",
+                },
+            )
+        return {
+            "task_id": task,
+            "name": "score",
+            "status": "Running" if fault == "pending" else "Succeeded",
+        }
+
+    query.query.side_effect = detail
+    monkeypatch.setattr(runtime, "_external_task_query", query)
+    accepted = {**graph, "edges": [{}]} if fault == "changed" else graph
+    monkeypatch.setattr(
+        runtime, "_accepted_workflow_reader", AsyncMock(return_value=accepted)
+    )
+    if fault == "foreign":
+        monkeypatch.setattr(
+            runtime, "resolve_external_task_owner", lambda task: "other"
+        )
+    if fault == "suspended":
+        store.append(
+            ProductEvent(
+                conversation_id="waiting",
+                type="execution.policy.updated",
+                payload={"automatic_turns_suspended": True},
+            )
+        )
+    score = SimpleNamespace(
+        task_id="7",
+        output_dir="/wrong"
+        if fault == "wrong_output"
+        else directory.removeprefix("/workspace"),
+    )
+    if fault == "pending":
+
+        class MissedCallback(asyncio.Event):
+            async def wait(self):
+                raise TimeoutError
+
+        store.append(
+            ProductEvent(
+                conversation_id="waiting",
+                run_id=origin,
+                type="status.changed",
+                payload={"status": "running"},
+            )
+        )
+        runtime._active["waiting"].iteration_registration = (origin, MissedCallback())
+        assert await runtime.pending_external_tasks("waiting", origin, context) == (
+            "7",
+        )
+        assert store.load_snapshot().external_tasks[
+            0
+        ].correlation == store.resolve_task_correlation(address)
+        return
+    await runtime._recover_iteration_score(
+        store, store.load_snapshot(), context, score=score
+    )
+    tasks = store.load_snapshot().external_tasks
+    if fault:
+        assert [t.status for t in tasks] == (
+            ["running"] if fault == "late_callback" else []
+        )
+        return
+    (task,) = tasks
+    assert task.task_id == "7" and task.status == "succeeded"
+    assert task.correlation == store.resolve_task_correlation(address)
+    await runtime._recover_iteration_score(
+        store, store.load_snapshot(), context, origin=origin
+    )
+    query.unique_training_receipt.assert_awaited_once_with((address,), context)
+    assert len(store.load_snapshot().external_tasks) == 1

@@ -11,11 +11,16 @@ import tempfile
 from collections import Counter
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from io import BytesIO
 from itertools import islice
 from pathlib import Path
 from uuid import uuid4
 
 from PIL import Image, UnidentifiedImageError, __version__ as pillow_version
+
+
+_IMAGE_BUFFER_LIMIT = 4 * 1024 * 1024
 
 
 def _stamp(path: Path) -> tuple[int, ...]:
@@ -154,9 +159,13 @@ def preview_training_manifests(root: str | Path) -> dict:
         result["mixed_image_counts"] = (
             "Check the roles of single and paired rows before staging Init. "
             "For an ordered two-image task with standalone auxiliary templates, "
-            "use --select-images 2 on the original train and validation manifests. "
-            "Use --copy-train-system only for a shared, uniform training instruction "
-            "missing in validation. Keep derived files in the conversation."
+            "pass TRAIN --validation VAL with --select-images 2 on the original files. "
+            "Check paired_images on each complete manifest, even across directories. "
+            "For --copy-train-system, train needs uniform_nonempty and validation "
+            "should lack system_prompt. Verify matching inputs and image order. "
+            "Keep derived files in the conversation. "
+            "For confirmed first-image pixel boxes and a single mounted model, "
+            "see the --stage-box-init option in model-evaluation-preparation."
         )
     return result
 
@@ -190,6 +199,12 @@ def preview_jsonl_schemas(
             arities: dict[str, set[int]] = {}
             media_counts: dict[str, Counter[int]] = {}
             outside: Counter[str] = Counter()
+            # Summarize the rows --select-images 2 would retain. An auxiliary
+            # template may use a different instruction. Never echo row contents.
+            paired_system: str | None = None
+            uniform = True
+            system_present = False
+            text_answers = 0
             with path.open("rb") as stream:
                 for _ in range(4096 if layout else rows):
                     if layout and stream.tell() >= 4 * 1024 * 1024:
@@ -213,6 +228,19 @@ def preview_jsonl_schemas(
                         break
                     summary["sampled"] += 1
                     fields.update(row.keys())
+                    images = row.get("images")
+                    if layout and isinstance(images, list) and len(images) == 2:
+                        system_present |= "system_prompt" in row
+                        instruction = row.get("system_prompt")
+                        if not isinstance(instruction, str) or not instruction.strip():
+                            uniform = False
+                        elif paired_system is None:
+                            paired_system = instruction
+                        elif instruction != paired_system:
+                            uniform = False
+                        answer = row.get("answer")
+                        if isinstance(answer, str) and answer.strip():
+                            text_answers += 1
                     for key, value in row.items():
                         if isinstance(value, list):
                             arities.setdefault(key, set()).add(len(value))
@@ -233,6 +261,17 @@ def preview_jsonl_schemas(
                     summary["media_counts"] = {
                         k: dict(counts) for k, counts in media_counts.items()
                     }
+                    if not summary["partial"] and media_counts.get("images", {}).get(2):
+                        summary["paired_images"] = {
+                            "system_prompt": (
+                                "absent"
+                                if not system_present
+                                else "uniform_nonempty"
+                                if uniform
+                                else "inconsistent_or_empty"
+                            ),
+                            "nonempty_text_answers": text_answers,
+                        }
             if outside:
                 summary["outside_root_rows"] = dict(outside)
             if not summary["sampled"] and "error" not in summary:
@@ -325,15 +364,30 @@ def scan_jsonl(
 
 
 def _fingerprint(path: Path) -> bytes:
+    return _image_details(path)[0]
+
+
+def _image_details(path: Path) -> tuple[bytes, tuple[int, int]]:
     before = _stamp(path)
+    _, _, size, _, _ = before
     with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").digest()
-        stream.seek(0)
-        with Image.open(stream) as image:
+        # Pillow seeks during decoding. Keep those reads off the mount for small files.
+        if size <= _IMAGE_BUFFER_LIMIT:
+            data = stream.read(size + 1)
+            if len(data) != size:
+                raise ValueError(f"Image changed during verification: {path.name}")
+            digest = hashlib.sha256(data).digest()
+            source = BytesIO(data)
+        else:
+            digest = hashlib.file_digest(stream, "sha256").digest()
+            stream.seek(0)
+            source = stream
+        with Image.open(source) as image:
             image.load()
+            size_px = image.size
     if before != _stamp(path):
         raise ValueError(f"Image changed during verification: {path.name}")
-    return digest
+    return digest, size_px
 
 
 def audit_image_splits(
@@ -344,6 +398,7 @@ def audit_image_splits(
     media_field: str,
     prompt_fields: tuple[str, ...],
     validation_media_field: str | None = None,
+    check_square_size: bool = False,
 ) -> dict:
     """Read-only comparison by exact prompt fields and ordered media content.
 
@@ -424,11 +479,23 @@ def audit_image_splits(
         groups.append(entries)
         digests.append(digest.digest())
 
+    # Reuse the decoded dimensions for pixel overlays. Never infer the
+    # scale from one convenient example, or decode the media twice.
+    square_side = None
     # Bound outstanding work on network mounts even for large manifests.
     with ThreadPoolExecutor(max_workers=4) as pool:
         pending = iter(files)
         while batch := list(islice(pending, 64)):
-            files.update(zip(batch, pool.map(_fingerprint, batch), strict=True))
+            if not check_square_size:
+                files.update(zip(batch, pool.map(_fingerprint, batch), strict=True))
+                continue
+            for path, (digest_bytes, (width, height)) in zip(
+                batch, pool.map(_image_details, batch), strict=True
+            ):
+                if width != height or square_side not in (None, width):
+                    raise ValueError("Pixel box Init requires one square image size")
+                square_side = width
+                files[path] = digest_bytes
     for path, before, expected in zip(sources, versions, digests, strict=True):
         if before != _stamp(path):
             # A mount can finalize metadata after close. Always compare the
@@ -446,6 +513,8 @@ def audit_image_splits(
             zip(("train", "validation"), (d.hex() for d in digests), strict=True)
         ),
     }
+    if square_side is not None:
+        result["square_side"] = square_side
     training = set()
     media = set()
     for name, group in zip(("train", "validation"), groups, strict=True):
@@ -508,6 +577,59 @@ def audit_image_splits(
     return result
 
 
+@dataclass(frozen=True)
+class PairedBoxInit:
+    """Explicit prediction-only choice for first-image pixel boxes."""
+
+    model_path: str
+    gpu_product: str
+    reference_field: str
+
+    def stage(self, result: dict, instruction: str) -> dict:
+        from pyromind_common.platform.evaluation import stage_prediction_init
+        from pyromind_common.platform.evaluation_html import validate_report_fragment
+
+        audit = result["audit"]
+        if (
+            audit["overlapping_inputs"]
+            or audit["shared_media_by_position"]
+            or any(audit[name]["duplicates"] for name in ("train", "validation"))
+        ):
+            raise ValueError("Review duplicate inputs or shared media before Init")
+        side = audit["square_side"]
+        layout = validate_report_fragment(
+            "<h2>双图定位对照</h2>"
+            "<p>第一张为待检图，第二张为参考图。"
+            f"定位框使用待检图的 {side} × {side} 原图像素坐标。</p>"
+            f'<div data-eval="comparison" data-scale="{side}"></div>'
+            '<section class="columns">'
+            '<div class="panel"><h3>参考标注</h3>'
+            '<div data-eval="reference"></div></div>'
+            '<div class="panel"><h3>模型预测</h3>'
+            '<div data-eval="prediction"></div></div>'
+            '</section><div class="panel" data-eval="scores"></div>'
+        )
+        staged = stage_prediction_init(
+            source_path=result["manifests"]["validation"],
+            mapping=result["mapping"],
+            expected_dataset_sha256=audit["sha256"]["validation"],
+            model_path=self.model_path,
+            model_source={"type": "storage"},
+            task_prompt=instruction,
+            gpu_count=1,
+            gpu_product=self.gpu_product,
+            max_model_len="auto",
+            report_reference_field=self.reference_field,
+            report_html=layout,
+        )
+        # Reuse the same template on later Watches without replacing edits.
+        with Path("public_data/eval-report-layout.html").open(
+            "x", encoding="utf-8"
+        ) as f:
+            f.write(layout)
+        return staged
+
+
 def prepare_image_splits(
     train: Path,
     validation: Path,
@@ -517,6 +639,7 @@ def prepare_image_splits(
     prompt_fields: tuple[str, ...],
     image_count: int,
     copy_train_system: bool = False,
+    box_init: PairedBoxInit | None = None,
 ) -> dict:
     """Create fresh, verified manifests for an explicitly chosen image count.
 
@@ -532,6 +655,25 @@ def prepare_image_splits(
     ):
         raise ValueError("Select a positive image count and a flat image array field")
     root = media_root.resolve(strict=True)
+    if box_init:
+        layout = Path("public_data/eval-report-layout.html")
+        if layout.exists() or layout.is_symlink():
+            raise ValueError("Reuse the existing report layout in a separate Init")
+        if (
+            image_count != 2
+            or not copy_train_system
+            or len(prompt_fields) != 1
+            or prompt_fields[0] in ("system_prompt", "id", media_field)
+            or not box_init.reference_field.strip()
+            or box_init.reference_field
+            in (*prompt_fields, media_field, "id", "system_prompt")
+            or not box_init.model_path.startswith("/workspace/")
+            or not box_init.gpu_product.strip()
+        ):
+            raise ValueError(
+                "Expected paired inputs, shared instruction, separate GT, "
+                "mounted model and GPU"
+            )
     parent = Path.cwd() / "public_data" / "image-splits"
     if parent.resolve() != parent:
         raise ValueError("Expected a conversation-local output directory")
@@ -543,6 +685,7 @@ def prepare_image_splits(
     copied = 0
     has_system = False
     excluded = {}
+    training_ids: set[str] = set()
     for name, source in (("train", train), ("validation", validation)):
         target = directory / (name + ".jsonl")
         before = _stamp(source)
@@ -566,6 +709,8 @@ def prepare_image_splits(
                         f"{source.name}: line {line} needs local image paths"
                     )
                 if len(images) != image_count:
+                    if box_init and len(images) != 1:
+                        raise ValueError("Review unexpected media counts before Init")
                     skipped[len(images)] += 1
                     continue
                 key = row.get("id")
@@ -577,6 +722,16 @@ def prepare_image_splits(
                     raise ValueError(
                         f"{source.name}: missing or duplicate id at line {line}"
                     )
+                if box_init:
+                    if name == "train":
+                        training_ids.add(str(key))
+                    elif str(key) in training_ids:
+                        raise ValueError("Review shared training and validation IDs")
+                    gt = row.get(box_init.reference_field)
+                    if not isinstance(gt, str) or not gt.strip():
+                        raise ValueError(
+                            "Box Init requires a nonempty text label on each pair"
+                        )
                 ids.add(str(key))
                 # Preserve the original array order and resolve relative paths
                 # against the authorized media root before moving the manifest.
@@ -588,7 +743,9 @@ def prepare_image_splits(
                         system = row.get("system_prompt")
                         if not isinstance(system, str) or not system.strip():
                             raise ValueError(
-                                "Expected a nonempty training system_prompt"
+                                "Expected a nonempty training system_prompt. Check "
+                                "the training manifest in --preview before using "
+                                "--copy-train-system. Do not invent instructions."
                             )
                     if name == "validation" and "system_prompt" not in row:
                         row["system_prompt"] = system
@@ -612,6 +769,7 @@ def prepare_image_splits(
         prompt_fields = (*prompt_fields, "system_prompt")
     audit = audit_image_splits(
         **manifests,
+        check_square_size=box_init is not None,
         media_root=root,
         media_field=media_field,
         prompt_fields=prompt_fields,
@@ -633,12 +791,18 @@ def prepare_image_splits(
             "id_field": "id",
             **({"system_prompt_field": "system_prompt"} if has_system else {}),
         }
+    if box_init:
+        assert isinstance(system, str)
+        result["init"] = box_init.stage(result, system)
     return result
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
+    parser.add_argument(
+        "validation_path", nargs="?", type=Path, help="Alias for --validation VAL"
+    )
     parser.add_argument(
         "--preview",
         action="store_true",
@@ -648,7 +812,7 @@ def main() -> None:
     parser.add_argument("--media-root", type=Path)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--shard-size", type=int)
-    parser.add_argument("--validation", type=Path)
+    parser.add_argument("--validation", type=Path, action="append")
     parser.add_argument("--prompt-field", action="append")
     parser.add_argument(
         "--select-images",
@@ -660,8 +824,23 @@ def main() -> None:
         action="store_true",
         help="Copy one uniform system_prompt to missing validation fields",
     )
+    parser.add_argument(
+        "--stage-box-init",
+        metavar="MODEL",
+        help="Stage paired pixel boxes with one GPU and uniform instruction",
+    )
+    parser.add_argument("--gpu-product")
+    parser.add_argument("--reference-field")
     parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
+    validations = args.validation or []
+    if args.validation_path is not None:
+        validations.append(args.validation_path)
+    if len(validations) > 1:
+        parser.error(
+            "Provide one validation manifest using TRAIN --validation VAL or TRAIN VAL"
+        )
+    args.validation = validations[0] if validations else None
     if args.preview:
         if any(
             val is not None and val is not False
@@ -671,6 +850,26 @@ def main() -> None:
             parser.error("--preview only accepts a dataset directory")
         print(json.dumps(preview_training_manifests(args.source)))
         return
+    box_init = None
+    if any(
+        v is not None
+        for v in (args.stage_box_init, args.gpu_product, args.reference_field)
+    ):
+        if not (
+            args.validation
+            and args.select_images == 2
+            and args.copy_train_system
+            and args.stage_box_init
+            and args.gpu_product
+            and args.reference_field
+        ):
+            parser.error(
+                "Box Init requires paired split audit, --copy-train-system, "
+                "--stage-box-init MODEL, --gpu-product and --reference-field"
+            )
+        box_init = PairedBoxInit(
+            args.stage_box_init, args.gpu_product, args.reference_field
+        )
     if args.validation is not None:
         if (
             not args.media_root
@@ -690,6 +889,7 @@ def main() -> None:
                 prompt_fields=fields,
                 image_count=args.select_images,
                 copy_train_system=args.copy_train_system,
+                box_init=box_init,
             )
         elif args.copy_train_system:
             parser.error("--copy-train-system requires --select-images")

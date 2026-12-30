@@ -56,6 +56,146 @@ from .test_preparation import (
 from .test_product_api import _app
 
 
+@pytest.fixture
+async def summary_manager(tmp_path):
+    runtime = ConversationRuntime(tmp_path, FakeAdapter())
+    context = RequestContext(user_id="42", profile_id=MANAGER_PROFILE, x_cluster="east")
+    try:
+        for cid in ("one", "two"):
+            await runtime.create_conversation(
+                SessionSpec(
+                    conversation_id=cid,
+                    user_id=context.user_id,
+                    workspace_root=str(tmp_path / cid),
+                    profile_id=MANAGER_PROFILE,
+                ),
+                context,
+            )
+        yield runtime, context
+    finally:
+        await runtime.close()
+
+
+async def test_manager_summary_reads_share_only_matching_inflight_requests(
+    summary_manager, monkeypatch
+):
+    runtime, context = summary_manager
+    entered, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    scans = []
+
+    class ObservedReads(dict):
+        def get(self, key, default=None):
+            if key in self:
+                joined.set()
+            return super().get(key, default)
+
+    async def listing(ctx, stores, owners):
+        scans.append((ctx.x_cluster, tuple(s.conversation_dir.name for s in stores)))
+        if len(scans) == 1:
+            entered.set()
+            await release.wait()
+        return ()
+
+    monkeypatch.setattr(runtime, "_summary_reads", ObservedReads())
+    monkeypatch.setattr(runtime, "_load_listed_snapshots", listing)
+    read = runtime.list_summaries
+    async with asyncio.timeout(5):
+        first = asyncio.create_task(read(context))
+        await entered.wait()
+        shared = asyncio.create_task(read(context))
+        await joined.wait()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not shared.done()
+        assert await read(replace(context, user_id="other")) == ()
+        assert await read(context, conversation_ids=()) == ()
+        await read(replace(context, x_cluster="west"))
+        await read(context, conversation_ids=("one",))
+        release.set()
+        assert await shared == ()
+        assert not runtime._summary_reads
+        await read(context)
+        assert len(scans) == 4
+        assert scans[0] == scans[-1]
+        assert scans[1][0] == "west"
+        assert scans[2] == ("east", ("one",))
+
+
+async def test_manager_summary_reauthorizes_after_archive_during_scan(
+    summary_manager, monkeypatch
+):
+    runtime, context = summary_manager
+    entered, release = asyncio.Event(), asyncio.Event()
+    load = runtime._load_listed_snapshots
+
+    async def listing(ctx, stores, owners):
+        result = await load(ctx, stores, owners)
+        if len(result) == 2:
+            entered.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(runtime, "_load_listed_snapshots", listing)
+
+    async def read():
+        return await runtime.list_summaries(context, conversation_ids=("one", "two"))
+
+    async with asyncio.timeout(5):
+        first = asyncio.create_task(read())
+        await entered.wait()
+        try:
+            await runtime.delete_echomind_conversation("one", context)
+            assert [row.conversation_id for row in await read()] == ["two"]
+            monkeypatch.setattr(
+                runtime._storage_cleanup_store,
+                "unfinished_for",
+                lambda *_: [("one", "east", "pending")],
+            )
+            rows = {row.conversation_id: row for row in await read()}
+            assert rows["one"].cleanup_pending
+            assert not rows["two"].cleanup_pending
+        finally:
+            release.set()
+            await first
+
+
+async def test_manager_summary_failure_is_not_reused(summary_manager, monkeypatch):
+    runtime, context = summary_manager
+    attempts = 0
+
+    async def listing(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("unavailable")
+        return ()
+
+    monkeypatch.setattr(runtime, "_load_listed_snapshots", listing)
+    with pytest.raises(OSError, match="unavailable"):
+        await runtime.list_summaries(context)
+    assert await runtime.list_summaries(context) == ()
+    assert attempts == 2
+    assert not runtime._summary_reads
+
+
+async def test_shutdown_cancels_pending_summary_read(summary_manager, monkeypatch):
+    runtime, context = summary_manager
+    entered = asyncio.Event()
+
+    async def listing(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(runtime, "_load_listed_snapshots", listing)
+    task = asyncio.create_task(runtime.list_summaries(context))
+    await entered.wait()
+    await runtime.close()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not runtime._summary_reads
+
+
 async def test_manager_summaries_rank_newer_saved_chat_activity(tmp_path):
     runtime = ConversationRuntime(tmp_path, FakeAdapter())
     context = RequestContext(user_id="42", profile_id=MANAGER_PROFILE)

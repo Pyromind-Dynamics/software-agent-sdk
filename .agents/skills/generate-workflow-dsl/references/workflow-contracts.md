@@ -121,8 +121,8 @@ Model Config 的 model_path 仍必填，平台声明的默认值为空字符串�
 候选的产生由 `save_steps` 决定，每个实际保存的 checkpoint 由独立 Eval 使用固定验证集评分。
 SDK 提交时会禁用训练器轮转，保留本次训练生成的所有候选。
 
-SFT 的 `wandb_config` 必填，连接 `PyroMindWandbConfigBuilderNode.wandb_config`；DPO/GRPO 的该输入可选，
-保留用户已有有效设置，需记录训练曲线时连接。
+SFT 的 `wandb_config` 必填，连接 `PyroMindWandbConfigBuilderNode.wandb_config`；DPO/GRPO 的该输入在 DSL 结构上可选。
+新建 Studio GRPO 默认连接平台 Builder，避免训练器在第一步尝试交互式登录。保留用户已有有效设置和明确的禁用选择。
 `PyroMindWandbConfigBuilderNode.wandb_api_key` 默认显式填写 `"Auto-fill"`，
 平台在提交 Argo 前按执行用户填充其账号的 WORB Key，不要求用户提供 Key。
 用户明确指定实际 Key 时保留该选择；经项目 SDK 提交也可使用已授权的 `WANDB_API_KEY` 绑定，

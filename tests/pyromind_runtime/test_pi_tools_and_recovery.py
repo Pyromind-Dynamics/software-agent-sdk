@@ -116,7 +116,7 @@ async def test_validation_reads_conversation_file_and_forwards_request_context(
             },
         )
 
-    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx.Client, "post", staticmethod(fake_post))
     result = await execute_validation_tool(
         LocalWorkspace(working_dir=tmp_path),
         {},
@@ -150,7 +150,7 @@ async def test_validation_projects_401_without_retry(tmp_path, monkeypatch) -> N
         calls += 1
         return SimpleNamespace(status_code=401, text="unauthorized")
 
-    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx.Client, "post", staticmethod(fake_post))
     result = await execute_validation_tool(
         LocalWorkspace(working_dir=tmp_path),
         {"dsl_path": "workflow.py"},
@@ -2044,6 +2044,75 @@ async def test_adapter_ignores_duplicate_run_finished(tmp_path) -> None:
     completed = await session.queue.get()
     assert completed is not None
     assert completed.payload["status"] == "idle"
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+@pytest.mark.parametrize("snapshot_error", [False, True])
+async def test_heartbeat_during_pi_completion(
+    tmp_path, timeout, snapshot_error
+) -> None:
+    adapter = PiAdapter(tmp_path, terminal_backend="os-sandbox")
+    files = PiSessionFiles(tmp_path / "conversation-1")
+    files.initialize({"model": {"provider": "openai", "id": "gpt-5"}})
+    probing, release = asyncio.Event(), asyncio.Event()
+
+    async def terminate(**kwargs):
+        pytest.fail("A late probe terminated a runner with a queued completion")
+
+    async def probe(method, _params):
+        assert method == "turn.probe"
+        probing.set()
+        await release.wait()
+        if timeout:
+            raise TimeoutError
+        return None
+
+    session = pi_adapter_module._PiSession(
+        session_id="conversation-1",
+        workspace_root=tmp_path / "conversation-1",
+        files=files,
+        config=files.load_session(),
+        context=RequestContext(user_id="42"),
+        runner=cast(
+            Any, SimpleNamespace(running=True, request=probe, terminate=terminate)
+        ),
+        running=True,
+    )
+    adapter._sessions[session.session_id] = session
+    handle = adapter._handle(session)
+    run_id = "callback:report-handoff:v1:succeeded:1"
+    check = asyncio.create_task(adapter.check_execution(handle, run_id))
+    await asyncio.wait_for(probing.wait(), timeout=2)
+    await adapter._runner_event(
+        session,
+        {
+            "eventId": "final",
+            "sessionId": session.session_id,
+            "runId": run_id,
+            "kind": "run.finished",
+            "payload": {
+                "outcome": {"status": "completed"},
+                "workflow_snapshot_error": snapshot_error,
+                "workflow_dsl": "",
+            },
+        },
+    )
+    completion = session.queue.get_nowait()
+    assert completion and completion.payload["status"] == "idle"
+    # The runner is idle while the event pump persists project state. A stale
+    # negative probe must neither kill it nor start a second recovery turn.
+    release.set()
+    assert await check
+    session.runner = None
+    assert await adapter.check_execution(handle, run_id)
+    assert not await adapter.check_execution(handle, "another-run")
+    if snapshot_error:
+        with pytest.raises(OSError, match="workflow file"):
+            await adapter.finalize_run(handle, completion, "workflow")
+    else:
+        await adapter.finalize_run(handle, completion, None)
+        assert not files.load_pending_completions()
+    assert not await adapter.check_execution(handle, run_id)
 
 
 async def test_run_failure_is_delivered_when_sandbox_snapshot_is_unavailable(

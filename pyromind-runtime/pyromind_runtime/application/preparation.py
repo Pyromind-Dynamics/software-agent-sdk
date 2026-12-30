@@ -341,12 +341,17 @@ def training_init_requirement(
         # A Studio task may already exist before its receipt is imported.
         status = "unverified"
         action = (
-            "No verified Init for training yet. Only for an authorized training "
-            "request, after selecting the model and validation inputs, complete "
+            "No verified Init for training yet. If submitted or uncertain, "
+            "reconcile the existing receipt and wait for verification. Never submit "
+            "twice. For fresh authorized training with a dataset directory, start "
+            "with sdk_local python -m pyromind_common.platform.dataset_scan ROOT "
+            "--preview (use that directory as ROOT) while reading "
+            "model-evaluation-preparation. For eligible paired pixel-box "
+            "predictions use its --stage-box-init audit and staging command. "
+            "After model and input selection, complete "
             "Studio Init before drafting Train. For a new prediction-only Init "
-            "use stage_prediction_init in model-evaluation-preparation. "
-            "If submitted or uncertain, reconcile the existing receipt and "
-            "wait for verification. Never submit twice."
+            "use stage_prediction_init with a nonempty task_prompt (also with "
+            'system_prompt_field) and max_model_len="auto" unless specified.'
         )
     elif baseline.cluster != cluster:
         status = "unavailable"

@@ -21,6 +21,8 @@ eval_step_n.jsonl；不依赖 W&B。多个训练节点时用
 不同 step 的 eval 与 checkpoint 配对。路径未解析或文件不可访问时按缺口处理。
 LoRA 检查 `adapter_signal` 的权重摘要、非有限值和全零 B 矩阵数。存在第 0 步对照时用 `changed_from_step_zero` 判断变化；没有同源对照时明确无法确认初始差值。
 
+若已返回 `training_nodes[].checkpoints[].training_log_summary`，先读最后一个匹配步数的检查点，不要为相同统计再次扫描目录。它按 trainer_state.log_history 的有效日志行汇总 step_time（秒）、每批生成的平均与最长长度（token）、截断比例、reward_std、grad_norm。各项 count、mean、max、zero 分别为可用记录数、均值、最大值和零值数。各保存点的历史会重叠，不要累加。缺值、无效值和超出检查点步数的记录不参与。记录数不能证明每步都有日志，也不能据此判断未记录值或替代评测。
+
 区分模型文件检查和血缘登记。以 training_nodes[].checkpoints[].complete 核对实际检查点。lineage.checkpoints 统计登记条数，登记不可用时可能为 0。模型与训练报告已由 Runtime 登记且检查点完整时，继续按已批准的评测计划查询进度，无需仅为该计数重新扫描模型目录或重提训练。
 
 训练任务交付时保留工具返回的 `task_id`、`training_node_id`、checkpoint 和逐步预测摘要。成功返回后 Hook 用已核验的 step 登记血缘，`lineage.status=registered` 仅表示训练血缘已登记。若返回 `pending`，可用同一任务 ID 重新发现补写，并在交付中说明仍缺的证据。

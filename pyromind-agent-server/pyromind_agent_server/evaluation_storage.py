@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import tempfile
+import time
 from pathlib import Path, PurePosixPath
 
 import httpx
@@ -39,6 +41,30 @@ logger = logging.getLogger(__name__)
 
 REPORT_MAX_BYTES = WORKFLOW_ARTIFACT_MAX_BYTES
 STORAGE_TIMEOUT_SECONDS = 60.0
+_CHECKPOINT_PROBE_TIMEOUT_SECONDS = 5.0
+
+
+def _checkpoint_probe(path: str) -> bool:
+    file = PurePosixPath(path)
+    directory = file.parent
+    if file.name in {"model.safetensors.index.json", "pytorch_model.bin.index.json"}:
+        if directory.name.startswith("merged-model-"):
+            directory = directory.parent
+    elif file.name not in {"trainer_state.json", "checkpoint-ready.json"}:
+        return False
+    return re.fullmatch(r"checkpoint-[0-9]+", directory.name) is not None
+
+
+def _retry_checkpoint_listing(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in {408, 502, 503, 504}
+    if isinstance(exc, httpx.RemoteProtocolError):
+        # HTTPX reports a premature EOF as a protocol error on some connections.
+        return any(
+            marker in str(exc).lower()
+            for marker in ("eof", "disconnected", "closed connection")
+        )
+    return isinstance(exc, (httpx.NetworkError, httpx.TimeoutException))
 
 
 class PyromindEvaluationStorage(EvaluationStorage):
@@ -94,15 +120,25 @@ class PyromindEvaluationStorage(EvaluationStorage):
         return self._read(path, max_bytes, self._read_attempts)
 
     def read_bounded(self, path: str, max_bytes: int) -> bytes:
+        # Retry only the failed metadata read before deferring a whole watch scan.
+        if _checkpoint_probe(path):
+            return self._read(
+                path,
+                max_bytes,
+                attempts=min(2, self._read_attempts),
+                timeout=min(self._timeout, _CHECKPOINT_PROBE_TIMEOUT_SECONDS),
+            )
         return self._read(path, max_bytes, attempts=1)
 
-    def _read(self, path: str, max_bytes: int, attempts: int) -> bytes:
+    def _read(
+        self, path: str, max_bytes: int, attempts: int, *, timeout: float | None = None
+    ) -> bytes:
         try:
             return download_file_from_pyromind(
                 storage_path=path,
                 storage_base_url=self._base_url,
                 headers=self._headers,
-                timeout=self._timeout,
+                timeout=self._timeout if timeout is None else timeout,
                 max_bytes=max_bytes,
                 attempts=attempts,
             )
@@ -214,27 +250,45 @@ class PyromindEvaluationStorage(EvaluationStorage):
             ) from exc
 
     def list(self, prefix: str) -> set[str]:
+        return self._list(prefix, timeout=self._timeout)
+
+    def list_checkpoints(self, prefix: str) -> set[str]:
+        # A slow directory read is valid. Limit only connection establishment.
+        timeout = httpx.Timeout(
+            self._timeout, connect=min(self._timeout, _CHECKPOINT_PROBE_TIMEOUT_SECONDS)
+        )
+        return self._list(prefix, timeout=timeout, retry=self._read_attempts > 1)
+
+    def _list(
+        self, prefix: str, *, timeout: float | httpx.Timeout, retry: bool = False
+    ) -> set[str]:
         # Unlike the advisory storage helper, failures raise:
         # an unreachable listing must never be mistaken for an empty one.
-        try:
-            response = httpx.post(
-                f"{self._base_url}/file_list",
-                headers=self._headers,
-                json={"path": prefix, "search": ""},
-                timeout=self._timeout,
-            )
-            response.raise_for_status()
-            payload = response.json()
-        except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as exc:
-            logger.error("storage file_list failed for %s: %s", prefix, exc)
-            raise EvaluationStorageUnavailableError(
-                f"storage listing failed for {prefix}",
-                retryable=isinstance(exc, httpx.RequestError)
-                or (
-                    isinstance(exc, httpx.HTTPStatusError)
-                    and exc.response.status_code in {408, 429, 502, 503, 504}
-                ),
-            ) from exc
+        while True:
+            try:
+                response = httpx.post(
+                    f"{self._base_url}/file_list",
+                    headers=self._headers,
+                    json={"path": prefix, "search": ""},
+                    timeout=timeout,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                break
+            except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as exc:
+                if retry and _retry_checkpoint_listing(exc):
+                    retry = False
+                    time.sleep(0.5)
+                    continue
+                logger.error("storage file_list failed for %s: %s", prefix, exc)
+                raise EvaluationStorageUnavailableError(
+                    f"storage listing failed for {prefix}",
+                    retryable=isinstance(exc, httpx.RequestError)
+                    or (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code in {408, 429, 502, 503, 504}
+                    ),
+                ) from exc
         if not isinstance(payload, dict):
             raise EvaluationStorageUnavailableError(
                 f"storage file_list returned a non-object payload for {prefix}"

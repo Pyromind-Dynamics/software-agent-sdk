@@ -617,6 +617,12 @@ def test_plan_before_configuration_uses_real_inputs_and_preserves_output(
         mount=str(tmp_path),
     )
     budget = token_budget.plan_token_budget(**kwargs)
+    lower = {**kwargs, "stage": stage.lower()}
+    assert token_budget.plan_token_budget(**lower) == budget
+    with pytest.raises(ValueError, match="Reserve output tokens"):
+        token_budget.plan_token_budget(**{**lower, "reserve": 1 if not reserve else 0})
+    with pytest.raises(ValueError, match="Expected Init"):
+        token_budget.plan_token_budget(**{**kwargs, "stage": "unknown"})
     assert budget["source"] == "measured" and budget["input_tokens"] == 12000
     assert budget["margin_tokens"] >= 1800 and not budget["exceeds_model_limit"]
     limits = budget["suggested"]
@@ -708,3 +714,63 @@ def test_plan_respects_finite_model_limit_without_cutting_answers(
     assert value["suggested"].get("max_model_len") == expected
     assert value["reserved_output_tokens"] == 512
     assert value["exceeds_model_limit"] == (expected is None)
+
+
+def test_media_rank_refills_before_a_slow_tail_finishes(monkeypatch):
+    from threading import Event
+
+    next_started = Event()
+    spec = {
+        "stage": "GRPO",
+        "fields": {"image_field": "images", "user_prompt_field": "q"},
+        "instruction": "",
+    }
+
+    def prepare(messages, *args):
+        position = int(messages[0]["content"][0]["text"])
+        if position == 8:
+            assert next_started.wait(3)
+        if position == 9:
+            next_started.set()
+        return position, 1, 1
+
+    monkeypatch.setattr(token_budget, "_prepare", prepare)
+    rows = ((i, json.dumps({"q": str(i)})) for i in range(10))
+    results = token_budget._ranked_rows(Path("samples"), spec, rows)
+    assert [item[2][0] for item in results] == list(range(10))
+
+
+def test_grpo_both_splits_share_one_processor_and_keep_peak(tmp_path, monkeypatch):
+    train = tmp_path / "train.jsonl"
+    val = tmp_path / "val.jsonl"
+    for path in (train, val):
+        path.write_text(
+            '{"q":"short","gt":"private"}\n'
+            '{"q":"this is the longer prompt","gt":"private"}\n'
+        )
+    calls = []
+
+    def measure(spec):
+        samples = spec["samples"]
+        assert all("private" not in str(messages) for _, _, messages, _ in samples)
+        assert [line for path, line, *_ in samples if path == str(train)] == [1]
+        assert any(path == str(val) and line == 2 for path, line, *_ in samples)
+        calls.append(samples)
+        return [
+            [path, line, 2048 if path == str(val) and line == 2 else 1024, 8192]
+            for path, line, *_ in samples
+        ], None
+
+    monkeypatch.setattr(token_budget, "_measure_inputs", measure)
+    budget = token_budget.plan_token_budget(
+        stage="GRPO",
+        model=str(tmp_path),
+        datasets={train: 1, val: 0},
+        fields={"user_prompt_field": "q", "assistant_response_field": "gt"},
+        reserve=512,
+        mount=str(tmp_path),
+    )
+    assert len(calls) == 1
+    assert budget["scanned_rows"] == 3
+    assert budget["input_tokens"] == 2048
+    assert budget["required_context"] == 2560

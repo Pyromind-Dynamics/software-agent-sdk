@@ -284,7 +284,7 @@ def test_preparation_defers_only_live_inventory_until_after_version_resolution(
     monkeypatch.setattr(module, "download_file_from_pyromind", lambda **kw: b"workflow")
     monkeypatch.setattr(
         validation.StructureValidationExecutor,
-        "__call__",
+        "_validate_structure",
         lambda *_: validation.ValidateWorkflowDslObservation.from_text(
             text="ok", valid=True, raw_response={"data": {"workflow": graph}}
         ),
