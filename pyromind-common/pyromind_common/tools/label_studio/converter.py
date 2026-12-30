@@ -48,6 +48,7 @@ from pyromind_common.tools.label_studio.field_map import (
     is_glob,
 )
 from pyromind_common.tools.label_studio.models import ManifestBatch, ManifestData
+from pyromind_common.tools.label_studio.paths import media_storage_path
 from pyromind_common.tools.label_studio.value_mapping import (
     VERDICT_SYNONYMS,
     ControlValueIndex,
@@ -694,7 +695,7 @@ class AVITrainToLabelStudioConverter:
                             f"{binding.field!r}"
                         )
                     continue
-                files[binding.field] = path
+                files[binding.field] = media_storage_path(path)
             bound[index] = files
         return bound
 

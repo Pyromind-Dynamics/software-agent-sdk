@@ -9,6 +9,7 @@ from pyromind_common.tools.pyromind_dataset.definition import (
     _storage_path_for,
 )
 from pyromind_common.tools.utils.storage_paths import (
+    DEFAULT_MOUNT_PATH,
     StoragePathError,
     to_storage_api_path,
 )
@@ -29,6 +30,13 @@ class StorageInput:
             f"original={self.original!r} resolved={self.resolved!r} "
             f"path_type={self.kind}"
         )
+
+
+def media_storage_path(value: str) -> str:
+    """Strip the sandbox mount while preserving existing bucket-relative keys."""
+    if value.startswith(f"{DEFAULT_MOUNT_PATH}/"):
+        return to_storage_api_path(value, field="image path")
+    return value
 
 
 def resolve_storage_input(

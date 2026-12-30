@@ -1830,8 +1830,16 @@ def _refresh(
         )
 
 
-def test_refresh_media_resigns_the_urls_and_keeps_the_rest_of_the_data(conversation):
-    """Only the rendered URL changes; the path and the labels stay untouched."""
+@pytest.mark.parametrize(
+    ("stored_path", "expected_path"),
+    [
+        ("exports/10_B1/defect.jpg", "exports/10_B1/defect.jpg"),
+        ("/workspace/public_data/case01.png", "/public_data/case01.png"),
+    ],
+)
+def test_refresh_media_resigns_the_urls_and_keeps_the_rest_of_the_data(
+    conversation, stored_path, expected_path
+):
     executor = _create_executor(portal_base_url=PORTAL)
     signer = _mock_media_signer()
     ls_api = _mock_ls_api()
@@ -1840,20 +1848,20 @@ def test_refresh_media_resigns_the_urls_and_keeps_the_rest_of_the_data(conversat
             1,
             sample_id="10_B1",
             defect_image="https://stale/defect.jpg",
-            defect_image_path="exports/10_B1/defect.jpg",
+            defect_image_path=stored_path,
         )
     ]
 
     obs = _refresh(executor, conversation, _ready_state(), ls_api, signer)
 
     assert not obs.is_error
-    assert signer.sign_many.call_args.args[0] == ["exports/10_B1/defect.jpg"]
+    signer.sign_many.assert_called_once_with([expected_path])
     written = ls_api.update_task_data.call_args.kwargs
     assert written["task_id"] == 1
     assert written["data"]["defect_image"].endswith("media_token=fresh")
     # Label Studio replaces the whole data object, so everything else has to
     # travel with the new URL.
-    assert written["data"]["defect_image_path"] == "exports/10_B1/defect.jpg"
+    assert written["data"]["defect_image_path"] == expected_path
     assert written["data"]["sample_id"] == "10_B1"
     assert "refreshed=1/1" in obs.text
 

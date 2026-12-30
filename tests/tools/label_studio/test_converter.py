@@ -1365,6 +1365,23 @@ def test_resolve_media_urls_delegates_to_the_signer():
     signer.sign_many.assert_called_once_with(["a"])
 
 
+def test_jsonl_signs_and_stores_the_image_path_without_the_workspace_mount():
+    signer = MagicMock()
+    signer.sign_many.side_effect = lambda paths: {
+        path: f"/label_studio/media?path={path}" for path in paths
+    }
+    converter = _converter(
+        adapter="jsonl",
+        dataset_content=b'{"defect_image": "/workspace/public_data/case01.png"}',
+        media_signer=signer,
+    )
+
+    (task,) = json.loads(converter.convert().batch_payloads[0][1])
+
+    signer.sign_many.assert_called_once_with(["/public_data/case01.png"])
+    assert task["data"]["defect_image_path"] == "/public_data/case01.png"
+
+
 def test_missing_media_url_is_reported(monkeypatch):
     converter = _mock_converter(monkeypatch, ["/datasets/pcb-001/sample_001"])
     monkeypatch.setattr(converter, "_resolve_media_urls", lambda paths: {})

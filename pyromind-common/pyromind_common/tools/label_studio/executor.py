@@ -39,7 +39,11 @@ from pyromind_common.tools.label_studio.field_map import (
 )
 from pyromind_common.tools.label_studio.media_signer import PortalMediaSigner
 from pyromind_common.tools.label_studio.models import ProjectState
-from pyromind_common.tools.label_studio.paths import StorageInput, resolve_storage_input
+from pyromind_common.tools.label_studio.paths import (
+    StorageInput,
+    media_storage_path,
+    resolve_storage_input,
+)
 from pyromind_common.tools.label_studio.review import review_evidence
 from pyromind_common.tools.label_studio.skill_helpers import (
     WidenedConfig,
@@ -1241,7 +1245,7 @@ def _media_fields(data: dict[str, Any]) -> list[tuple[str, str]]:
             continue
         field = key[: -len(_MEDIA_PATH_SUFFIX)]
         if field and value:
-            pairs.append((field, value))
+            pairs.append((field, media_storage_path(value)))
     return pairs
 
 
@@ -1260,6 +1264,7 @@ def _resigned_data(
         if url is None:
             continue
         refreshed[field] = url
+        refreshed[f"{field}{_MEDIA_PATH_SUFFIX}"] = path
         changed = True
     return refreshed, changed
 
