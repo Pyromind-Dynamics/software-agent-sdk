@@ -276,7 +276,7 @@ def echomind_load_samples(value, base_dirs=()):
     return rows
 
 
-def echomind_parse_numbered_xyxy(text, classes, no_defect, *, first_index=None):
+def echomind_parse_numbered_xyxy(text, classes, no_defect, first_index=None):
     """Parse whole pixels. Infer 0/1 for a full answer or check a supplied offset."""
     import re
 

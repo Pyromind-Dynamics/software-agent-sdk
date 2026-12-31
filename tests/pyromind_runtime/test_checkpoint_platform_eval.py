@@ -5002,6 +5002,11 @@ def test_numbered_xyxy_runner_and_repair_round_trip():
     third = "2. open xyxy=[186.00,401,227,428]"
     fourth = "3. pin-hole xyxy=[567,320,598,347]"
     assert parse(third + "\n" + fourth, *args, first_index=2) == parse(gold, *args)
+    # The generated adapter can pass the fourth argument positionally,
+    # including explicit None for auto-detection of the starting index.
+    assert parse(gold, *args, None) == parse(gold, *args)
+    assert parse(third + "\n" + fourth, *args, 2) == parse(gold, *args)
+    assert parse(third, *args, 0) == parse(third, *args, first_index=0)
     for position, line in enumerate((third, fourth), start=2):
         assert parse(line, *args, first_index=position) == (
             [parse(gold, *args)[0][position - 2]],
@@ -5011,6 +5016,8 @@ def test_numbered_xyxy_runner_and_repair_round_trip():
     for invalid in (-1, True, 1.0, "2"):
         with pytest.raises(ValueError, match="first_index"):
             parse(third, *args, first_index=invalid)
+        with pytest.raises(ValueError, match="first_index"):
+            parse(third, *args, invalid)
     assert parse(third, *args)[2] == [
         {"line": 1, "reason": "incorrect_sequence_number"}
     ]
