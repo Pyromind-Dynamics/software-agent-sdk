@@ -567,6 +567,7 @@ def test_training_preview_bounds_candidates_and_reports_partial_reads(tmp_path):
         "mixed-roles",
         "same-id",
         "label-input",
+        "bare-model",
         "freeze",
     ],
 )
@@ -640,7 +641,7 @@ def test_box_init_runs_only_after_full_paired_audit(
         "2",
         "--copy-train-system",
         "--stage-box-init",
-        "/workspace/models/chosen",
+        "org/chosen" if issue == "bare-model" else "/workspace/models/chosen",
         "--gpu-product",
         "NVIDIA-H20",
         "--reference-field",
@@ -695,7 +696,12 @@ def test_box_init_runs_only_after_full_paired_audit(
     )
     monkeypatch.setattr(evaluation, "stage_prediction_init", stage)
     if issue:
-        with pytest.raises(ValueError):
+        match = (
+            "--stage-box-init.*absolute mounted model"
+            if issue == "bare-model"
+            else None
+        )
+        with pytest.raises(ValueError, match=match):
             dataset_scan.main()
         stage.assert_not_called()
         if issue == "existing-layout":

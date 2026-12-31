@@ -167,7 +167,8 @@ def preview_training_manifests(root: str | Path) -> dict:
             "For a paired smoke test, bind the audited paired train manifest "
             "before applying a sample cap. Keep derived files in the conversation. "
             "For confirmed first-image pixel boxes and a single mounted model, "
-            "see the --stage-box-init option in model-evaluation-preparation."
+            "pass the verified absolute path to --stage-box-init "
+            "(e.g. /workspace/models/ORG/MODEL), never the model ID alone."
         )
     return result
 
@@ -676,6 +677,12 @@ def prepare_image_splits(
         raise ValueError("validation_count must be a positive integer")
     root = media_root.resolve(strict=True)
     if box_init:
+        if not box_init.model_path.startswith("/workspace/"):
+            raise ValueError(
+                "--stage-box-init needs the verified absolute mounted model path "
+                "(e.g. /workspace/models/ORG/MODEL), not a registry ID. "
+                "No split files or workflow were created."
+            )
         layout = Path("public_data/eval-report-layout.html")
         if layout.exists() or layout.is_symlink():
             raise ValueError("Reuse the existing report layout in a separate Init")
@@ -687,7 +694,6 @@ def prepare_image_splits(
             or not box_init.reference_field.strip()
             or box_init.reference_field
             in (*prompt_fields, media_field, "id", "system_prompt")
-            or not box_init.model_path.startswith("/workspace/")
             or not box_init.gpu_product.strip()
         ):
             raise ValueError(
@@ -890,8 +896,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--stage-box-init",
-        metavar="MODEL",
+        metavar="MOUNTED_MODEL_PATH",
         help=(
+            "Pass the verified /workspace/models/... path, not a model ID. "
             "Stage prediction-only paired pixel boxes with one GPU and a uniform "
             "instruction. Requires an unused report layout path. Writes fresh "
             "train and validation manifests under public_data/image-splits, "
