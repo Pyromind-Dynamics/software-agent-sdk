@@ -311,11 +311,14 @@ def _training_log_summary(history: Any, step: int) -> dict:
         "completions/mean_length",
         "completions/max_length",
         "completions/clipped_ratio",
+        "loss",
+        "reward",
         "reward_std",
         "grad_norm",
     )
     summary = {}
     for key in metrics:
+        signed = key in {"reward", "loss"}
         values = [
             row[key]
             for row in history
@@ -323,7 +326,8 @@ def _training_log_summary(history: Any, step: int) -> dict:
             and type(row.get("step")) is int
             and 0 < row["step"] <= step
             and type(row.get(key)) in (int, float)
-            and 0 <= row[key] < 1e100
+            and abs(row[key]) < 1e100
+            and (signed or row[key] >= 0)
         ]
         if values:
             summary[key] = {

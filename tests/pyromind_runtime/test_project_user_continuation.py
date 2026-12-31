@@ -1658,6 +1658,7 @@ async def test_successful_train_callback_groups_watch_checks_before_reporting(
     assert ("managed checkpoint Watch" in instruction) == (case_name == "train")
     if case_name == "train":
         assert "training_analysis(operation=artifacts)" in instruction
+        assert "training_log_summary" in instruction
         assert "checkpoint_status" in instruction
         assert "[[echomind:reply]]" in instruction
     if case_name == "failed":

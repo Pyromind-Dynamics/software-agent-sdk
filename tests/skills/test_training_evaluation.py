@@ -1000,6 +1000,10 @@ def test_artifact_profile_skips_missing_nonfinite_and_mismatched_steps(
             "learning_rate": 0.0001,
         },
         {"step": 4, "train_runtime": 999},
+        {"step": 1, "reward": -0.5, "loss": -0.125},
+        {"step": 2, "reward": 0, "loss": 0.25},
+        {"step": 3, "reward": float("inf"), "loss": True},
+        {"step": 4, "reward": 100, "loss": 30},
         {"step": 2, "train_steps_per_second": -1},
         {"step": 4, "step_time": 999},
         {"step": 0, "step_time": 999},
@@ -1023,6 +1027,8 @@ def test_artifact_profile_skips_missing_nonfinite_and_mismatched_steps(
     assert summary["train_steps_per_second"]["count"] == 1
     assert summary["train_samples_per_second"]["mean"] == 1.92
     assert summary["learning_rate"]["mean"] == 0.0001
+    assert summary["reward"] == {"count": 2, "mean": -0.25, "max": 0, "zero": 1}
+    assert summary["loss"]["mean"] == 0.0625
     assert "reward_std" not in summary
     assert "training_log_summary" not in scan(2)
 
