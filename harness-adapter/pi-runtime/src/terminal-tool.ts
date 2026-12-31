@@ -287,6 +287,17 @@ export function createTerminalTool(
           ? outputIssue(params.command, raw.output) : undefined;
         if (result.isError) {
           outcome.resultCategory = "failure";
+          if (outcome.exitCode === 2 && !outcome.error_code &&
+              /<<\s*['"][A-Za-z_]+[ \t]*\r?$/m.test(params.command) &&
+              result.content.some(b => b.type === "text" && /unexpected EOF while looking for matching/.test(b.text))) {
+            outcome.error_code = "unclosed_heredoc_quote";
+            return {
+              ...result, details: outcome,
+              content: [...result.content, { type: "text" as const,
+                text: "Check the heredoc opener (e.g. <<'PY'). Earlier lines may have run. " +
+                  "Verify receipts before acting. Do not replay the batch. Run only missing checks from a separate script." }],
+            };
+          }
           outcome.error_code ??= issue ?? "command_exit_nonzero";
         } else if (issue && outcome.exitCode === 0) {
           outcome.resultCategory = "warning";

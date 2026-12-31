@@ -526,3 +526,17 @@ test("local SDK invocation fails before any writes without acquiring an SDK or m
   ]) await tool.execute("local", { mode: "local", command });
   assert.equal(executions, 4);
 });
+
+test("a broken heredoc after a completed write reports partial execution without replay", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "partial-heredoc-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const tool = createTerminalTool(root, { operations: createLocalBashOperations() });
+  const result = await tool.execute("partial", { command: "echo saved >> result.txt\npython3 - <<'PY\nprint(1)\nPY" });
+  assert.equal(result.details.error_code, "unclosed_heredoc_quote");
+  assert.equal(result.details.resultCategory, "failure");
+  assert.equal(result.details.exitCode, 2);
+  assert.match(result.content.at(-1)?.text ?? "", /Do not replay/);
+  assert.equal(await readFile(join(root, "result.txt"), "utf8"), "saved\n");
+  const other = await tool.execute("other", { command: "printf 'other" });
+  assert.equal(other.details.error_code, "command_exit_nonzero");
+});

@@ -412,7 +412,9 @@ function createSandboxLaneTools(
       "For matching paired tasks with a uniform nonempty training system_prompt and absent validation system_prompt, " +
       "use --select-images 2 --copy-train-system together. Never replace conflicting instructions. " +
       "For confirmed paired pixel boxes, include --stage-box-init with a verified absolute /workspace/models/... path, never a bare model ID, in the same export. " +
-      "Wrap Python snippets with python - <<'PY' and a closing PY on its own line. " +
+      "For multi-step Python checks, write one .py file first and run it directly. Keep submissions separate from checks. " +
+      "For short snippets use python - <<'PY' (both quotes required) and a closing PY on its own line. " +
+      "Avoid piping checks through tail or tee without pipefail. " +
       "Never instantiate PyroMindAPIClient in sdk_local. Use sdk_query for status. " +
       "For single JSONL image audits prefer mode=sdk_local and python -m pyromind_common.platform.dataset_scan FILE --media-field FIELD --media-root ROOT. " +
       "Use --limit 16 to explore; omit it to check every row. Resume with identical arguments. " +
