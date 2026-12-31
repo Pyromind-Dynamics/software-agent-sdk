@@ -89,6 +89,44 @@ def _external_media(value: object, root: Path) -> bool:
     return not Path(os.path.abspath(root / value)).is_relative_to(root)
 
 
+def _paired_split_candidates(manifests: dict) -> dict:
+    """Show compatible schemas without selecting files or guessing media order."""
+    train, validation = [], []
+    for path, summary in manifests.items():
+        pair = summary.get("paired_images")
+        if not pair or summary.get("partial") or summary.get("error"):
+            continue
+        count = summary["media_counts"]["images"][2]
+        if pair["nonempty_text_answers"] != count:
+            continue
+        tokens = set(re.split("[^a-z]+", Path(path).stem.lower()))
+        if tokens & {"train", "training", "sft"} and not tokens & {
+            "validation",
+            "valid",
+            "val",
+            "dev",
+            "eval",
+        }:
+            if pair["system_prompt"] == "uniform_nonempty":
+                train.append(path)
+        elif (
+            tokens & {"validation", "valid", "val", "dev"}
+            and pair["system_prompt"] == "absent"
+        ):
+            validation.append(path)
+    if not train or not validation:
+        return {}
+    return {
+        "paired_split_candidates": {
+            "train": train,
+            "validation": validation,
+            "scope": "Schema only: images[2] and text answer. For --media-field images "
+            "--select-images 2 --copy-train-system verify roles, order and split. "
+            "A media array is not an images field.",
+        }
+    }
+
+
 def preview_training_manifests(root: str | Path) -> dict:
     """Summarize common training and validation manifests, without opening media."""
     base = Path(root).resolve(strict=True)
@@ -151,7 +189,11 @@ def preview_training_manifests(root: str | Path) -> dict:
         if files_to_check
         else {}
     )
-    result = {"manifests": manifests, "truncated": truncated or len(candidates) > 24}
+    result = {
+        **_paired_split_candidates(manifests),
+        "manifests": manifests,
+        "truncated": truncated or len(candidates) > 24,
+    }
     if any(
         1 in counts and 2 in counts
         for item in manifests.values()

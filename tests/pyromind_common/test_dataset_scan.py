@@ -997,3 +997,26 @@ def test_remote_audit_matches_serial_and_reports_first_invalid_row(
     for delay in (0, 0.1):
         with pytest.raises(ValueError, match="train: Line 13"):
             audit(delay)
+
+
+def test_paired_preview_disambiguates_media_and_images_across_directories(tmp_path):
+    paired = tmp_path / "prepared_paired"
+    paired.mkdir()
+    row = {"images": ["a", "b"], "answer": "secret", "prompt": "private"}
+    for location, data in [
+        ("sft_train.jsonl", dict(row, system_prompt="instruction")),
+        ("grpo_train.jsonl", dict(images=["a", "b"], gt="secret")),
+        ("validation.jsonl", dict(media=["a", "b"], answer="secret")),
+        ("prepared_paired/validation_init.jsonl", dict(images=["a", "b"])),
+    ]:
+        (tmp_path / location).write_text(json.dumps(data) + "\n")
+    assert "paired_split_candidates" not in dataset_scan.preview_training_manifests(
+        tmp_path
+    )
+    (paired / "validation.jsonl").write_text(json.dumps(row) + "\n")
+    result = dataset_scan.preview_training_manifests(tmp_path)[
+        "paired_split_candidates"
+    ]
+    assert result["train"] == ["sft_train.jsonl"]
+    assert result["validation"] == ["prepared_paired/validation.jsonl"]
+    assert "secret" not in str(result)
