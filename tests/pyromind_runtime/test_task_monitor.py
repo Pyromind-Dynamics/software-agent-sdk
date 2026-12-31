@@ -37,6 +37,66 @@ def standalone_eval():
     )
 
 
+@pytest.fixture
+def prediction_init(standalone_eval):
+    return standalone_eval.model_copy(
+        update=dict(
+            kind="workflow_run",
+            resume_auto_run=False,
+            correlation=None,
+            workflow_name="agent-evaluation-671266db",
+        )
+    )
+
+
+async def test_prediction_init_shortens_only_initial_reads(tmp_path, prediction_init):
+    now = 0
+    host = Mock()
+    host.task_monitor_context.return_value = RequestContext("owner")
+    host.task_monitor_state.return_value = prediction_init
+    host.deliver_external_task_status = AsyncMock()
+    host.resume_monitored_task = AsyncMock()
+    query = AsyncMock(
+        side_effect=[TaskStatus("running")] * 6 + [TaskStatus("succeeded")]
+    )
+    store = SQLiteTaskMonitorStore(tmp_path / "checks.db")
+    monitor = TaskMonitor(store, Mock(query=query), host, clock=lambda: now)
+    monitor.register("chat", prediction_init)
+    for due in (60, 120, 180, 240, 300, 360, 540):
+        now = due - 1
+        assert await monitor.check_due() == 0
+        now = due
+        assert await monitor.check_due() == 1
+    host.deliver_external_task_status.assert_awaited_once()
+    host.resume_monitored_task.assert_not_awaited()
+    assert store.claim(1000, 10) is None
+
+
+def test_prediction_init_keeps_normal_intervals_outside_scope(
+    prediction_init, standalone_eval
+):
+    monitor = TaskMonitor(Mock(), Mock(), Mock())
+    for changes in (
+        {"workflow_name": "agent-evaluation-other"},
+        {"workflow_name": None},
+        {"kind": "data_preparation"},
+        {"correlation": standalone_eval.correlation},
+        {"resume_auto_run": True},
+        {"graph_run_id": "graph"},
+        {"attempt": 1},
+        {"submitted_at": "bad"},
+        {"submitted_at": "1970-01-01T00:00:00"},
+        {"submitted_at": "1970-01-01T01:00:00Z"},
+    ):
+        task = prediction_init.model_copy(update=changes)
+        assert monitor._poll_interval(task, 240) == 180
+    for delay, interval in ((90, None), (60, 180), (60, 35)):
+        custom = TaskMonitor(
+            Mock(), Mock(), Mock(), first_delay=delay, interval=interval
+        )
+        assert custom._poll_interval(prediction_init, 240) == (interval or 180)
+
+
 @pytest.mark.parametrize("checks", [(20,), (20, 60, 240)])
 async def test_standalone_eval_checks_once_early_and_keeps_schedule(
     tmp_path, standalone_eval, checks

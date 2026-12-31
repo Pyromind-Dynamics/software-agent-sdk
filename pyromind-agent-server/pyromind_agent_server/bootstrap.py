@@ -299,7 +299,11 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
             PlatformTaskStatusQuery(),
             runtime,
             first_delay=float(os.getenv("PYROMIND_TASK_MONITOR_FIRST_DELAY", "60")),
-            interval=float(os.getenv("PYROMIND_TASK_MONITOR_INTERVAL", "180")),
+            interval=(
+                float(os.environ["PYROMIND_TASK_MONITOR_INTERVAL"])
+                if "PYROMIND_TASK_MONITOR_INTERVAL" in os.environ
+                else None
+            ),
         )
         runtime.task_monitor.recover(service.conversations_dir)
     pi_adapter.set_workflow_preparer(runtime.prepare_workflow_execution)

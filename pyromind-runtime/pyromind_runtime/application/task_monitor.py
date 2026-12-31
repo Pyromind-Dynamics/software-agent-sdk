@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -40,6 +41,8 @@ _PLATFORM_KINDS = frozenset(
 _TERMINAL = frozenset({"succeeded", "failed", "terminated", "stopped"})
 _DEFAULT_FIRST_DELAY = 60
 _EARLY_EVAL_DELAY = 20
+_DEFAULT_INTERVAL = 180
+_INIT_WINDOW = 6 * 60
 
 
 class TaskMonitor:
@@ -52,10 +55,13 @@ class TaskMonitor:
         host: TaskMonitorHost,
         *,
         first_delay: float = _DEFAULT_FIRST_DELAY,
-        interval: float = 180,
+        interval: float | None = None,
         query_timeout: float = 30,
         clock: Callable[[], float] = time.time,
     ) -> None:
+        self._default_interval = interval is None
+        if interval is None:
+            interval = _DEFAULT_INTERVAL
         if min(first_delay, interval, query_timeout) <= 0:
             raise ValueError("monitor delays and timeout must be positive")
         self.store = store
@@ -98,11 +104,36 @@ class TaskMonitor:
             and ref.origin_run_id == task.run_id
         ):
             return None
+        return self._submitted(task)
+
+    @staticmethod
+    def _submitted(task: ExternalTaskState) -> float | None:
         try:
             submitted = datetime.fromisoformat(task.submitted_at)
             return submitted.timestamp() if submitted.tzinfo else None
         except (ValueError, OSError, OverflowError):
             return None
+
+    def _poll_interval(self, task: ExternalTaskState, now: float) -> float:
+        # Prediction Init uses a standalone SDK workflow. Its receipt, not the
+        # monitor, resumes planning. Only speed up read-only status checks.
+        if (
+            self._default_interval
+            and self.first_delay == _DEFAULT_FIRST_DELAY
+            and task.kind == "workflow_run"
+            and task.status in {"running", "pending"}
+            and not task.resume_auto_run
+            and task.graph_run_id is None
+            and task.attempt is None
+            and task.correlation is None
+            and task.x_cluster
+            and task.run_id
+            and re.fullmatch(r"agent-evaluation-[0-9a-f]{8}", task.workflow_name or "")
+        ):
+            submitted = self._submitted(task)
+            if submitted is not None and 0 <= now - submitted < _INIT_WINDOW:
+                return self.first_delay
+        return self.interval
 
     def register(
         self, conversation_id: str, task: ExternalTaskState, *, recovered: bool = False
@@ -264,7 +295,7 @@ class TaskMonitor:
                 )
             else:
                 now = self.clock()
-                due = now + self.interval
+                due = now + self._poll_interval(task, now)
                 # An extra read must not push the regular first check out by
                 # a full interval. This includes a successful retry. Failed
                 # requests are still scheduled by the normal backoff path.
