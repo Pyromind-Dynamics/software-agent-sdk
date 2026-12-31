@@ -5017,6 +5017,50 @@ def test_poll_only_accelerates_live_merges_and_runs_near_completion():
     assert interval([{**merge, "reason": "model_ready_check"}], "merge", 1080) == 15
 
 
+def test_first_live_eval_shortens_only_its_own_bounded_read_window():
+    from harness_adapter.pi_adapter.checkpoint_gate import (
+        checkpoint_poll_interval as interval,
+    )
+
+    event = dict(
+        training_run="t",
+        stage="eval",
+        phase="execution",
+        status="running",
+        step=2,
+        started_at=10,
+        run_id=41,
+    )
+    receipt = dict(phase="submitted", live=True, run_id=41)
+    row = dict(kind="checkpoint", receipt=receipt)
+    for age, expected in [(209, 15), (210, 7.5), (252, 7.5), (299, 7.5), (300, 15)]:
+        assert interval([event], "execution", age + 10, pending=[row]) == expected
+    for patch in (
+        dict(phase="waiting_report"),
+        dict(live=False),
+        dict(run_id=42),
+        dict(reason="Platform Eval Run lookup failed"),
+        dict(error="timeout"),
+    ):
+        assert (
+            interval(
+                [event],
+                "execution",
+                252,
+                pending=[{**row, "receipt": {**receipt, **patch}}],
+            )
+            == 15
+        )
+    for rows in ([], [row, row], [{**row, "kind": "test"}]):
+        assert interval([event], "execution", 252, pending=rows) == 15
+    assert (
+        interval([event, {**event, "run_id": 42}], "execution", 252, pending=[row])
+        == 15
+    )
+    past = {**event, "status": "completed", "ended_at": 440}
+    assert interval([past, event], "execution", 252, pending=[row]) == 15
+
+
 @pytest.fixture
 def attempt_receipts(eval_session, watched_checkpoint, monkeypatch):
     adapter, session, ledger, _ = eval_session

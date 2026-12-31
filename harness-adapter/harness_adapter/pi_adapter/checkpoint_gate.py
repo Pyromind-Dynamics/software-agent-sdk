@@ -141,7 +141,9 @@ def checkpoint_gate(
     )
 
 
-def checkpoint_poll_interval(progress: list[dict], phase: str, now: float) -> float:
+def checkpoint_poll_interval(
+    progress: list[dict], phase: str, now: float, *, pending: list[dict] | None = None
+) -> float:
     """Shorten fallback polling only near a likely handoff, within this watch."""
     durations: dict[tuple, list[float]] = {}
     waiting = set()
@@ -166,10 +168,10 @@ def checkpoint_poll_interval(progress: list[dict], phase: str, now: float) -> fl
             and age >= 0
             and (phase != "merge" or event.get("reason") == "model_merge")
         ):
-            active.append((scope, event["step"], age))
+            active.append((scope, event["step"], age, event.get("run_id")))
 
     interval = 15.0
-    for scope, step, age in active:
+    for scope, step, age, run_id in active:
         if phase == "execution" and (*scope, step) in waiting:
             interval = 7.5
         # First LoRA merge has no history. The initial 60–120s window only
@@ -180,6 +182,27 @@ def checkpoint_poll_interval(progress: list[dict], phase: str, now: float) -> fl
         elif phase == "merge":
             estimate = 90
         else:
+            # A single checkpoint has no same-stage history. Recent short
+            # managed Runs finished in 222–293s. Halve the fallback delay in
+            # that window only for one live Run (at most six extra reads).
+            if (
+                phase == "execution"
+                and 210 <= age < 300
+                and len(active) == 1
+                and run_id
+                and pending
+                and len(pending) == 1
+                and pending[0].get("kind") == "checkpoint"
+            ):
+                receipt = pending[0]["receipt"]
+                if (
+                    receipt.get("run_id") == run_id
+                    and receipt.get("phase") == "submitted"
+                    and receipt.get("live") is True
+                    and not receipt.get("reason")
+                    and not receipt.get("error")
+                ):
+                    interval = 7.5
             continue
         # Durations include discovery lag. Poll more often near the observed
         # end only with a measured same-stage precedent. Keep the first

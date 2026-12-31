@@ -2110,7 +2110,9 @@ class PiAdapter:
                     route,
                 )
                 if isinstance(phases, list):
-                    delay = checkpoint_poll_interval(phases, "execution", time.time())
+                    delay = checkpoint_poll_interval(
+                        phases, "execution", time.time(), pending=pending
+                    )
                 receipts = {
                     (r["training_run"], r["node"], r.get("step"), r["attempt"]): r[
                         "receipt"
