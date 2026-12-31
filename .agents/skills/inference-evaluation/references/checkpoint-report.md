@@ -32,7 +32,7 @@ Init 和 checkpoint Eval 共用报告布局。每个项目都由 Agent 根据用
 
 训练受理后，标准 GT 脚本在 CPU 上预检。脚本首次校验失败即进入自动修复，最多修复 3 次。仍在预检、自动修复或等待环境恢复时，保留 Watch 并等待，不手动提交 checkpoint。
 
-标准 GT 的 checkpoint 确认失败后，先核对原 attempt 的回执。需要修复时按回执的 `retry_request` 调用 `operation="retry"`，只给原 attempt_id 或 run_id。宿主按校验和取回原评分脚本，将失败原因和脚本交给评分 Agent 修复，复用原 Watch 和输入。不要因会话目录没有脚本而停止，也不要重登 Watch。若已有更新尝试，先检查新尝试。
+标准 GT 的 checkpoint 确认失败后，按最新失败回执的 `retry_request` 重试，复用原 Watch 和输入。`script_preflight` 失败时会重新预检原候选，也可用 `scoring_script_path` 传入修复后的 `public_data/*.py`，实现 `load_references(samples)` 和 `score_predictions(samples, references, predictions)`。
 
 按“序号. 类别 xyxy=[x1, y1, x2, y2]”逐行解析整数像素框时，按实际标签核对起始序号和数字格式。GT 和预测都用宿主的 `echomind_parse_numbered_xyxy`。优先整段传入。需要逐行处理时，`first_index` 传按规则枚举得到的预期序号，错误行也占位，不得直接取行首数字或重排序号。不得把带零小数的整数坐标判为非法，也不得将非整数四舍五入。按既定规则处理错误，不能跳过 GT 样本。
 
@@ -41,7 +41,7 @@ Init 和 checkpoint Eval 共用报告布局。每个项目都由 Agent 根据用
 Frozen Reward 的托管评测沿用已批准快照与平台评分脚本。用户要求重新提交评测时，核对原训练轮次和失败回执，调用 `run_checkpoint_eval(operation="retry_failed", training_run="<原训练 Run>")`。仅重试指定步骤时另传 `step`。工具按步骤复用原模型、sample_data 和冻结 Reward，自动递增 attempt。不要重新登记 Watch 或重写输入。仅最新一次平台运行已确认失败的步骤会入队。queued 仅表示入队，用返回的 attempt_id 查询实际提交结果。无可重试项时核实原回执，禁止循环重试。
 
 以下脚本调整与重计分仅适用于独立评分或其他允许调整评分器的任务。
-用 `scoring_script_path` 修复失败的 checkpoint 时提交完整评分脚本，沿用原 Watch 的 rubric 和输入。直接调用宿主提供的 `echomind_read_runner_config`、`echomind_load_samples`、`echomind_openai_endpoint`，不重定义或仅用包装脚本转调原文件。
+修复已提交运行的完整评分脚本时，沿用原 Watch 的 rubric 和输入。直接调用宿主提供的 `echomind_read_runner_config`、`echomind_load_samples`、`echomind_openai_endpoint`。
 复用脚本先核对实际入口、参数和输出。区分负责推理的完整程序与只读预测的计分函数或 CLI。
 将已确认的调用方式和独立标签来源写入 Rubric。可在隔离环境用小样验证计分，包括无效输出。
 

@@ -7496,9 +7496,8 @@ class ConversationRuntime:
             else:
                 recovery = (
                     "For a standard GT checkpoint, use the retry_request returned by "
-                    "inspect (operation='retry' with just the attempt_id). The host "
-                    "retrieves the previous script by checksum for repair and reuses "
-                    "the original inputs. Do not use the frozen Reward batch tool. "
+                    "inspect with optional scoring_script_path. The host reuses "
+                    "the original inputs. "
                 )
         self._queue_task(
             store,

@@ -74,6 +74,7 @@ from harness_adapter.pi_adapter.checkpoint_preflight import (
     Submit,
     preflight_key,
     prepare_checkpoint,
+    read_preflight,
     reopen_unsubmitted_preflight,
     score_init_predictions,
     validation_failure,
@@ -2333,6 +2334,7 @@ class PiAdapter:
         attempt: int = 1,
         previous_failure: str | None = None,
         allow_worker_reuse: bool = False,
+        adapter_source: str | None = None,
     ) -> dict | None:
         config = watch["config"]
         if (
@@ -2425,6 +2427,7 @@ class PiAdapter:
                     previous_failure,
                     on_repair=repairing,
                     allow_worker_reuse=allow_worker_reuse,
+                    adapter_source=adapter_source,
                 )
                 status = {
                     "preflight_ready": "completed",
@@ -4224,7 +4227,8 @@ class PiAdapter:
             if not route or self._checkpoint_store is None:
                 raise RuntimeError("Evaluation attempt storage is unavailable")
             rows = await asyncio.to_thread(
-                self._checkpoint_store.attempts,
+                self._inspection_attempts,
+                self._checkpoint_store,
                 session.context.user_id,
                 session.session_id,
                 project,
@@ -4526,6 +4530,7 @@ class PiAdapter:
             }
             resume_submission = recorded.get("phase") in submission_phases
             repair_script = None
+            adapter_source = None
             # Reconciliation can submit any registered attempt without its transient
             # file path. Reject an invalid repair before it enters the ledger.
             if (
@@ -4533,18 +4538,28 @@ class PiAdapter:
                 and not resume_submission
                 and not recorded.get("run_id")
             ):
-                if not failed_script_sha256:
+                preflight_repair = (
+                    scoring_watch is not None
+                    and repair_from is not None
+                    and repair_from.get("failure_category") == "script_preflight"
+                )
+                if not failed_script_sha256 and not preflight_repair:
                     raise ValueError(
                         "A scoring script file requires a matching failed checkpoint "
                         "attempt with a recorded script checksum"
                     )
-                repair_script = await self._read_session_workspace_text(
+                source = await self._read_session_workspace_text(
                     session, request.scoring_script_path, max_bytes=1024 * 1024
                 )
-                if not repair_script:
+                if not source:
                     raise ValueError(
                         "The checkpoint scoring script file is missing or empty"
                     )
+                if preflight_repair:
+                    adapter_source = source
+                else:
+                    repair_script = source
+            if repair_script is not None:
                 try:
                     validated = await asyncio.to_thread(
                         validated_submission_script,
@@ -4679,7 +4694,7 @@ class PiAdapter:
                 and not recorded.get("run_id")
             ):
                 gate = checkpoint_gate(
-                    attempts, current, repair=repair_script is not None
+                    attempts, current, repair=bool(repair_script or adapter_source)
                 )
                 if gate.waiting_for:
                     return self._record_script_wait(ledger, current, gate)
@@ -4856,6 +4871,7 @@ class PiAdapter:
                     attempt=request.attempt,
                     previous_failure=str(repair_from["error"]) if repair_from else None,
                     allow_worker_reuse=allow_worker_reuse,
+                    adapter_source=adapter_source,
                 )
                 if candidate and candidate["phase"] != "preflight_ready":
                     pending = {
@@ -5227,6 +5243,8 @@ class PiAdapter:
             )
             submit_fields["scoring_script_path"]["description"] = (
                 "Optional public_data/*.py repair for a failed checkpoint. "
+                "For script_preflight supply load_references(samples) and "
+                "score_predictions(samples, references, predictions). "
                 "Use retry with its attempt_id or run_id. Omit for inspect, "
                 "watch, new evaluations and frozen Reward."
             )
@@ -7449,6 +7467,36 @@ class PiAdapter:
         )
         return result if isinstance(result, dict) else {"accepted": True}
 
+    def _inspection_attempts(
+        self,
+        ledger: CheckpointEvaluationStore,
+        owner: str,
+        conversation: str,
+        project: str,
+        route: str,
+    ) -> list[dict]:
+        """Recover validation errors hidden by STOP in older receipts."""
+        rows = ledger.attempts(owner, conversation, project, route)
+        root = self._conversation_root / ".platform-eval" / conversation / "preflight"
+        watches = None
+        for row in rows:
+            receipt = row["receipt"]
+            if receipt.get("failure_category") != "script_preflight" or not str(
+                receipt.get("error")
+            ).startswith("No complete adapter returned"):
+                continue
+            if watches is None:
+                watches = {
+                    (w["training_run"], w["config"]["node_id"]): w
+                    for w in ledger.watches(owner, route, conversation=conversation)
+                    if w["project"] == project
+                }
+            if watch := watches.get((row["training_run"], row["node"])):
+                state = read_preflight(root, watch, row["attempt"])
+                if errors := state.get("failures"):
+                    row["receipt"] = {**receipt, "error": next(iter(errors.values()))}
+        return rows
+
     async def _recorded_checkpoints(
         self, session: _PiSession, actor: RequestContext, *, overview: bool
     ) -> tuple[int, list[dict]]:
@@ -7468,7 +7516,7 @@ class PiAdapter:
         if overview:
             count, rows = await asyncio.to_thread(ledger.checkpoint_overview, *scope)
         else:
-            rows = await asyncio.to_thread(ledger.attempts, *scope)
+            rows = await asyncio.to_thread(self._inspection_attempts, ledger, *scope)
             count = sum(row["kind"] == "checkpoint" for row in rows)
         # Do not export configs, raw logs or untrusted free-form failure text.
         return count, [
@@ -7647,7 +7695,12 @@ class PiAdapter:
             raise RuntimeError
         project = str(session.config.get("resource_scope") or session.session_id)
         rows = await asyncio.to_thread(
-            ledger.attempts, session.context.user_id, session.session_id, project, route
+            self._inspection_attempts,
+            ledger,
+            session.context.user_id,
+            session.session_id,
+            project,
+            route,
         )
         saved = self._find_attempt(rows, request)
         receipt = saved["receipt"]

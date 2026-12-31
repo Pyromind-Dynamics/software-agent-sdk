@@ -48,6 +48,11 @@ def score_predictions(samples, references, predictions):
         },
     }
 """
+CLI_CALL = 'run_scorer("/workspace/score.py", targets, outputs)'
+INLINE_SCORE = (
+    'json.dumps({"accuracy": sum(predictions[k].casefold() == v.casefold() '
+    "for k, v in references.items()) / len(references)})"
+)
 CLI = r"""import sys, json
 
 targets = [json.loads(line) for line in open(sys.argv[1])]
@@ -68,6 +73,10 @@ print(
 
 @pytest.fixture
 def protocol(tmp_path):
+    return make_protocol(tmp_path, "Run /workspace/score.py")
+
+
+def make_protocol(tmp_path, rubric):
     samples = [
         {"id": str(i), "prompt": "detect", "answer": "never in inputs"}
         for i in range(6)
@@ -106,7 +115,7 @@ def protocol(tmp_path):
     result = prepare_protocol(
         storage,
         "/workspace/valid.jsonl",
-        "/workspace/score.py /workspace/targets.jsonl /workspace/valid.jsonl",
+        f"{rubric} /workspace/targets.jsonl /workspace/valid.jsonl",
         baseline,
     )
     assert result
@@ -505,6 +514,33 @@ def test_cli_and_metric_fail_before_inference(tmp_path, protocol, replacement, e
     assert error in probe(tmp_path, standard_checkpoint_script(protocol, task))["error"]
 
 
+def test_required_cli_cannot_be_replaced_by_case_insensitive_scoring(
+    tmp_path, protocol
+):
+    task = TASK.replace(CLI_CALL, INLINE_SCORE)
+    assert (
+        "Use run_scorer"
+        in probe(tmp_path, standard_checkpoint_script(protocol, task))["error"]
+    )
+
+    # An adapter can invoke the CLI on the three probe rows but skip it at scale.
+    task = TASK.replace(
+        CLI_CALL, f"{CLI_CALL} if len(samples) <= 3 else {INLINE_SCORE}"
+    )
+    proof = probe(tmp_path, standard_checkpoint_script(protocol, task))
+    assert proof["cli_count"] == 1
+    binding = {**protocol, **proof}
+    worker: dict = {"__name__": "synthetic"}
+    exec(standard_checkpoint_script(binding, task), worker)
+    worker["api"] = lambda base, route, *args: (
+        {"data": [{"id": "default"}]}
+        if route == "/models"
+        else {"choices": [{"message": {"content": "OK"}}]}
+    )
+    with pytest.raises(ValueError, match="Use run_scorer"):
+        worker["run"](runner_config(protocol, tmp_path), binding, tmp_path, False)
+
+
 def test_preflight_checks_all_labels_and_scoring_program(tmp_path, protocol):
     source = standard_checkpoint_script(protocol, TASK)
     labels = tmp_path / "targets.jsonl"
@@ -630,6 +666,7 @@ def test_claim_rejects_stale_updates_and_tracks_phase_times(tmp_path):
     [
         "none",
         "script",
+        "missing_cli",
         "criteria",
         "references",
         "dataset",
@@ -663,6 +700,8 @@ async def test_preflight_rechecks_exact_worker_only_on_unsubmitted_version_misma
     error = PREFLIGHT_VERSION_MISMATCH
     if change == "script":
         file.write_text(json.dumps({**first, "script": "# unverified"}))
+    elif change == "missing_cli":
+        file.write_text(json.dumps({**first, "cli_count": 0}))
     elif change == "criteria":
         criteria["baseline"]["max_tokens"] = 270
     elif change == "references":
@@ -722,6 +761,13 @@ async def test_preflight_recovers_candidate_without_regeneration(
     runner.assert_awaited_once()
     assert sandbox.call_count == 2
     assert not {"run_id", "job_id"}.intersection(ready)
+
+    # A cached probe from an older host may have skipped the mandatory CLI.
+    path = tmp_path / (preflight.preflight_key(watch, 1) + ".json")
+    path.write_text(json.dumps({**ready, "cli_count": 0}))
+    sandbox.side_effect = [proof]
+    assert (await preflight.prepare_checkpoint(*params))["cli_count"] == 1
+    assert sandbox.call_count == 3
 
 
 def test_preflight_failure_fingerprints_ignore_whitespace_but_bind_criteria():
@@ -852,22 +898,90 @@ async def test_replay_verified_worker_on_saved_init_without_inference(
     assert await replay() is None
     get.assert_not_awaited()
 
+    # Even a previously accepted worker must use the approved CLI on Init.
+    worker = standard_checkpoint_script(binding, TASK.replace(CLI_CALL, INLINE_SCORE))
+    candidate["script"] = worker
+    candidate["script_sha256"] = reports[0]["script_sha256"] = preflight.digest(worker)
+    path.write_text(json.dumps(candidate))
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            preflight, "_INIT_SCORE", """print('EVAL_PREFLIGHT={"accuracy": 1}')"""
+        )
+        assert await replay()  # Populate the old, permissive replay cache.
+    get.reset_mock()
+    assert await replay() is None
+    get.assert_awaited_once()
 
-def test_parity_reference_does_not_become_a_mandatory_cli(tmp_path, protocol):
+
+def test_parity_reference_does_not_become_a_mandatory_cli(tmp_path):
     from pyromind_common.platform.standard_checkpoint import is_parity_reference
 
     ref = "/workspace/score.py"
     rubric = f"Validate parser and matcher parity against {ref} on edge cases."
     assert is_parity_reference(rubric, ref, "def parse(text): pass")
+    assert is_parity_reference(f"Use the same scoring as {ref}:parse", ref, CLI)
+    assert is_parity_reference(ref, ref, "def score(text): return text")
+    assert not is_parity_reference(ref, ref, CLI)
+    assert not is_parity_reference(f"See {ref}:parse and execute {ref}.", ref, CLI)
+    assert not is_parity_reference(f"Run {ref}:42", ref, CLI)
+    assert not is_parity_reference(f"{ref}:请执行", ref, CLI)
     assert not is_parity_reference(rubric, ref, "from sys import argv")
     assert not is_parity_reference(rubric + f" Execute {ref}", ref, "pass")
     assert not is_parity_reference(f"run {ref}", ref, "pass")
-    protocol["parity_references"] = {ref: protocol["scorers"][ref]}
-    proof = probe(tmp_path, standard_checkpoint_script(protocol, TASK))
-    assert proof["sample_count"] > 0
+    protocol = make_protocol(tmp_path, f"Compare {ref}:parse and {ref}:match")
+    task = TASK.replace(CLI_CALL, INLINE_SCORE)
+    proof = probe(tmp_path, standard_checkpoint_script(protocol, task))
+    assert proof["sample_count"] > 0 and proof["cli_count"] == 0
     protocol["parity_references"][ref] = "0" * 64
-    result = probe(tmp_path, standard_checkpoint_script(protocol, TASK))
+    result = probe(tmp_path, standard_checkpoint_script(protocol, task))
     assert "Parity reference changed" in str(result)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_retry_reprobes_adapter_without_requiring_cli_or_worker_checksum(
+    tmp_path, monkeypatch, explicit
+):
+    from unittest.mock import AsyncMock
+
+    from harness_adapter.pi_adapter import checkpoint_preflight as pf
+
+    protocol = make_protocol(tmp_path, "Match /workspace/score.py:parse")
+    assert not protocol["scorers"] and protocol["parity_references"]
+    source = TASK.replace(CLI_CALL, INLINE_SCORE)
+    watch = {"training_run": "t", "config": {"sample_data": "valid", "rubric": "gt"}}
+    criteria = {"baseline": {}}
+    key = pf.preflight_key(watch, 1)
+    previous = {
+        "phase": "failed",
+        "context": pf.digest(json.dumps([key, criteria], sort_keys=True)),
+        "rejected_adapter": "bad" if explicit else source,
+    }
+    (tmp_path / f"{key}.json").write_text(json.dumps(previous))
+    monkeypatch.setattr(pf, "prepare_protocol", lambda *args: (protocol, {}))
+    monkeypatch.setattr(
+        pf, "probe_scorer", lambda _, worker, count: probe(tmp_path, worker)
+    )
+    args = (
+        tmp_path,
+        watch,
+        criteria,
+        2,
+        Mock(),
+        AsyncMock(),
+        AsyncMock(side_effect=AssertionError),
+    )
+    if explicit:
+        with monkeypatch.context() as patch:
+            patch.setattr(pf, "prepare_protocol", Mock(side_effect=TimeoutError))
+            waiting = await pf.prepare_checkpoint(*args, adapter_source=source)
+            assert waiting["phase"] == "waiting_submission"
+        monkeypatch.setattr(pf, "time", Mock(time=lambda: waiting["retry_at"] + 1))
+    result = await pf.prepare_checkpoint(
+        *args, previous_failure="No complete adapter returned"
+    )
+    assert result["phase"] == "preflight_ready" and result["cli_count"] == 0
+    assert pf.read_preflight(tmp_path, watch, 1, criteria) == previous
+    assert not pf.read_preflight(tmp_path, watch, 1, {"baseline": {"num_samples": 123}})
 
 
 async def test_preflight_repair_starts_on_first_failure_without_checkpoint(
@@ -905,8 +1019,9 @@ async def test_preflight_repair_starts_on_first_failure_without_checkpoint(
     assert calls == [0, -1, 1]
 
 
+@pytest.mark.parametrize("stop_repair", [False, True])
 async def test_preflight_persists_repair_limit_and_never_retries_invalid_inputs(
-    tmp_path, protocol, monkeypatch
+    tmp_path, protocol, monkeypatch, stop_repair
 ):
     from unittest.mock import AsyncMock
 
@@ -916,8 +1031,15 @@ async def test_preflight_persists_repair_limit_and_never_retries_invalid_inputs(
     monkeypatch.setattr(preflight, "prepare_protocol", lambda *args: (protocol, {}))
     calls = []
 
-    async def generate(evidence, validate):
+    async def generate(evidence, validate) -> dict:
         calls.append(evidence.get("repair_round", 0))
+        if stop_repair and evidence.get("repair_round"):
+            assert "load_references" in evidence["previous_failure"]
+            return {
+                "phase": "failed",
+                "reason": "script_validation_failed",
+                "error": "No complete adapter returned",
+            }
         return await validate("submit_checkpoint", {"script_content": "invalid"})
 
     params = (tmp_path, watch, {"baseline": {}}, 1, Mock(), AsyncMock(), generate)
@@ -929,6 +1051,7 @@ async def test_preflight_persists_repair_limit_and_never_retries_invalid_inputs(
     assert calls == [0, 1, 2, 3]
     assert result["validation_failures"] == 4
     assert len(result["failures"]) == 1
+    assert "load_references" in result["error"]
     monkeypatch.setattr(
         preflight,
         "prepare_protocol",

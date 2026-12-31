@@ -5056,6 +5056,52 @@ async def test_duplicate_submit_preserves_authoritative_run(attempt_receipts):
     legacy.submit.assert_not_called()
 
 
+async def test_preflight_retry_accepts_adapter_before_a_worker_exists(
+    attempt_receipts, registered_watch, monkeypatch
+):
+    from harness_adapter.pi_adapter.checkpoint_preflight import preflight_key
+
+    adapter, session, ledger, scope, attempt, primary, _ = attempt_receipts
+    failure = {
+        "phase": "failed",
+        "failure_category": "script_preflight",
+        "reason": "script_validation_failed",
+        "error": "No complete adapter returned",
+    }
+    ledger.record(attempt, failure)
+    root = (
+        adapter._conversation_root / ".platform-eval" / session.session_id / "preflight"
+    )
+    root.mkdir(parents=True, exist_ok=True)
+    key = preflight_key(registered_watch, 1)
+    error = "ValueError: Use run_scorer for the probe"
+    (root / f"{key}.json").write_text(json.dumps({"failures": {"first": error}}))
+    receipt = await adapter._checkpoint_eval(
+        session, {"operation": "inspect", "attempt_id": attempt}
+    )
+    assert receipt["error"] == error
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.adapter.prepare_full_checkpoint_for_inference",
+        Mock(),
+    )
+    preflight = AsyncMock(
+        return_value={"phase": "waiting_submission", "reason": "preflight_in_progress"}
+    )
+    monkeypatch.setattr(adapter, "_checkpoint_preflight", preflight)
+    monkeypatch.setattr(
+        adapter, "_read_session_workspace_text", AsyncMock(return_value="candidate")
+    )
+    result = await adapter._checkpoint_eval(
+        session,
+        {**receipt["retry_request"], "scoring_script_path": "public_data/fix.py"},
+    )
+    assert result["reason"] == "preflight_in_progress"
+    assert preflight.await_args is not None
+    assert preflight.await_args.kwargs["adapter_source"] == "candidate"
+    assert [row["attempt"] for row in ledger.attempts(*scope)] == [1, 2]
+    primary.submit.assert_not_called()
+
+
 async def test_explicit_retry_of_unsubmitted_scorer_still_preflights(
     attempt_receipts, monkeypatch
 ):

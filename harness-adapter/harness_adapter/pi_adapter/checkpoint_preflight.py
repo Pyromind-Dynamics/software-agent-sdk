@@ -180,23 +180,38 @@ def reopen_unsubmitted_preflight(
         return False
 
 
-def _previous_worker(
-    root: Path, watch: dict, criteria: dict, attempt: int, binding: dict
-) -> dict | None:
-    """A previous probe is a candidate, never proof of a successful platform Run."""
+def read_preflight(
+    root: Path, watch: dict, attempt: int, criteria: dict | None = None
+) -> dict:
     key = preflight_key(watch, attempt)
     try:
         previous = json.loads((root / f"{key}.json").read_bytes())
     except (FileNotFoundError, ValueError):
-        return None
-    if not isinstance(previous, dict):
-        return None
+        return {}
+    if not isinstance(previous, dict) or (
+        criteria is not None
+        and previous.get("context")
+        != digest(json.dumps([key, criteria], sort_keys=True))
+    ):
+        return {}
+    # Earlier workers could pass the probe without invoking every bound CLI.
+    required = previous.get("binding", {}).get("scorers", {})
+    if previous.get("phase") == "preflight_ready" and previous.get(
+        "cli_count", 0
+    ) < len(required):
+        return {}
+    return previous
+
+
+def _previous_worker(
+    root: Path, watch: dict, criteria: dict, attempt: int, binding: dict
+) -> dict | None:
+    """A previous probe is a candidate, never proof of a successful platform Run."""
+    previous = read_preflight(root, watch, attempt, criteria)
     script = previous.get("script")
     old = previous.get("binding")
     if (
         previous.get("phase") != "preflight_ready"
-        or previous.get("context")
-        != digest(json.dumps([key, criteria], sort_keys=True))
         or not isinstance(script, str)
         or not script
         or len(script.encode()) > 1024 * 1024
@@ -225,6 +240,7 @@ async def prepare_checkpoint(
     *,
     on_repair: Callable[[int], Awaitable[None]] | None = None,
     allow_worker_reuse: bool = False,
+    adapter_source: str | None = None,
 ) -> dict:
     """Coalesce callback, polling and restart. A probe never creates a platform Job."""
     root.mkdir(parents=True, exist_ok=True)
@@ -236,7 +252,7 @@ async def prepare_checkpoint(
     except Timeout:
         return _waiting("preflight_in_progress", {})
     try:
-        state = json.loads(file.read_text()) if file.exists() else {}
+        state = read_preflight(root, watch, attempt)
         config = watch["config"]
         baseline = criteria["baseline"]
         context_hash = digest(json.dumps([key, criteria], sort_keys=True))
@@ -312,6 +328,14 @@ async def prepare_checkpoint(
                         "validation_failures": 0,
                     }
                 )
+            # The transient repair path is not part of the ledger. Keep the
+            # candidate even if reading the approved inputs needs a retry.
+            if (
+                adapter_source
+                and not state.get("candidate")
+                and not state.get("repair_round")
+            ):
+                persist({"candidate": adapter_source})
             prepared = await asyncio.to_thread(
                 prepare_protocol,
                 storage,
@@ -398,6 +422,11 @@ async def prepare_checkpoint(
                 state.pop("reason", None)
                 if source is not None:
                     state["rejected_adapter"] = source[:128000]
+                elif failures:
+                    # STOP submitted no replacement. Keep the scorer's actual error.
+                    error = state.get("last_validation_error") or next(
+                        iter(failures.values())
+                    )
                 state.update(last_validation_error=error, validation_failures=count)
                 if repair >= MAX_PREFLIGHT_REPAIRS:
                     persist(
@@ -476,8 +505,20 @@ async def prepare_checkpoint(
                 )
                 return receipt
 
-            # Timeouts and auth failures resume the same generated code.
-            if source := state.get("candidate"):
+            # Re-probe the supplied fix or the previous rejected adapter on retry.
+            # A resumed probe always keeps its own persisted candidate.
+            source = state.get("candidate")
+            if (
+                attempt > 1
+                and previous_failure
+                and not source
+                and not state.get("repair_round")
+            ):
+                old = read_preflight(root, watch, attempt - 1, criteria)
+                rejected = old.get("rejected_adapter")
+                if isinstance(rejected, str) and len(rejected) < 128000:
+                    source = rejected
+            if source:
                 await validate("submit_checkpoint", {"script_content": source})
                 if state.get("phase") in {"preflight_ready", "failed"}:
                     return state
@@ -700,7 +741,7 @@ async def score_init_predictions(
         request = json.dumps(
             [binding, from_storage_api_path(source), predictions], sort_keys=True
         )
-        version = digest(json.dumps([key, script_sha, request]))
+        version = digest(json.dumps([key, script_sha, request, _INIT_SCORE]))
         file = root / "init-scores" / f"{version}.json"
         if file.is_file():
             scores = json.loads(file.read_bytes())
