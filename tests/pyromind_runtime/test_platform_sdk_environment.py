@@ -5739,3 +5739,108 @@ async def test_comparison_draft_requires_exact_published_evidence(
         else [0.8, 0.8]
     )
     storage.write.assert_called_once()
+
+
+async def test_independent_retry_preserves_approved_inputs_and_preflights_once(
+    attempt_receipts, monkeypatch
+):
+    from harness_adapter.pi_adapter import adapter as pi
+
+    adapter, session, ledger, scope, _, primary, _ = attempt_receipts
+    (checkpoint,) = ledger.attempts(*scope)
+    config = {
+        **checkpoint["config"],
+        "kind": "test",
+        "sample_data": "/workspace/holdout.jsonl",
+        "node_id": "holdout",
+        "max_model_len": 4096,
+    }
+    attempt, _ = ledger.register(
+        owner=scope[0],
+        conversation=scope[1],
+        project=scope[2],
+        route=scope[3],
+        training_run=config["training_run"],
+        node=config["node_id"],
+        checkpoint=config["checkpoint"],
+        step=config["step"],
+        kind="test",
+        attempt=1,
+        config=config,
+    )
+    failure = {
+        "phase": "failed",
+        "task_status": "Failed",
+        "run_id": 1064,
+        "script_sha256": "a" * 64,
+        "error": "Missing dependency",
+        "live": False,
+    }
+    ledger.record(attempt, failure)
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    result = await adapter._runner_request(
+        session,
+        "tool.execute",
+        {"tool_name": "eval_inspect", "arguments": {"attempt_id": attempt}},
+    )
+    retry = {"operation": "retry", "attempt_id": attempt}
+    assert result["details"]["data"]["retry_request"] == retry
+    inspected = await adapter._checkpoint_eval(
+        session, {"operation": "inspect", "attempt_id": attempt}
+    )
+    assert inspected["retry_request"] == retry
+    row = next(r for r in ledger.attempts(*scope) if r["id"] == attempt)
+    for extra in (
+        {"live": True},
+        {"canceled": True},
+        {"run_id": None},
+        {"script_sha256": None},
+        {"task_status": "Running"},
+        {"aggregate_metrics": {"score": 0}},
+        {"scoring_proof": {"run_id": 1064}},
+        {"reason": "superseded"},
+        {"result_validation_failed": True},
+    ):
+        assert not adapter._can_retry_evaluation(
+            session, {**row, "receipt": {**failure, **extra}}, *scope[2:]
+        )
+    script = {"scoring_script_path": "public_data/repair.py"}
+    with pytest.raises(ValueError, match="failed test attempt_id"):
+        await adapter._checkpoint_eval(session, {**config, "attempt": 2, **script})
+    validate = AsyncMock()
+    monkeypatch.setattr(adapter, "_validate_checkpoint_submission", validate)
+    monkeypatch.setattr(
+        adapter, "_read_session_workspace_text", AsyncMock(return_value="bad")
+    )
+    check = Mock(side_effect=pi.InvalidEvaluationScript("invalid scorer"))
+    monkeypatch.setattr(pi, "validated_submission_script", check)
+    result = await adapter._checkpoint_eval(session, {**retry, **script})
+    assert result["phase"] == "script_validation_failed"
+    validate.assert_awaited_once()
+    assert validate.await_args is not None
+    bound = validate.await_args.args[2]
+    assert bound.model_dump(exclude={"operation", "expected_cluster"}) == {
+        **config,
+        "attempt": 2,
+    }
+    assert check.call_args.kwargs["failed_script_sha256"] == failure["script_sha256"]
+    assert len(ledger.attempts(*scope)) == 2
+    primary.submit.assert_not_called()
+
+    # Once the scorer validates, bind it to exactly one successor.
+    monkeypatch.setattr(
+        adapter, "_checkpoint_evaluation_work", Mock(return_value=primary)
+    )
+    check.side_effect = None
+    check.return_value = "fixed"
+    monkeypatch.setattr(
+        adapter, "_read_session_workspace_text", AsyncMock(return_value="fixed")
+    )
+    primary.submit.return_value = {"phase": "submitted", "job_id": 15, "run_id": 1065}
+    await adapter._checkpoint_eval(session, {**retry, **script})
+    primary.submit.assert_called_once()
+    assert primary.submit.call_args.args[1] == "fixed"
+    assert primary.submit.call_args.kwargs["use_repair_script"]
+    with pytest.raises(ValueError, match="newer"):
+        await adapter._checkpoint_eval(session, {**retry, **script})
+    primary.submit.assert_called_once()

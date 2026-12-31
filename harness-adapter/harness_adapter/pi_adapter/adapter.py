@@ -3405,12 +3405,31 @@ class PiAdapter:
                 session.session_id, None if failed else session.context
             )
 
-    def _can_retry_checkpoint(
+    def _can_retry_evaluation(
         self, session: _PiSession, row: dict, project: str, route: str
     ) -> bool:
-        if row["kind"] != "checkpoint" or not can_repair_evaluation(row):
+        if not can_repair_evaluation(row):
             return False
         receipt = row["receipt"]
+        if row["kind"] == "test":
+            # Repair only a confirmed failed independent run. Never infer
+            # failure from a missing result, canceled run or stale progress.
+            return (
+                row["config"].get("kind") == "test"
+                and not row["config"].get("frozen_reward")
+                and receipt.get("phase") == "failed"
+                and str(receipt.get("task_status")).lower() == "failed"
+                and bool(receipt.get("run_id"))
+                and bool(receipt.get("script_sha256"))
+                and not receipt.get("live")
+                and not receipt.get("canceled")
+                and receipt.get("reason") != "superseded"
+                and not receipt.get("scoring_proof")
+                and not receipt.get("aggregate_metrics")
+                and not receipt.get("result_validation_failed")
+            )
+        if row["kind"] != "checkpoint":
+            return False
         if receipt.get("failure_category") not in {
             "script_binding",
             "script_preflight",
@@ -4041,6 +4060,7 @@ class PiAdapter:
         arguments: JsonObject,
         *,
         resume_legacy_baseline: bool = False,
+        test_retry_id: str | None = None,
     ) -> JsonObject:
         if not self._checkpoint_eval_enabled(session):
             raise PermissionError("Eval requires an authorized EchoMind SDK session")
@@ -4252,11 +4272,13 @@ class PiAdapter:
                         "and cluster"
                     )
                 [saved] = matches
-            repairable = self._can_retry_checkpoint(session, saved, project, route)
+            repairable = self._can_retry_evaluation(session, saved, project, route)
             superseded = repairable and self._superseded_attempt(saved, rows)
             if request.operation == "retry":
                 if not repairable:
-                    raise ValueError("Retry requires a failed checkpoint Eval Run")
+                    raise ValueError(
+                        "Retry requires a failed checkpoint or test Eval Run"
+                    )
                 if superseded:
                     raise ValueError("Inspect the newer checkpoint attempt first")
                 retry = dict(saved["config"])
@@ -4272,7 +4294,11 @@ class PiAdapter:
                     expected_cluster=route,
                     attempt=saved["attempt"] + 1,
                 )
-                return await self._checkpoint_eval(session, retry)
+                return await self._checkpoint_eval(
+                    session,
+                    retry,
+                    test_retry_id=saved["id"] if saved["kind"] == "test" else None,
+                )
             # The monitor persists scoring evidence and wakes followers directly
             # from the SDK callback. Keep its verified data for publication in
             # this same inspection. Manual calls may still return proof early.
@@ -4381,6 +4407,12 @@ class PiAdapter:
                 **({"token_warning": token_warnings[0]} if token_warnings else {}),
             }
         if (
+            request.kind == "test"
+            and request.scoring_script_path is not None
+            and test_retry_id is None
+        ):
+            raise ValueError("Use operation='retry' with the failed test attempt_id")
+        if (
             request.operation == "submit"
             and self._validate_checkpoint_submission is not None
         ):
@@ -4472,6 +4504,8 @@ class PiAdapter:
                         raise ValueError(
                             "Reconcile prior submission before retrying this checkpoint"
                         )
+                    if test_retry_id is not None and earlier["id"] != test_retry_id:
+                        continue
                     if recorded.get("script_sha256") or repair_from is not None:
                         continue
                     preflight_failure = (
@@ -4487,7 +4521,7 @@ class PiAdapter:
                     if (
                         preflight_failure
                         and not recorded
-                        and not self._can_retry_checkpoint(
+                        and not self._can_retry_evaluation(
                             session, earlier, project, route
                         )
                     ):
@@ -7764,14 +7798,14 @@ class PiAdapter:
         data.update(focused_reads.failure_summary(saved))
         data.update(focused_reads.score_summary(saved))
         if (
-            saved["kind"] == "checkpoint"
+            saved["kind"] in {"checkpoint", "test"}
             and saved["config"]
             and saved["status"] == "failed"
             and not receipt.get("live")
             and not receipt.get("canceled")
             and receipt.get("reason") != "superseded"
         ):
-            if saved["config"].get("frozen_reward"):
+            if saved["kind"] == "checkpoint" and saved["config"].get("frozen_reward"):
                 watches = await asyncio.to_thread(
                     ledger.watches,
                     session.context.user_id,
@@ -7798,7 +7832,7 @@ class PiAdapter:
                         "training_run": saved["training_run"],
                         "step": saved["step"],
                     }
-            elif self._can_retry_checkpoint(
+            elif self._can_retry_evaluation(
                 session, saved, project, route
             ) and not self._superseded_attempt(saved, rows):
                 data["retry_request"] = {

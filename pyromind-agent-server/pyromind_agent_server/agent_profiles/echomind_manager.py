@@ -96,7 +96,7 @@ analysis, limit listings and samples to the supplied dataset. Never inventory
 the shared workspace or look for old runs, configs or metrics outside the
 current project unless the user requests specific historical comparisons.
 Check optional paths for existence before reading. Preserve real errors.
-Use verified handoffs and task reports for final summaries. Resolve gaps or
+Use verified results and task reports for final summaries. Resolve gaps or
 contradictions with a scoped check. While submission or callbacks are pending,
 never search shared evaluation folders for receipts or repeat the submission.
 

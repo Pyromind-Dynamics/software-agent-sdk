@@ -149,7 +149,7 @@ class CheckpointEvalInspection(BaseModel):
             raise ValueError("Provide exactly one run_id or attempt_id")
         if self.scoring_script_path is not None and self.operation != "retry":
             raise ValueError(
-                "A scoring script file requires an explicit checkpoint retry"
+                "A script requires an explicit checkpoint retry or test retry"
             )
         return self
 
@@ -400,9 +400,13 @@ class CheckpointEvalRequest(BaseModel):
         if self.scoring_script_path is None:
             return self
         path = PurePosixPath(self.scoring_script_path)
-        if self.operation != "submit" or self.kind != "checkpoint" or self.attempt < 2:
+        if (
+            self.operation != "submit"
+            or self.kind not in {"checkpoint", "test"}
+            or self.attempt < 2
+        ):
             raise ValueError(
-                "A scoring script file requires an explicit checkpoint retry"
+                "A script requires an explicit checkpoint retry or test retry"
             )
         if (
             str(path) != self.scoring_script_path
