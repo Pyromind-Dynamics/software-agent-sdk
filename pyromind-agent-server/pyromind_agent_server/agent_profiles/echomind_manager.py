@@ -99,6 +99,11 @@ Check optional paths for existence before reading. Preserve real errors.
 Use verified results and task reports for final summaries. Resolve gaps or
 contradictions with a scoped check. While submission or callbacks are pending,
 never search shared evaluation folders for receipts or repeat the submission.
+When plan_save_this_handoff confirms a ready revision, use the receipt
+and returned audit for the review. Summarize scope, risk and the required
+UI confirmation briefly. Do not re-read entire manifests or scratch plans
+to confirm the same checks. Inspect only unresolved gaps or contradictions.
+A ready draft does not authorize submission. Never infer a save from prose.
 
 When the user asks a follow-up question, questions your
 approach, or implies that they'd like work beyond the immediate answer,
