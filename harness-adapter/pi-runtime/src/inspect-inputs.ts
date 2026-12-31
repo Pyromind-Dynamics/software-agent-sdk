@@ -7,18 +7,25 @@ import { TOOL_PREVIEW_BYTES } from "./tool-output.js";
 
 interface Fragment { path: string; offset: number; limit: number }
 
-function fragment(value: unknown, defaultLimit: number): Fragment {
+function fragment(value: unknown, schemaOnly: boolean) {
   if (!isRecord(value) || typeof value.path !== "string" || !value.path.trim() ||
-      value.path.length > 4096 || Object.keys(value).some(k => !["path", "offset", "limit"].includes(k))) {
+      value.path.length > 4096 || Object.keys(value).some(k => !["path", "offset", "limit", "mode"].includes(k))) {
     throw new Error("Expected a file path, offset and limit");
   }
+  if (value.mode !== undefined && value.mode !== "schema" && value.mode !== "text") {
+    throw new Error("Expected file mode text or schema");
+  }
+  if (schemaOnly && value.mode === "text") {
+    throw new Error("Omit batch mode=schema when requesting text files");
+  }
+  const schema = schemaOnly || value.mode === "schema";
   const offset = value.offset ?? 1;
-  const limit = value.limit ?? defaultLimit;
+  const limit = value.limit ?? (schema ? 8 : 60);
   if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 1 ||
       typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
     throw new Error("Expected a positive offset and 1–200 lines");
   }
-  return { path: value.path, offset, limit };
+  return { schema, file: { path: value.path, offset, limit } };
 }
 
 // Use the fully guarded read tool, including workspace and Skill checks. Only
@@ -29,7 +36,8 @@ export function inspectInputs(read: AgentTool, lane: ToolCoordinator, sampleRead
     label: "Inspect inputs",
     description: "Read 1–8 independent fragments together, up to 200 lines each. Prefer one batch over sequential read or terminal probes. " +
       "Text returns at most 4096 characters per file. Use read separately for images or longer excerpts. " +
-      "Use mode=schema to inspect JSONL field paths, types, row counts and array lengths without sample values.",
+      "Use mode=schema to inspect JSONL field paths, types, row counts and array lengths without sample values. " +
+      "For mixed batches, omit top-level mode and set mode=schema only on the JSONL entries.",
     prepareArguments(args) {
       if (!isRecord(args) || !Array.isArray(args.files)) return args;
       // A limit is an upper bound. Preserve the requested offset and let
@@ -46,7 +54,8 @@ export function inspectInputs(read: AgentTool, lane: ToolCoordinator, sampleRead
           description: "Default text (60 lines). Schema samples JSONL objects (8 lines by default). Counts apply only to the sample. Omit analysis in schema mode." },
         files: { type: "array", minItems: 1, maxItems: 8, items: {
           type: "object", required: ["path"], additionalProperties: false,
-          properties: { path: { type: "string" }, offset: { type: "integer", minimum: 1 },
+          properties: { path: { type: "string" }, mode: { type: "string", enum: ["text", "schema"] },
+            offset: { type: "integer", minimum: 1 },
             limit: { type: "integer", minimum: 1, maximum: 200 } },
         } },
       },
@@ -58,14 +67,13 @@ export function inspectInputs(read: AgentTool, lane: ToolCoordinator, sampleRead
       if (args.mode !== undefined && args.mode !== "text" && args.mode !== "schema") {
         throw new Error("Expected mode text or schema");
       }
-      const schema = args.mode === "schema";
-      const reader = schema ? sampleRead : read;
-      const files = args.files.map(value => fragment(value, schema ? 8 : 60));
+      const files = args.files.map(value => fragment(value, args.mode === "schema"));
       const unique = new Map(files.map(file => [JSON.stringify(file), file]));
       const results = new Map<string, Fragment & Record<string, unknown>>();
       const entries = unique.entries();
       const worker = async () => {
-        for (const [key, file] of entries) {
+        for (const [key, { schema, file }] of entries) {
+          const reader = schema ? sampleRead : read;
           signal?.throwIfAborted();
           try {
             const reply = await reader.execute(id, file, signal);
@@ -88,7 +96,7 @@ export function inspectInputs(read: AgentTool, lane: ToolCoordinator, sampleRead
         signal?.throwIfAborted();
         const rows = files.map(file => results.get(JSON.stringify(file))!);
         let text = JSON.stringify(rows);
-        if (schema && Buffer.byteLength(text) > TOOL_PREVIEW_BYTES) {
+        if (files.every(f => f.schema) && Buffer.byteLength(text) > TOOL_PREVIEW_BYTES) {
           // Preserve valid JSON for batches with long paths by referencing the original files array.
           text = JSON.stringify(rows.map(({ path, ...row }, file_index) => ({ file_index, ...row })));
         }

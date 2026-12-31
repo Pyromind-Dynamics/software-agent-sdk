@@ -64,3 +64,28 @@ test("incremental compaction preserves tail and rejects changed branches or summ
   assert(!useSummary({...event(),branchEntries:[]},candidate));
   assert(!useSummary({...event(),signal:AbortSignal.abort()},candidate));
 });
+
+test("inspect_inputs batches reports with schema-only JSONL reads without sharing values across modes", async () => {
+  const calls = [];
+  const reader = (mode, text) => ({ async execute(_id, file) {
+    calls.push([mode, file]);
+    return { content: [{ type: "text", text }] };
+  } });
+  const tool = inspectInputs(reader("text", "report"), new ToolCoordinator(),
+    reader("schema", '{"prediction":"private sample"}'));
+  const files = [{ path: "report.json", limit: 120 }, { path: "predictions.jsonl", mode: "schema" },
+    { path: "predictions.jsonl", mode: "text", limit: 8 }, { path: "predictions.jsonl", mode: "schema", limit: 8 }];
+  const result = await tool.execute("batch", { files });
+  const rows = JSON.parse(result.content[0].text);
+  assert.equal(result.details.unique, 3);
+  assert.equal(rows[0].text, "report");
+  assert.equal(rows[1].sampled_rows, 1);
+  assert.equal(rows[1].text, undefined);
+  assert.equal(rows[2].text, "report");
+  assert.deepEqual(rows[1], rows[3]);
+  assert(!result.content[0].text.includes("private sample"));
+  assert.deepEqual(calls[1], ["schema", { path: "predictions.jsonl", offset: 1, limit: 8 }]);
+  await assert.rejects(tool.execute("bad", { mode: "schema", files }), /Omit batch/);
+  await assert.rejects(tool.execute("bad", { files: [{path: "a", mode: "other"}] }), /file mode/);
+  assert.equal(calls.length, 3);
+});
