@@ -538,6 +538,10 @@ class PreparationView(PreparationState):
 class PlanCorrectionRequired(ValueError):
     """A rejected draft with actionable field errors and no saved revision."""
 
+    def __init__(self, message: str, *, missing_method: bool = False):
+        super().__init__(message)
+        self.missing_method = missing_method
+
 
 class SetPreparationPlan(ContractModel):
     plan: ExperimentContext

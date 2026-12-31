@@ -1451,7 +1451,11 @@ class ConversationRuntime:
                 raise
             raise PlanCorrectionRequired(
                 "Correct the plan fields: "
-                + json.dumps(issues[:12], ensure_ascii=False)
+                + json.dumps(issues[:12], ensure_ascii=False),
+                missing_method=any(
+                    item["field"] == "training_method" and item["code"] == "missing"
+                    for item in issues
+                ),
             ) from exc
 
     async def preparation_review(

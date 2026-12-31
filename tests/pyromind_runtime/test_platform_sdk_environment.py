@@ -3805,7 +3805,8 @@ def test_prepare_catalog_defers_checkpoint_tools_until_execution(
 
 
 @pytest.mark.parametrize(
-    "change", ["command", "revision", "key", "success", "callback", "other_run"]
+    "change",
+    ["command", "revision", "key", "success", "callback", "other_run", "missing"],
 )
 async def test_plan_repair_is_single_use_and_never_inherits_approvals(
     read_session, monkeypatch, change
@@ -3816,7 +3817,10 @@ async def test_plan_repair_is_single_use_and_never_inherits_approvals(
     monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
     session.config["tool_allowlist"].append("set_preparation_plan")
     save = AsyncMock(
-        side_effect=[PlanCorrectionRequired("bad stage"), {"phase": "review"}]
+        side_effect=[
+            PlanCorrectionRequired("invalid", missing_method=change == "missing"),
+            {"phase": "review"},
+        ]
     )
     adapter.set_preparation_handler(save, AsyncMock())
 
@@ -3849,7 +3853,20 @@ async def test_plan_repair_is_single_use_and_never_inherits_approvals(
     patch = {"repair_id": key, "plan": {"stages": [2]}, "entry_task_id": "new"}
     if change == "other_run":
         session.files.save_inflight({"run_id": "r2"})
-    if change in {"success", "callback"}:
+    if change == "missing":
+        for _ in range(2):
+            with pytest.raises(ValueError, match=f"repair_id={key}.*training_method"):
+                await call({**patch, "plan": {}})
+        assert save.await_count == 1
+        await call({**patch, "plan": {}, "training_method": "sft"})
+        assert save.await_count == 2
+        assert save.await_args is not None
+        assert save.await_args.args[2] == {
+            "plan": {"goal": "keep", "stages": [1]},
+            "entry_task_id": "new",
+            "training_method": "sft",
+        }
+    elif change in {"success", "callback"}:
         await call(patch)
         assert save.await_args is not None
         assert save.await_args.args[2] == {

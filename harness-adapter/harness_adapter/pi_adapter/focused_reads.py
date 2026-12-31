@@ -76,6 +76,25 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     preparing = (
         "set_preparation_plan" in by_name and "set_iteration_plan" not in by_name
     )
+    # Put routing fields before the large nested plan. Expose method values
+    # inline so clients need not resolve an optional ref to see the choices.
+    for name in PARENTS["plan_validate"]:
+        if name not in by_name:
+            continue
+        schema = by_name[name]["input_schema"]
+        fields = schema["properties"]
+        remaining = fields.copy()
+        method = remaining.pop("training_method")
+        schema["properties"] = {
+            "training_method": {
+                "description": "Required at top level for Train. "
+                + method["description"],
+                "enum": [*schema["$defs"]["TrainingMethod"]["enum"], None],
+            },
+            "entry_task_id": remaining.pop("entry_task_id"),
+            "route_evidence": remaining.pop("route_evidence"),
+            **remaining,
+        }
     if preparing:
         # Keep the runtime capability for the eventual project, but do not
         # advertise watches, retries or checkpoint reads before activation.
@@ -206,11 +225,11 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         schema = by_name["set_preparation_plan"]["input_schema"]
         properties = schema["properties"]
         schema["properties"] = {
+            **properties,
             "entry_task_id": {
                 **properties["entry_task_id"],
                 "description": "Required. Enabled task with bound inputs.",
             },
-            **{k: v for k, v in properties.items() if k != "entry_task_id"},
             "repair_id": {
                 "type": "string",
                 "minLength": 1,

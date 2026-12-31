@@ -618,7 +618,7 @@ class _PiSession:
     eval_progress_seen: set[tuple] = field(default_factory=set)
     eval_wait_reasons: dict[tuple, list[str]] = field(default_factory=dict)
     eval_progress_since: float = field(default_factory=time.time)
-    rejected_plan: tuple[str, int, str, JsonObject] | None = field(
+    rejected_plan: tuple[str, int, str, JsonObject, bool] | None = field(
         default=None, repr=False
     )
     validation_retry_at: float = 0
@@ -8865,6 +8865,21 @@ class PiAdapter:
                         raise ValueError(
                             "Draft expired or mismatched. Send the full plan."
                         )
+                    # A no-op patch cannot resolve a missing method. Keep the
+                    # same single-use key until an actual correction arrives.
+                    # Changed plans still go through full policy validation.
+                    if (
+                        draft[4]
+                        and not changes
+                        and not arguments.get("training_method")
+                    ):
+                        session.rejected_plan = draft
+                        raise ValueError(
+                            f"repair_id={key}. No correction supplied. Stop repeating "
+                            "this call. Set top-level training_method before plan "
+                            '(SFT: "training_method":"sft"), resend entry_task_id, '
+                            "route_evidence and plan={}. If unknown, ask the caller."
+                        )
                     # Only plan sections carry forward. Never inherit permission,
                     # entry, approvals, training method or the baseline binding.
                     arguments["plan"] = {**draft[3], **changes}
@@ -8884,7 +8899,13 @@ class PiAdapter:
                     ):
                         raise
                     key = uuid4().hex[:16]
-                    session.rejected_plan = (command, revision, key, plan)
+                    session.rejected_plan = (
+                        command,
+                        revision,
+                        key,
+                        plan,
+                        exc.missing_method,
+                    )
                     raise ValueError(
                         f"repair_id={key}. Resend top-level fields including "
                         "entry_task_id and, for Train, training_method and "
