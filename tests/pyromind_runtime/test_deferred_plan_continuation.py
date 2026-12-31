@@ -230,7 +230,8 @@ def test_sft_followup_requires_explicit_placeholder_and_final_selection(
     assert dialogue and dialogue[0].startswith("iteration-review:")
     for notice in (instruction, dialogue[1]):
         assert "top-level training_method" in notice
-        assert "rule_rl" in notice and "rubric_rl" in notice
+        assert "training_method=rule_rl" in notice and "rubric_rl" in notice
+        assert "GRPO is the optimizer" in notice
         assert "Stop for user confirmation" in notice
     assert "rubric-elicitation" not in instruction
     assert "get_project_reward" in instruction

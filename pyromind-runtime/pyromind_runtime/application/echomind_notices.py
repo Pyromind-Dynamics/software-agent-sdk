@@ -478,9 +478,10 @@ def ready_plan_continuation(
     rl_guidance = (
         "If the user still requests RL, pass the verified winning checkpoint "
         "and unchanged validation protocol to Platform. In set_iteration_plan "
-        "specify top-level training_method. For a "
-        "confirmed deterministic implementation "
-        "reuse rule_rl without creating a rubric bundle. Keep per-sample "
+        "specify top-level training_method. GRPO is the optimizer, never a "
+        "training_method value. For a confirmed deterministic implementation "
+        "pass training_method=rule_rl verbatim in the handoff and plan without "
+        "creating a rubric bundle. Keep per-sample "
         "rewards distinct from aggregate metrics. Use rubric_rl only with an "
         "approved Reward. If the rule is unclear, clarify it before planning. "
         "Stop for user confirmation before submission. "
