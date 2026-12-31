@@ -47,7 +47,10 @@ def business_metric(
 调用本文件前应已按阶段契约排除内置 Reward；业务自定义项使用
 `RewardItemBuilderCustomNode`。
 
-自定义 reward 接收批量模型输出并返回等长分数列表：
+自定义 reward 接收批量模型输出并返回等长分数列表。对于按文本 GT 计分的规则，
+直接按以下接口在提交前试调用，无需搜索 SDK 安装目录。优先用训练清单中已核实的
+一条标签作正例，保留类别拼写，分别验证纯文本、嵌套消息和无效预测。核对规则与
+批准的评分程序一致，包含解析、边界、匹配次序和空样本处理。下面只演示精确匹配。
 
 ```python
 from typing import Any
@@ -58,13 +61,23 @@ def business_reward(
     ground_truth: list[str] | None = None,
     **kwargs: Any,
 ) -> list[float]:
-    references = ground_truth or [""] * len(completions)
-    return [
-        1.0 if str(completion).strip() == str(reference).strip() else 0.0
-        for completion, reference in zip(completions, references)
-    ]
+    labels = ground_truth if ground_truth is not None else kwargs.get("gt")
+    if (not isinstance(labels, (list, tuple)) or len(labels) != len(completions)
+            or not all(isinstance(label, str) for label in labels)):
+        raise ValueError("Expected one text label per completion")
+
+    def text(value):
+        if isinstance(value, list) and len(value) == 1:
+            value = value[0]
+        if isinstance(value, dict) and value.get("role") == "assistant":
+            value = value.get("content")
+        return value.strip() if isinstance(value, str) else None
+
+    return [float(text(c) == label.strip()) for c, label in zip(completions, labels)]
 ```
 
+- 标签可由第二个位置参数、`ground_truth` 或清单列 `gt` 传入。缺失或数量不符时中止核查，
+  避免用空串填充或静默截断。不要强制要求 `ground_truths` 参数。
 - 规则评分保持确定性；使用模型 Judge 时沿用已复核的模型、规则和调用配置。
 - 返回长度必须与 completions 一致；处理嵌套 completion 前先规范化结构。
 - `entry` 使用已落位并核对的 Storage 路径；`kwargs` 非空时代表 factory 参数 YAML。

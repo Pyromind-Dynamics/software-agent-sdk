@@ -69,6 +69,21 @@ def _example(path: str, heading: str, block_index: int | None = None) -> str:
     return blocks[block_index]
 
 
+def test_custom_text_reward_example_matches_trainer_inputs():
+    path = ".agents/skills/generate-workflow-dsl/references/custom-python-assets.md"
+    namespace = {}
+    exec(compile(_example(path, "Reward", 0), path, "exec"), namespace)
+    reward = namespace["business_reward"]
+    batch = [[{"role": "assistant", "content": " A "}], "B", []]
+    labels = ["A", "A", ""]
+    assert reward(batch, labels) == [1.0, 0.0, 0.0]
+    assert reward(completions=batch, ground_truth=labels) == reward(batch, gt=labels)
+    assert reward(batch, gt=labels, completion_ids=[]) == [1.0, 0.0, 0.0]
+    for invalid in (None, [], ["a"], ["a", "b", None], "abc"):
+        with pytest.raises(ValueError, match="one text label"):
+            reward(batch, ground_truth=invalid)
+
+
 @pytest.mark.parametrize(
     ("path", "heading", "method", "kind"),
     [
