@@ -137,6 +137,8 @@ if receipt.get("run_id") != str(run_id) or receipt.get("task_id") != str(task.ta
 提交状态不确定时，用 `client.studio.list_tasks_by_out_id(out_id)` 和回调核对本次任务。同一 out_id 可对应多个任务，确认未创建后才能重投。
 受理并核对成功后立即结束本轮。Pending 或 Running 是正常等待状态，勿调用 studio_task_status、sleep 或用终端轮询状态、日志和进度文件。Runtime 收到终态回调后自动恢复。恢复时按通知的 init_files 或回执的 output_dir 读取 report.json、predictions.jsonl，不重复推理。仅评测请求交付报告即结束。有 `handoff_to_main` 时，先将核验后的基线结果与产物路径交回 Main 分析，技术路线确定后再编制训练计划。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。Runtime 核验基线后继续原训练目标。
 
+本地分析时直接打开回执中 `init_files` 的绝对路径，另存分析结果时从会话根目录构造目标路径并先创建父目录，不要切换至 Init 目录后用多层 `../` 推算。仅生成预测的 `baseline_predictions` 模式中，顶层 `reference` 为空。按 `report_reference_field` 读取 `sample` 中对应列，必要时按唯一 ID 关联原验证清单，核对样本覆盖和标注后再评分。缺失标注不能按零分处理。不要修改原始预测或将标注送入模型。
+
 ## Init 与首次训练计划
 
 核验完成后，`set_preparation_plan` 的 `training_method` 只填本轮训练方式，`route_evidence` 引用实测指标或样本 ID。默认省略 `baseline_run_id`，显式指定时用回执或 `sdk_query(context)` 中的同名字段。

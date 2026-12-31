@@ -1057,6 +1057,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                 assert view.baseline is not None
                 assert evidence["sample_count"] == view.baseline.total_samples
                 assert "sample_ids" not in evidence
+                assert "report_reference_field" not in evidence
                 assert evidence["max_tokens"] == view.baseline.request.max_tokens
                 assert (
                     evidence["task_prompt_sha256"]
@@ -1902,6 +1903,11 @@ async def signed_init_callback(preparation_setup, tmp_path, request):
     def read_with_receipt(path):
         if path == f"/agent-runs/{scope}/prepare-init.json":
             return json.dumps(receipt).encode()
+        if path == f"{output}/evaluation-definition.json":
+            definition = json.loads(read(path))
+            return json.dumps(
+                {**definition, "report_reference_field": "answer"}
+            ).encode()
         return read(path)
 
     storage.read.side_effect = read_with_receipt
@@ -2243,6 +2249,15 @@ async def test_signed_init_dispatches_only_verified_evidence(
     assert digest in notifications[-1].hidden_text
     assert "Respect the latest user constraints" in notifications[-1].hidden_text
     assert "handoff_to_main" in notifications[-1].hidden_text
+    instruction, data = notifications[-1].hidden_text.rsplit("\n", 1)
+    evidence = json.loads(data)
+    assert evidence["report_reference_field"] == "answer"
+    assert "answer" not in evidence["input_columns"].values()
+    assert "reference is null" in instruction
+    assert "absolute init_files paths" in instruction
+    assert evidence["init_files"]["predictions"] == (
+        f"/workspace/agent-runs/{scope}/baseline/{receipt['run_id']}/predictions.jsonl"
+    )
     assert "save it" not in notifications[-1].hidden_text
     assert not product.load_snapshot().external_tasks[0].resume_pending
     assert not product.load_snapshot().experiment_queue

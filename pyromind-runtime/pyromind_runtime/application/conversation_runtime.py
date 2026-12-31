@@ -3061,6 +3061,8 @@ class ConversationRuntime:
             "failed_samples": baseline.failed_samples,
             "predictions_sha256": baseline.predictions_sha256,
         }
+        if baseline.report_reference_field:
+            evidence["report_reference_field"] = baseline.report_reference_field
         if baseline.scoring:
             evidence["score_dir"] = baseline.scoring.output_dir
             if baseline.scoring.differences:
@@ -3081,6 +3083,14 @@ class ConversationRuntime:
             "report and manifest. Preserve the fixed dataset byte-for-byte. "
             + _BASELINE_HANDOFF
         )
+        if baseline.report_reference_field:
+            instruction += (
+                " For local analysis use the absolute init_files paths without "
+                "changing directories. In prediction-only runs reference is null. "
+                "Read the report_reference_field column from each row's sample "
+                "or join baseline_dataset_path by stable ID. Verify coverage "
+                "before scoring. Never treat missing labels as zero scores."
+            )
         self._queue_task(
             store,
             scope.conversation_id,
