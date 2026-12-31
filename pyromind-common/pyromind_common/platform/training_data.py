@@ -107,6 +107,7 @@ def estimate_sft_schedule(
     grad_accum: int,
     data_parallel: int,
     num_epochs: int | float,
+    train_max_samples: int = 0,
     max_steps: int | None = None,
     save_steps: int | None = None,
     target_checkpoints: int | None = None,
@@ -115,6 +116,8 @@ def estimate_sft_schedule(
 
     Use the final reader row count and data-parallel replica count, not the
     number of images or the total number of devices in a sharded model.
+    The dataset node's train_max_samples caps rows (zero means all).
+    Only supply max_steps for a trainer that supports an explicit step limit.
     The trainer and its actual save manifest remain authoritative.
     """
     for name, value in (
@@ -131,6 +134,10 @@ def estimate_sft_schedule(
         or num_epochs <= 0
     ):
         raise ValueError("num_epochs must be finite and positive")
+    if type(train_max_samples) is not int or train_max_samples < 0:
+        raise ValueError("train_max_samples must be a nonnegative integer")
+    if train_max_samples:
+        train_rows = min(train_rows, train_max_samples)
     if max_steps is not None and type(max_steps) is not int:
         raise ValueError("max_steps must be an integer")
     if save_steps is not None and (type(save_steps) is not int or save_steps < 1):

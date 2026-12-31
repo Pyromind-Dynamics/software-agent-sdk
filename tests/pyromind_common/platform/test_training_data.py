@@ -183,6 +183,25 @@ def test_sft_schedule_counts_partial_updates_and_explicit_cadence():
     assert short["periodic_saves"] == short["checkpoints_if_final_saved"] == 3
 
 
+def test_short_sft_uses_the_connected_dataset_limit_without_a_step_override():
+    args = dict(
+        train_rows=2101,
+        batch_size=2,
+        grad_accum=8,
+        data_parallel=1,
+        num_epochs=1,
+        save_steps=2,
+    )
+    result = estimate_sft_schedule(**args, train_max_samples=32)
+    assert result["total_updates"] == 2
+    assert result["checkpoints_if_final_saved"] == result["periodic_saves"] == 1
+    assert estimate_sft_schedule(**args, train_max_samples=33)["total_updates"] == 3
+    for cap in (0, 3000):
+        assert estimate_sft_schedule(
+            **args, train_max_samples=cap
+        ) == estimate_sft_schedule(**args)
+
+
 def test_sft_schedule_distinguishes_replica_count_and_final_save():
     args = dict(
         train_rows=1050, batch_size=1, grad_accum=4, data_parallel=2, num_epochs=3
@@ -211,6 +230,9 @@ def test_sft_schedule_distinguishes_replica_count_and_final_save():
         ("save_steps", 0),
         ("target_checkpoints", -2),
         ("max_steps", 3.5),
+        ("train_max_samples", -1),
+        ("train_max_samples", True),
+        ("train_max_samples", 1.5),
     ],
 )
 def test_sft_schedule_rejects_invalid_inputs(key, value):

@@ -113,6 +113,8 @@ Model Config 的 model_path 仍必填，平台声明的默认值为空字符串�
 | PyroMindWandbConfigBuilderNode | wandb_api_key, wandb_project, wandb_name | `wandb_config` |
 | GRPOTrainingExtraConfigBuilderNode | max_steps, num_generations, max_prompt_length, max_completion_length, temperature, enable_chord, enable_hint | `grpo_extra_config` |
 
+短程 SFT 的 TrainingConfigBuilderNode 不提供 `max_steps`。对于未打包、数据充足且允许限样的训练，设置 `num_epochs=1`，把 `DatasetExtraConfigBuilderNode.train_max_samples` 设为目标更新步数乘有效批量，连接到 `DatasetConfigBuilderNode.dataset_extra_config`。0 表示全量。用 `estimate_sft_schedule` 传同一 `train_max_samples` 和 `max_steps=None` 复核，不改验证集。不要假设限样顺序或通过扫描 SDK 源码推断采样策略。需要固定样本时使用审核过的清单。GRPO 单独设置 `GRPOTrainingExtraConfigBuilderNode.max_steps`。
+
 `TrainingConfigBuilderNode.save_total_limit` 显式填写：未指定保留策略时使用 `300`，避免平台默认 `3`
 清理训后选模所需的 checkpoint。也可结合训练数据量、epoch、有效 batch 或明确的 `max_steps`
 估算总优化步数，按 `ceil(total_steps / save_steps) + 1` 预留保留数量。

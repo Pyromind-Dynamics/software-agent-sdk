@@ -67,7 +67,9 @@ schedule = estimate_sft_schedule(
 print(schedule)
 ```
 
-未指定的可选参数 max_steps、save_steps、target_checkpoints 传 None。正值 max_steps 覆盖轮数。优先保留已指定的 save_steps。没有指定间隔时，可按选模预算 target_checkpoints 估算均匀间隔。不要硬编码候选数量。periodic_saves 只计整间隔，checkpoints_if_final_saved 假设最后一步也保存，实际候选以训练清单为准。打包、丢尾批、采样器改变行数时使用真实读取器规则。
+未指定的可选参数 max_steps、save_steps、target_checkpoints 传 None。训练器明确支持时，正值 max_steps 覆盖轮数。优先保留已指定的 save_steps。没有指定间隔时，可按选模预算 target_checkpoints 估算均匀间隔。不要硬编码候选数量。periodic_saves 只计整间隔，checkpoints_if_final_saved 假设最后一步也保存，实际候选以训练清单为准。打包、丢尾批、采样器改变行数时使用真实读取器规则。
+
+短程 SFT 先核对 TrainingConfigBuilderNode。节点没有 max_steps 时，估算传 max_steps=None，不把 GRPO 的字段写进 SFT。普通未打包、数据充足且允许限样时，设 num_epochs=1，按目标步数乘有效批量设置 DatasetExtraConfigBuilderNode.train_max_samples，并将同一 train_max_samples 传给 estimate_sft_schedule。0 表示全量。限样不保证采样顺序或类别覆盖。数据按任务类型分块且需要覆盖特定类型时，在计划阶段先按稳定 ID 生成并绑定满足要求的固定训练子集，避免执行阶段临时更换输入。仅保存末步时 save_steps 取目标步数。检查真实步数和末步产物，不改变固定验证集。
 
 训练微批、验证 loss 批、答案生成批、独立推理并发分别核对。
 未暴露或未知的生成批大小如实标明；不承诺改训练 batch 就能加速生成。
