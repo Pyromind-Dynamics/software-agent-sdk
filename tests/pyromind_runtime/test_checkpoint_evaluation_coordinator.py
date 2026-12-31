@@ -1,4 +1,5 @@
 import json
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -407,3 +408,44 @@ def test_reopening_preflight_only_updates_the_invalidated_attempt(
     actual = submissions()[10]
     assert actual["ended_at"] - actual["started_at"] == 2
     assert submissions()[20] == sibling
+
+
+@pytest.mark.parametrize("case_kind", ["ready", "wrong_step", "missing_shard"])
+def test_full_checkpoint_overlaps_remote_reads_and_still_checks_all_files(
+    checkpoint_coordinator, case_kind
+):
+    case = checkpoint_coordinator
+    save_checkpoint(case, 2)
+    path = "/train-round/checkpoint-2"
+    del case.files[path + "/model.safetensors"]
+    case.files[path + "/model.safetensors.index.json"] = json.dumps(
+        {"weight_map": {"a": "first.safetensors", "b": "second.safetensors"}}
+    ).encode()
+    case.files[path + "/first.safetensors"] = b"a"
+    if case_kind != "missing_shard":
+        case.files[path + "/second.safetensors"] = b"b"
+    if case_kind == "wrong_step":
+        case.files[path + "/trainer_state.json"] = b'{"global_step":1}'
+    storage = case.storage
+    storage.parallel_evaluation_io = True
+    read, listing = storage.read.side_effect, storage.list.side_effect
+    together = Barrier(2, timeout=3)
+
+    def probe(name):
+        if name.endswith("/trainer_state.json"):
+            together.wait()
+        return read(name)
+
+    def files(directory):
+        assert directory == path
+        together.wait()
+        return listing(directory)
+
+    storage.read.side_effect, storage.list.side_effect = probe, files
+    invalid = refresh_watch(
+        case.ledger, case.watch, storage, producer=case.producer, steps={2}
+    )
+    assert not invalid
+    assert len(case.coordinator.rows()) == int(case_kind == "ready")
+    assert (path + "/checkpoint-ready.json" in case.files) == (case_kind == "ready")
+    storage.list.assert_called_once_with(path)

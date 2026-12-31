@@ -119,7 +119,12 @@ class AdapterReads:
 
 
 def complete_model(storage: EvaluationStorage, directory: str) -> bool:
-    files = storage.list(directory)
+    return _complete_model_files(storage, directory, storage.list(directory))
+
+
+def _complete_model_files(
+    storage: EvaluationStorage, directory: str, files: set[str]
+) -> bool:
     if "config.json" not in files:
         return False
     if {"model.safetensors", "pytorch_model.bin"} & files:
@@ -227,29 +232,28 @@ def _native_checkpoint(
     prepare_adapter: Callable[[str, int], str | None] | None,
     reads: AdapterReads | None = None,
 ) -> dict | None:
-    adapter_files = None
     if reads is not None:
-        saved = reads.step.result()
-        adapter_files = reads.files.result()
-    elif (
-        producer.kind == "lora"
-        and getattr(storage, "parallel_evaluation_io", False) is True
-    ):
+        if reads.step.result() != step:
+            return None
+        files = reads.files.result()
+    elif getattr(storage, "parallel_evaluation_io", False) is True:
+        # Overlap only the independent reads. Check shard indexes and publish
+        # evidence only after the trainer confirms this checkpoint's step.
         with ThreadPoolExecutor(max_workers=1) as pool:
             listing = pool.submit(storage.list, path)
-            saved = _saved_step(storage, path)
-            adapter_files = listing.result()
+            if _saved_step(storage, path) != step:
+                return None
+            files = listing.result()
     else:
-        saved = _saved_step(storage, path)
-    if saved != step:
-        return None
+        if _saved_step(storage, path) != step:
+            return None
+        files = storage.list(path)
     checkpoint = f"/workspace{path}"
     if producer.kind == "full":
-        if not complete_model(storage, path):
+        if not _complete_model_files(storage, path, files):
             return None
         model = checkpoint
     else:
-        files = storage.list(path) if adapter_files is None else adapter_files
         if (
             not prepare_adapter
             or "adapter_config.json" not in files
