@@ -1479,7 +1479,18 @@ async def test_unsubmitted_version_repair_is_durable_scoped_and_bounded(
 
 
 @pytest.mark.parametrize(
-    "change", ["none", "scope", "data", "rubric", "proof", "tamper", "drift"]
+    "change",
+    [
+        "none",
+        "scope",
+        "data",
+        "rubric",
+        "proof",
+        "tamper",
+        "drift",
+        "repaired",
+        "worker",
+    ],
 )
 async def test_selected_scorer_requires_matching_scope_protocol_and_fresh_probe(
     tmp_path, protocol, monkeypatch, change
@@ -1514,6 +1525,8 @@ async def test_selected_scorer_requires_matching_scope_protocol_and_fresh_probe(
     monkeypatch.setattr(preflight, "probe_scorer", sandbox)
 
     async def generate(evidence, validate):
+        if change == "repaired" and runner.await_count == 1:
+            return await validate("submit_checkpoint", {"script_content": "def bad():"})
         return await validate("submit_checkpoint", {"script_content": TASK})
 
     runner = AsyncMock(side_effect=generate)
@@ -1538,9 +1551,10 @@ async def test_selected_scorer_requires_matching_scope_protocol_and_fresh_probe(
         watch["config"]["rubric"] = "new"
     elif change == "proof":
         report["verified_sample_ids_sha256"] = "3" * 64
-    elif change == "tamper":
+    elif change in ("tamper", "worker"):
+        field = "script" if change == "worker" else "adapter"
         file = tmp_path / (preflight.preflight_key(prior, 1) + ".json")
-        file.write_text(json.dumps({**first, "adapter": TASK + "\n# changed"}))
+        file.write_text(json.dumps({**first, field: first[field] + "\n# changed"}))
     elif change == "drift":
         sandbox.return_value = {**proof, "references_sha256": "4" * 64}
     second = await preflight.prepare_checkpoint(tmp_path, watch, *deps, ledger=ledger)
@@ -1549,13 +1563,15 @@ async def test_selected_scorer_requires_matching_scope_protocol_and_fresh_probe(
         assert second["phase"] == "failed"
         assert second["reason"] == "scoring_protocol_changed"
         assert runner.await_count == 1
-    elif change == "none":
+    elif change in ("none", "repaired"):
+        assert first["validation_failures"] == int(change == "repaired")
+        assert second["validation_failures"] == 0
         assert (
             second["selected_script_sha256"]
             == first["script_sha256"]
             == second["script_sha256"]
         )
-        assert runner.await_count == 1
+        assert runner.await_count == (2 if change == "repaired" else 1)
     else:
         assert "selected_script_sha256" not in second
         assert runner.await_count == 2

@@ -301,20 +301,21 @@ def selected_scorer(
                 and report.get("verified_sample_ids_sha256")
                 == binding["expected_sample_ids_sha256"]
             ):
-                # Only initial, unrepaired probes are eligible. The generated
-                # worker must still compile to the published script byte-for-byte.
+                # Eligibility follows the exact worker selected by a completed run.
+                # Earlier rejected CPU drafts are neither evidence nor candidates.
                 saved = read_preflight(root, prior, 1)
                 checksum = report.get("script_sha256")
                 source = saved.get("adapter")
                 if (
                     saved.get("phase") != "preflight_ready"
-                    or saved.get("validation_failures")
                     or not isinstance(source, str)
                     or not checksum
                     or saved.get("script_sha256") != checksum
                 ):
                     return None
-                previous = saved["binding"]
+                previous = saved.get("binding")
+                if not isinstance(previous, dict):
+                    return None
                 if {
                     k: v
                     for k, v in previous.items()
@@ -325,7 +326,7 @@ def selected_scorer(
                     compiled = standard_checkpoint_script(previous, source)
                 except InvalidEvaluationScript:
                     return None
-                if digest(compiled) != checksum:
+                if compiled != saved.get("script") or digest(compiled) != checksum:
                     return None
                 candidates[checksum] = source
     if len(candidates) != 1:

@@ -645,6 +645,8 @@ test("train analysis separates observed, preparing and ready checkpoints before 
 test("preflight separates malformed predictions from transport failures without changing the rubric", async t => {
   const { config } = await fixture(t, (_body, response) => text(response, ""));
   const { instruction } = await stageModel({ model: config.model, role: "checkpoint_preflight" });
+  assert.match(instruction, /run_scorer inside score_predictions.*small probe/);
+  assert.match(instruction, /field names read by each loader separately/);
   assert.match(instruction, /format_error_count.+once per sample/);
   assert.match(instruction, /transport failures separately/);
   assert.match(instruction, /echomind_score_xyxy\(cases, classes, iou_threshold=threshold\)/);
