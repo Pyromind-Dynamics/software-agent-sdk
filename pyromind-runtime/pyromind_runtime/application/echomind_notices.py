@@ -205,48 +205,79 @@ def _checkpoint_selection(
             or body.get("error")
         ):
             return None
-        facts: dict = {"selected_step": step, "model_path": model}
-        reports = body.get("reports")
-        if not isinstance(reports, list):
-            return facts
-        winners = [
-            item
-            for item in reports
-            if isinstance(item, dict) and item.get("step") == step
-        ]
-        if (
-            len(winners) != 1
-            or winners[0].get("status") != "completed"
-            or winners[0].get("model_path") != model
-        ):
-            return None
-        winner = winners[0]
-        identity = winner.get("verified_execution")
-        if (
-            not isinstance(identity, dict)
-            or identity.get("step") != step
-            or identity.get("model_path") != model
-        ):
-            return facts
-        metrics = winner.get("metrics")
-        order = body.get("ranking_order")
-        if isinstance(metrics, dict) and isinstance(order, list):
-            facts["metrics"] = {
-                key: value
-                for key in [*order[:3], "num_samples"]
-                if isinstance(key, str)
-                and len(key) <= 64
-                and (
-                    type(value := metrics.get(key)) is int
-                    or (isinstance(value, float) and math.isfinite(value))
-                )
-            }
-        if replay := init_replay_comparison(body.get("baseline"), winner, order):
-            facts["init_replay"] = replay
-        if type(identity.get("run_id")) is int:
-            facts["run_id"] = identity["run_id"]
-        return facts
+        return _selection_facts(body, step, model)
     return None
+
+
+def checkpoint_comparison_metrics(body: dict) -> dict:
+    """Keep the verified Init comparison available after report handoff."""
+    result = {
+        key: body[key]
+        for key in ("selected_step", "selected_checkpoint", "selected_model")
+        if key in body
+    }
+    step = result.get("selected_step")
+    model = result.get("selected_model")
+    if (
+        type(step) is int
+        and step > 0
+        and isinstance(model, str)
+        and model
+        and not body.get("failed_steps")
+        and not body.get("error")
+    ):
+        facts = _selection_facts(body, step, model)
+        if (
+            facts
+            and "init_replay" in facts
+            and type(facts.get("run_id")) is int
+            and facts["run_id"] > 0
+        ):
+            result["init_replay"] = facts["init_replay"]
+            result["run_id"] = facts["run_id"]
+    return result
+
+
+def _selection_facts(body: dict, step: int, model: str) -> dict | None:
+    facts: dict = {"selected_step": step, "model_path": model}
+    reports = body.get("reports")
+    if not isinstance(reports, list):
+        return facts
+    winners = [
+        item for item in reports if isinstance(item, dict) and item.get("step") == step
+    ]
+    if (
+        len(winners) != 1
+        or winners[0].get("status") != "completed"
+        or winners[0].get("model_path") != model
+    ):
+        return None
+    winner = winners[0]
+    identity = winner.get("verified_execution")
+    if (
+        not isinstance(identity, dict)
+        or identity.get("step") != step
+        or identity.get("model_path") != model
+    ):
+        return facts
+    metrics = winner.get("metrics")
+    order = body.get("ranking_order")
+    if isinstance(metrics, dict) and isinstance(order, list):
+        facts["metrics"] = {
+            key: value
+            for key in [*order[:3], "num_samples"]
+            if isinstance(key, str)
+            and len(key) <= 64
+            and (
+                type(value := metrics.get(key)) is int
+                or (isinstance(value, float) and math.isfinite(value))
+            )
+        }
+    if replay := init_replay_comparison(body.get("baseline"), winner, order):
+        facts["init_replay"] = replay
+    if type(identity.get("run_id")) is int:
+        facts["run_id"] = identity["run_id"]
+    return facts
 
 
 def report_handoff_instruction(
@@ -632,7 +663,11 @@ def ready_plan_continuation(
             "The active experiment has completed. Review the evidence against "
             "the user's objective and earlier hypotheses. Check original results "
             "where needed. Reuse verified metrics and the Init comparison from "
-            "the reports. Workflow timings include scheduling, execution and "
+            "the reports. checkpoint_comparison.init_replay, when present, "
+            "already verifies the scorer, dataset and sample IDs for both "
+            "values. Use the registered comparison directly. Do not rescore "
+            "or rehash files solely to confirm it. Workflow timings include "
+            "scheduling, execution and "
             "detection. Never add overlapping evaluation time or call these GPU "
             "durations. Report metrics, checks and findings can be absent. "
             "Inspect keys before reading optional fields. Do not infer generation "

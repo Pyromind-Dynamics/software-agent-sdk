@@ -345,7 +345,26 @@ async def test_handoff_only_includes_current_registered_selection(dashboard_hand
         "metrics": [{"label": "micro_f1", "value": 0.0}],
         "predictions_path": "private",
     }
+    from pyromind_runtime.application.echomind_notices import (
+        checkpoint_comparison_metrics,
+    )
+
     comparison = {**body, "reports": [{**winner, **proof}], "baseline": replay}
+    projected = checkpoint_comparison_metrics(comparison)
+    assert projected == {
+        **selection,
+        "run_id": 817,
+        "init_replay": evidence(raw=comparison)["init_replay"],
+    }
+    for changed in (
+        {"failed_steps": [1]},
+        {"error": "invalid_response"},
+        {"reports": [winner, winner]},
+        {"selected_model": "other"},
+    ):
+        assert "init_replay" not in checkpoint_comparison_metrics(
+            {**comparison, **changed}
+        )
     assert evidence(raw=comparison)["init_replay"] == {
         "init_value": 0.0,
         "selected_value": 0.74386,
@@ -366,6 +385,7 @@ async def test_handoff_only_includes_current_registered_selection(dashboard_hand
     ):
         degraded = {**comparison, "baseline": {**replay, **patch}}
         assert "init_replay" not in evidence(raw=degraded)
+        assert "init_replay" not in checkpoint_comparison_metrics(degraded)
     assert evidence(raw={**body, "selected_step": 330}) is None
     assert evidence(raw={**body, "selected_model": "/workspace/other"}) is None
     assert evidence(raw={**body, "reports": [winner, winner]}) is None

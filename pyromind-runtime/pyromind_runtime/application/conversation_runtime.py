@@ -99,6 +99,7 @@ from pyromind_runtime.application.echomind_chat import EchoMindChat
 from pyromind_runtime.application.echomind_notices import (
     DEFERRED_PLAN_PREFIX,
     REPORT_HANDOFF_PREFIX,
+    checkpoint_comparison_metrics,
     checkpoint_quality_notice,
     evaluation_submissions,
     evaluation_timing_notice,
@@ -14872,15 +14873,9 @@ class ConversationRuntime:
                     "delivery_outputs": outputs,
                     "metrics": {
                         **(run.metrics or {}),
-                        "checkpoint_comparison": {
-                            key: comparison[key]
-                            for key in (
-                                "selected_step",
-                                "selected_checkpoint",
-                                "selected_model",
-                            )
-                            if key in comparison
-                        },
+                        "checkpoint_comparison": checkpoint_comparison_metrics(
+                            comparison
+                        ),
                     },
                 }
             )
@@ -16421,15 +16416,9 @@ class ConversationRuntime:
                     "report_state": "ready" if path else "not_started",
                     "report_uri": f"/workspace{path}" if path else None,
                     "metrics": {
-                        "checkpoint_comparison": {
-                            k: comparison[k]
-                            for k in (
-                                "selected_step",
-                                "selected_checkpoint",
-                                "selected_model",
-                            )
-                            if k in comparison
-                        }
+                        "checkpoint_comparison": checkpoint_comparison_metrics(
+                            comparison
+                        )
                     },
                     "waiting_reason": None if path else comparison.get("error"),
                 }
