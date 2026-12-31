@@ -8,6 +8,14 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 from pydantic import SecretStr
 from pyromind_sdk.client.base import PyroMindAPIError
+from pyromind_sdk.token import TokenError
+from requests.exceptions import (
+    ConnectionError as RequestConnectionError,
+    ConnectTimeout,
+    MissingSchema,
+    ReadTimeout,
+)
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from harness_adapter.pi_adapter import agent_sandbox, sandbox_lifecycle
 from harness_adapter.pi_adapter.actor_replay import RecordedActorReplayReader
@@ -368,6 +376,104 @@ async def test_failed_start_and_transient_lookup_do_not_create_duplicates(platfo
     client.connect.assert_not_awaited()
 
 
+def _transport_error(cause):
+    # The SDK wraps requests exceptions without an explicit "raise ... from".
+    error = PyroMindAPIError("POST /sandboxes failed: " + str(cause))
+    error.__context__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TokenError("token exchange failed"),
+        _transport_error(MissingSchema("Invalid URL: no scheme supplied")),
+        _transport_error(ConnectTimeout("offline")),
+        _transport_error(
+            RequestConnectionError(
+                MaxRetryError(
+                    Mock(), "/sandboxes", NewConnectionError(Mock(), "refused")
+                )
+            )
+        ),
+    ],
+)
+async def test_unsent_prewarm_retries_immediately_on_first_tool(
+    platform, error, caplog
+):
+    manager, _, client, session = platform
+    context, files = session()
+    create = client.create.side_effect
+    client.create.side_effect = error
+    manager.prewarm(context, files)
+    await manager._prewarms[context.conversation_id]
+    assert files.load_sandbox() is None
+    assert str(error) in caplog.text
+
+    client.create.side_effect = create
+    assert (await manager.ensure(context, files))["sandbox_id"]
+    client.find_by_name.assert_not_called()
+    assert client.create.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _transport_error(ReadTimeout("response timed out")),
+        PyroMindAPIError("upstream unavailable", status_code=503),
+    ],
+)
+async def test_uncertain_prewarm_reports_original_create_error(platform, error):
+    manager, factory, client, session = platform
+    context, files = session()
+    create = client.create.side_effect
+    client.create.side_effect = error
+    manager.prewarm(context, files)
+    await manager._prewarms[context.conversation_id]
+
+    worker = AgentSandboxExecutionManager(client_factory=factory)
+    client.find_by_name.return_value = None
+    with pytest.raises(AgentSandboxUnavailable, match="unconfirmed") as failed:
+        await worker.ensure(context, files)
+    assert "stage=create" in str(failed.value)
+    assert str(error) in str(failed.value)
+    assert ("ReadTimeout" if error.status_code is None else "503") in str(failed.value)
+    client.find_by_name.return_value = create(files.load_sandbox()["name"])
+    await worker.ensure(context, files)
+    client.create.assert_called_once()
+    assert "create_error" not in files.load_sandbox()
+
+
+async def test_create_error_redacts_secrets_and_keeps_trace(platform, caplog):
+    manager, _, client, session = platform
+    context, files = session()
+    client.create.side_effect = PyroMindAPIError(
+        "busy login-secret Cookie: session=private",
+        status_code=502,
+        headers={"x-trace-id": "trace-123"},
+    )
+    with pytest.raises(AgentSandboxUnavailable, match="busy") as failed:
+        await manager.ensure(context, files)
+    assert "trace-123" in str(failed.value)
+    output = str(failed.value) + caplog.text + files.sandbox_path.read_text()
+    assert "login-secret" not in output and "private" not in output
+
+
+async def test_unsent_replacement_restores_previous_binding(platform):
+    manager, _, client, session = platform
+    context, files = session()
+    original = await manager.ensure(context, files)
+    record = files.load_sandbox()
+    client.create.side_effect = TokenError("exchange rejected")
+    with pytest.raises(AgentSandboxUnavailable, match="exchange rejected"):
+        await manager.ensure(
+            context, files, replace=True, replace_id=original["sandbox_id"]
+        )
+    assert files.load_sandbox() == record
+    assert await manager.ensure(context, files) == original
+    client.delete.assert_not_called()
+
+
 async def test_unconfirmed_create_recovers_only_by_recorded_name(platform):
     manager, _, client, session = platform
     context, files = session()
@@ -541,6 +647,24 @@ async def test_expired_creation_retries_same_name_once_after_three_misses(
     client.create.assert_called_once()
     assert client.create.call_args.kwargs["name"] == original.name
     assert files.load_sandbox()["sandbox_id"] == first["sandbox_id"]
+
+
+async def test_unsent_retry_keeps_original_name_without_restarting_grace(
+    platform, legacy_binding
+):
+    manager, _, client, _ = platform
+    context, files, original = legacy_binding
+    create = client.create.side_effect
+    client.find_by_name.return_value = None
+    client.create.side_effect = _transport_error(ConnectTimeout("offline"))
+    with pytest.raises(AgentSandboxUnavailable, match="ConnectTimeout"):
+        await manager.ensure(context, files)
+    client.create.side_effect = create
+    await manager.ensure(context, files)
+    assert [c.kwargs["name"] for c in client.create.call_args_list] == [
+        original.name
+    ] * 2
+    assert client.find_by_name.call_args_list == [call(original.name)] * 6
 
 
 async def test_expired_creation_never_retries_post_after_lookup_error(
