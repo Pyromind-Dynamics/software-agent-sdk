@@ -18,6 +18,7 @@ from pyromind_sdk.token import TokenError
 from requests.exceptions import ReadTimeout
 
 import harness_adapter.pi_adapter.business_tool_host as host_module
+from harness_adapter.pi_adapter import checkpoint_preflight
 from harness_adapter.pi_adapter.actor_workspace import (
     ActorStartupUnconfirmed,
     ActorTransport,
@@ -3786,8 +3787,9 @@ async def test_inspect_offers_retry_only_for_unsubmitted_preflight_mismatch(
 
 
 @pytest.mark.parametrize("legacy", [True, False])
-async def test_preflight_mismatch_retry_denied_if_receipt_survives(
-    eval_session, watched_checkpoint, monkeypatch, legacy
+@pytest.mark.parametrize("category", ["script_binding", "script_preflight"])
+async def test_preflight_retry_denied_if_receipt_survives(
+    eval_session, watched_checkpoint, monkeypatch, legacy, category
 ):
     from pyromind_common.platform.evaluation_jobs import (
         PREFLIGHT_VERSION_MISMATCH,
@@ -3802,8 +3804,11 @@ async def test_preflight_mismatch_retry_denied_if_receipt_survives(
         attempt,
         {
             "phase": "failed",
-            "failure_category": "script_binding",
-            "error": PREFLIGHT_VERSION_MISMATCH,
+            "failure_category": category,
+            "reason": "script_validation_failed",
+            "error": PREFLIGHT_VERSION_MISMATCH
+            if category == "script_binding"
+            else "bad scorer",
         },
     )
     [row] = ledger.attempts(*scope)
@@ -5056,16 +5061,20 @@ async def test_duplicate_submit_preserves_authoritative_run(attempt_receipts):
     legacy.submit.assert_not_called()
 
 
+@pytest.mark.parametrize("category", ["script_binding", "script_preflight"])
 async def test_explicit_retry_of_unsubmitted_scorer_still_preflights(
-    attempt_receipts, monkeypatch
+    attempt_receipts, monkeypatch, category
 ):
     from pyromind_common.platform.evaluation_jobs import PREFLIGHT_VERSION_MISMATCH
 
     adapter, session, ledger, scope, attempt, primary, _ = attempt_receipts
     proof = {
         "phase": "failed",
-        "failure_category": "script_binding",
-        "error": PREFLIGHT_VERSION_MISMATCH,
+        "failure_category": category,
+        "reason": "script_validation_failed",
+        "error": PREFLIGHT_VERSION_MISMATCH
+        if category == "script_binding"
+        else "bad scorer",
     }
     ledger.record(attempt, proof)
     monkeypatch.setattr(
@@ -5088,6 +5097,57 @@ async def test_explicit_retry_of_unsubmitted_scorer_still_preflights(
     assert preflight.await_args is not None
     assert preflight.await_args.kwargs["allow_worker_reuse"] is True
     primary.submit.assert_not_called()
+
+
+async def test_inspect_recovers_masked_cli_error_without_mutating_attempt(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, exchange = eval_session
+    watch, _, attempt = watched_checkpoint
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    proof = {
+        "phase": "failed",
+        "failure_category": "script_preflight",
+        "reason": "script_validation_failed",
+        "error": "No complete adapter returned. Implement both required functions.",
+    }
+    ledger.record(attempt, proof)
+    root = (
+        adapter._conversation_root / ".platform-eval" / session.session_id / "preflight"
+    )
+    root.mkdir(parents=True)
+    key = checkpoint_preflight.preflight_key(watch, 1)
+    _, criteria = await adapter._checkpoint_watch_with_criteria(session, watch)
+    context = checkpoint_preflight.digest(json.dumps([key, criteria], sort_keys=True))
+    draft = "private_example = 1"
+    failure = checkpoint_preflight.validation_failure(
+        draft, checkpoint_preflight.LEGACY_CLI_ERROR, context, {}
+    )
+    (root / f"{key}.json").write_text(
+        json.dumps(
+            {
+                **proof,
+                "context": context,
+                "rejected_adapter": draft,
+                "failures": {failure["failure_fingerprint"]: failure["error"]},
+            }
+        )
+    )
+    result = await adapter._runner_request(
+        session,
+        "tool.execute",
+        {"tool_name": "eval_inspect", "arguments": {"attempt_id": attempt}},
+    )
+    data = result["details"]["data"]
+    assert data["validation_issue"] == "scorer_cli_arguments"
+    assert draft not in str(result)
+    assert data["retry_request"] == {"operation": "retry", "attempt_id": attempt}
+    direct = await adapter._checkpoint_eval(
+        session, {"operation": "inspect", "attempt_id": attempt}
+    )
+    assert direct["error"] == checkpoint_preflight.LEGACY_CLI_ERROR
+    assert ledger.terminal_receipt(attempt)["error"] == proof["error"]
+    exchange.assert_not_awaited()
 
 
 @pytest.mark.parametrize("status", ["succeeded", "failed", "terminated", "stopped"])

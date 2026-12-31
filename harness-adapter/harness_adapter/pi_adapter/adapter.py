@@ -71,9 +71,11 @@ from harness_adapter.pi_adapter.checkpoint_observations import (
     record_submission_result,
 )
 from harness_adapter.pi_adapter.checkpoint_preflight import (
+    LEGACY_CLI_ERROR,
     Submit,
     preflight_key,
     prepare_checkpoint,
+    rejected_cli_adapter,
     reopen_unsubmitted_preflight,
     score_init_predictions,
     validation_failure,
@@ -3402,11 +3404,18 @@ class PiAdapter:
                 session.session_id, None if failed else session.context
             )
 
-    def _unsubmitted_version_retry(
+    def _can_retry_checkpoint(
         self, session: _PiSession, row: dict, project: str, route: str
     ) -> bool:
-        """Require the original failed binding and absence of both receipt keys."""
-        return can_repair_evaluation(row) and self._local_submission_absent(
+        if row["kind"] != "checkpoint" or not can_repair_evaluation(row):
+            return False
+        receipt = row["receipt"]
+        if receipt.get("failure_category") not in {
+            "script_binding",
+            "script_preflight",
+        }:
+            return True
+        return not has_submission_evidence(receipt) and self._local_submission_absent(
             session, row, project, route, require_missing=True
         )
 
@@ -4241,14 +4250,7 @@ class PiAdapter:
                         "and cluster"
                     )
                 [saved] = matches
-            repairable = saved["kind"] == "checkpoint" and can_repair_evaluation(saved)
-            if (
-                repairable
-                and saved["receipt"].get("failure_category") == "script_binding"
-            ):
-                repairable = self._unsubmitted_version_retry(
-                    session, saved, project, route
-                )
+            repairable = self._can_retry_checkpoint(session, saved, project, route)
             superseded = repairable and self._superseded_attempt(saved, rows)
             if request.operation == "retry":
                 if not repairable:
@@ -4288,7 +4290,9 @@ class PiAdapter:
                 or not saved["config"]
                 or not saved["receipt"].get("run_id")
             ):
-                receipt = saved["receipt"] or {"phase": "waiting_submission"}
+                receipt = await self._inspected_checkpoint_receipt(
+                    session, self._checkpoint_store, saved, project, route
+                ) or {"phase": "waiting_submission"}
                 if saved["kind"] == "checkpoint" and saved["config"].get(
                     "frozen_reward"
                 ):
@@ -4470,15 +4474,20 @@ class PiAdapter:
                         )
                     if recorded.get("script_sha256") or repair_from is not None:
                         continue
-                    binding_failure = (
+                    preflight_failure = (
                         earlier["receipt"].get("failure_category") == "script_binding"
                         and earlier["receipt"].get("error")
                         == PREFLIGHT_VERSION_MISMATCH
+                    ) or (
+                        earlier["receipt"].get("failure_category") == "script_preflight"
+                        and earlier["receipt"].get("reason")
+                        == "script_validation_failed"
+                        and not request.frozen_reward
                     )
                     if (
-                        binding_failure
+                        preflight_failure
                         and not recorded
-                        and not self._unsubmitted_version_retry(
+                        and not self._can_retry_checkpoint(
                             session, earlier, project, route
                         )
                     ):
@@ -4502,7 +4511,7 @@ class PiAdapter:
                         )
                     ):
                         repair_from = earlier["receipt"]
-                        allow_worker_reuse = binding_failure and not recorded
+                        allow_worker_reuse = preflight_failure and not recorded
 
             failed_script_sha256 = (
                 str(repair_from.get("script_sha256") or "")
@@ -4866,10 +4875,15 @@ class PiAdapter:
                             "error",
                             "failure_category",
                             "validation_failures",
+                            "generation_stops",
                             "repair_round",
                         )
                         if k in candidate
                     }
+                    if isinstance(error := pending.get("error"), str):
+                        pending["error"] = redact_failure_text(
+                            session.sdk_secrets.mask_secrets_in_output(error)
+                        )
                     pending["attempt_id"] = attempt_id
                     ledger.record(attempt_id, pending)
                     return pending
@@ -7635,6 +7649,56 @@ class PiAdapter:
                 retryable=True,
             )
 
+    async def _inspected_checkpoint_receipt(
+        self,
+        session: _PiSession,
+        ledger: CheckpointEvaluationStore,
+        saved: dict,
+        project: str,
+        route: str,
+    ) -> dict:
+        receipt = saved["receipt"]
+        error = receipt.get("error")
+        if (
+            saved["kind"] != "checkpoint"
+            or saved["status"] != "failed"
+            or receipt.get("failure_category") != "script_preflight"
+            or not isinstance(error, str)
+            or not error.startswith("No complete adapter returned.")
+        ):
+            return receipt
+        # Old STOP receipts lost the actual error. Inspect the matching draft
+        # without rewriting history or exposing the scoring code.
+        watches = await asyncio.to_thread(
+            ledger.watches,
+            session.context.user_id,
+            route,
+            conversation=session.session_id,
+        )
+        for watch in watches:
+            if (
+                watch["project"] != project
+                or watch["training_run"] != saved["training_run"]
+                or watch["config"]["node_id"] != saved["node"]
+                or not watch["config"].get("managed")
+                or watch["config"].get("frozen_reward")
+            ):
+                continue
+            _, criteria = await self._checkpoint_watch_with_criteria(session, watch)
+            if criteria and await asyncio.to_thread(
+                rejected_cli_adapter,
+                self._conversation_root
+                / ".platform-eval"
+                / session.session_id
+                / "preflight",
+                watch,
+                criteria,
+                saved["attempt"],
+                error,
+            ):
+                return {**receipt, "error": LEGACY_CLI_ERROR}
+        return receipt
+
     async def _eval_receipt(
         self, session: _PiSession, request: CheckpointEvalInspection
     ) -> JsonObject:
@@ -7650,7 +7714,9 @@ class PiAdapter:
             ledger.attempts, session.context.user_id, session.session_id, project, route
         )
         saved = self._find_attempt(rows, request)
-        receipt = saved["receipt"]
+        receipt = await self._inspected_checkpoint_receipt(
+            session, ledger, saved, project, route
+        )
         data = {
             k: receipt[k]
             for k in (
@@ -7667,7 +7733,7 @@ class PiAdapter:
         data.update(
             attempt_id=saved["id"], step=saved["step"], attempt=saved["attempt"]
         )
-        data.update(focused_reads.failure_summary(saved))
+        data.update(focused_reads.failure_summary({**saved, "receipt": receipt}))
         data.update(focused_reads.score_summary(saved))
         if (
             saved["kind"] == "checkpoint"
@@ -7704,14 +7770,9 @@ class PiAdapter:
                         "training_run": saved["training_run"],
                         "step": saved["step"],
                     }
-            elif (
-                can_repair_evaluation(saved)
-                and not self._superseded_attempt(saved, rows)
-                and (
-                    receipt.get("failure_category") != "script_binding"
-                    or self._unsubmitted_version_retry(session, saved, project, route)
-                )
-            ):
+            elif self._can_retry_checkpoint(
+                session, saved, project, route
+            ) and not self._superseded_attempt(saved, rows):
                 data["retry_request"] = {
                     "operation": "retry",
                     "attempt_id": saved["id"],

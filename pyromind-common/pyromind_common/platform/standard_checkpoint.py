@@ -374,13 +374,15 @@ def host_scorer(path, targets, predictions, args, binding, mount):
         raise ValueError(
             "Scoring program missing or different from the approved program"
         )
-    if (
-        not isinstance(args, (tuple, list))
-        or args.count("targets") != 1
-        or args.count("predictions") != 1
-    ):
+    if not isinstance(args, (tuple, list)):
+        raise ValueError("Expected a list or tuple of scorer CLI arguments")
+    joined = "--manifest targets --gold targets --predictions predictions"
+    target_count = args.count("targets")
+    prediction_count = args.count("predictions")
+    if (target_count, prediction_count) != (1, 1) and list(args) != joined.split():
         raise ValueError(
-            "Specify targets and predictions exactly once in CLI arguments"
+            f"Expected one targets and one predictions argument or {joined}, "
+            f"got targets={target_count}, predictions={prediction_count}"
         )
     with tempfile.TemporaryDirectory(prefix="gt-") as directory:
         root = Path(directory)

@@ -9474,7 +9474,7 @@ class ConversationRuntime:
                                 }
                             )
                         captured = await self._capture_sdk_train_outputs(
-                            active, store, project, task, run, source, row
+                            active, store, project, task, run, source, row, artifacts
                         )
                         if captured is None:
                             continue
@@ -9809,6 +9809,7 @@ class ConversationRuntime:
         run: ExperimentExecutionView,
         source: ExperimentExecutionView,
         row: dict,
+        artifacts: tuple[ArtifactVersion, ...],
     ) -> ExperimentExecutionView | None:
         reader = self._accepted_node_output_reader
         storage_factory = self._observation_storage_factory
@@ -9826,7 +9827,16 @@ class ConversationRuntime:
         recorded = recorded if isinstance(recorded, dict) else {}
         bound = {**run.execution_outputs, **run.delivery_outputs}
         outputs = {name: bound[name] for name in model_names if name in bound}
-        if len(outputs) != len(model_names):
+        config_versions: tuple[ArtifactVersion, ...] = ()
+        if any(
+            o.name == "training_config" and o.kind == "config" for o in task.outputs
+        ):
+            if "training_config" in bound:
+                outputs["training_config"] = bound["training_config"]
+            else:
+                recorded = {k: v for k, v in recorded.items() if k != "training_config"}
+                config_versions = artifacts
+        if not model_names.issubset(outputs) or config_versions:
             manual_paths = all(
                 isinstance(path := recorded.get(name), str)
                 and path.startswith("/workspace/")
@@ -9839,7 +9849,13 @@ class ConversationRuntime:
             reason = "等待登记本轮训练模型。"
             try:
                 resolved = await verified_sdk_train_outputs(
-                    store, project, source, context, storage_factory, reader
+                    store,
+                    project,
+                    source,
+                    context,
+                    storage_factory,
+                    reader,
+                    config_versions=config_versions,
                 )
                 if (
                     resolved is None
@@ -9863,7 +9879,7 @@ class ConversationRuntime:
                     if key not in model_names
                 }
                 return run.model_copy(update={"waiting_reason": reason})
-            outputs = resolved
+            outputs.update(resolved)
         row["business_status"] = "completed"
         row["verified_outputs"] = {**recorded, **outputs}
         return run.model_copy(
@@ -9872,6 +9888,16 @@ class ConversationRuntime:
                 "execution_outputs": {**run.execution_outputs, **outputs},
                 "waiting_reason": None,
             }
+        )
+
+    @staticmethod
+    def _missing_train_config(run: ExperimentExecutionView) -> bool:
+        return (
+            (run.stage_snapshot or {}).get("kind") == "train"
+            and run.report_state == "registration_failed"
+            and run.delivery_error == "missing_output"
+            and run.delivery_error_field == "verified_outputs.training_config"
+            and "training_config" not in run.execution_outputs
         )
 
     def _record_unrecoverable_delivery(
@@ -10017,6 +10043,12 @@ class ConversationRuntime:
                 )
             run = run.model_copy(update=update)
             retry = retry or bool(previous and previous.report_evidence_key != key)
+        if (
+            previous
+            and self._missing_train_config(previous)
+            and "training_config" in run.execution_outputs
+        ):
+            retry = True
         if delegate and previous and previous.run_id == run.run_id:
             previous = previous.model_copy(
                 update={"execution_outputs": run.execution_outputs, "state": run.state}
@@ -16698,8 +16730,16 @@ class ConversationRuntime:
                     and self._accepted_node_output_reader is not None
                 )
                 or (
+                    self._missing_train_config(run)
+                    and self._accepted_node_output_reader is not None
+                    and (context.cookie or context.authorization)
+                )
+                or (
                     run.execution_outputs
-                    and run.report_required
+                    and (
+                        run.report_required
+                        or "training_config" in run.execution_outputs
+                    )
                     and (
                         run.report_state in {"not_started", "registering"}
                         or run.delivery_error == "credentials_required"

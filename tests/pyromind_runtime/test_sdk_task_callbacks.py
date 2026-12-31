@@ -44,6 +44,10 @@ from pyromind_runtime.domain.task_correlation import (
     TaskCorrelation,
     WorkflowCallbackReceipt,
 )
+from pyromind_runtime.domain.workflow_execution import WorkflowExecutionRequest
+from pyromind_runtime.infrastructure.file_artifact_snapshots import (
+    FileArtifactSnapshots,
+)
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
 from pyromind_runtime.ports.storage import EvaluationStorage
@@ -53,6 +57,7 @@ from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
 )
+from .test_train_retry_delivery import train_graph
 from .test_version_integration import version_runtime as version_runtime
 from .test_workflow_execution import _runtime
 
@@ -1088,6 +1093,169 @@ async def test_recover_train_report_after_outputs_persisted(
     await runtime._recover_saved_project_step(store, snapshot, context)
     await runtime._recover_saved_project_step(store, snapshot, context)
     recheck.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "case", ["fresh", "recover", "no_versions", "other_task", "changed"]
+)
+async def test_train_delivery_uses_only_the_accepted_config(
+    sdk_project_runtime, version_runtime, monkeypatch, case
+):
+    runtime, context, original = sdk_project_runtime
+    context = replace(context, cookie="session=owner", x_cluster=original.cluster)
+    project = ProjectView.model_validate(
+        {
+            **original.model_dump(),
+            "plan": {
+                "stages": [{"id": "train", "kind": "train", "name": "Train"}],
+                "tasks": [
+                    {
+                        "id": "sft",
+                        "stage_id": "train",
+                        "name": "SFT",
+                        "outputs": [
+                            {"name": "final_model", "kind": "model"},
+                            {"name": "training_config", "kind": "config"},
+                        ],
+                    }
+                ],
+            },
+        }
+    )
+    scope = project.conversation_id
+    active = runtime._active[scope]
+    active.context = context
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    versions = version_runtime[0].versions
+    runtime.versions = versions
+    snapshots = versions.snapshots
+    assert isinstance(snapshots, FileArtifactSnapshots)
+    owner = versions.project(scope, context)
+    graph = train_graph("/workspace/run", "/workspace/rows")
+    graph["nodes"].pop()
+    graph["edges"].pop()
+    config = versions.save_run_config(
+        owner,
+        "sdk:99" if case == "other_task" else "sdk:21",
+        "workflow",
+        graph,
+        context,
+    )
+    if case == "no_versions":
+        monkeypatch.setattr(runtime, "_artifact_versions", lambda *_: ())
+    elif case == "changed":
+        snapshots.path(config.manifest.storage_ref, context).write_text("{}")
+    model = "/workspace/run/adapter/final_model"
+    directory = snapshots.path("/run/adapter/final_model", context)
+    directory.mkdir(parents=True)
+    (directory / "adapter_config.json").write_text(
+        '{"base_model_name_or_path":"/workspace/base"}'
+    )
+    (directory / "adapter_model.safetensors").write_bytes(b"weights")
+    storage = Mock(spec=EvaluationStorage)
+    storage.list.side_effect = lambda p: {
+        f.name for f in snapshots.path(p, context).iterdir()
+    }
+    storage.read.side_effect = lambda p: snapshots.path(p, context).read_bytes()
+    runtime._observation_storage_factory = lambda _: storage
+    reader = AsyncMock(return_value=model)
+    runtime._accepted_node_output_reader = reader
+    store = runtime._store(scope)
+    plan = runtime.conversation_root / scope / PLAN_PATH
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    row = {
+        "id": "sft",
+        "stage_id": "train",
+        "business_status": "in_progress",
+        "evidence_paths": ["/workspace/draft/training_config.json"],
+    }
+    plan.write_text(json.dumps({"tasks": [row]}))
+    train = runtime._ensure_plan_attempt(store, project, "sft")
+    assert train is not None
+    train = train.with_platform_binding("21", ("21",))
+    corr = store.issue_task_correlation(
+        TaskCorrelation(
+            conversation_id=scope,
+            task_kind="workflow_run",
+            cluster=project.cluster,
+            execution=ProjectTaskReference(
+                project_id=project.project_id,
+                task_id="sft",
+                plan_sequence=project.plan_sequence,
+                attempt=1,
+            ),
+        )
+    )
+    runtime.register_external_task(
+        scope,
+        {
+            "task_id": "21",
+            "kind": "workflow_run",
+            "status": "succeeded",
+            "correlation": corr.model_dump(mode="json"),
+        },
+    )
+    store.save_workflow_execution_request(
+        WorkflowExecutionRequest(
+            request_id="sdk:21",
+            task_id="21",
+            correlation=corr,
+            conversation_id=scope,
+            status="submitted",
+            workflow=graph,
+            workflow_path=f"version://{config.id}",
+            fingerprint="hash",
+            summary={"metadata_source": "studio_task"},
+        ),
+        expected_revision=None,
+    )
+    if case != "fresh":
+        train = runtime._delivery_failed(
+            train.model_copy(
+                update={
+                    "state": "succeeded",
+                    "execution_outputs": {"final_model": model},
+                }
+            ),
+            "missing_output",
+            "verified_outputs.training_config",
+        )
+    runtime._record_execution(store, train)
+    store.append(
+        ProductEvent(
+            conversation_id=scope, type="status.changed", payload={"status": "idle"}
+        )
+    )
+    await runtime._recover_saved_project_step(store, store.load_snapshot(), context)
+    await asyncio.gather(*runtime._stage_analysis_workers.values())
+    current = runtime._plan_attempt(store.load_snapshot(), project, "sft")
+    assert current is not None
+    assert reader.await_count == int(case == "fresh")
+    if case in {"no_versions", "other_task", "changed"}:
+        assert current.report_state == "registration_failed"
+        assert current.delivery_error_field == "verified_outputs.training_config"
+        assert current.execution_outputs == {"final_model": model}
+        assert current.report_delivery_attempt is None
+        return
+    assert current.report_state == "ready"
+    assert current.delivery_error is None and current.delivery_error_field is None
+    assert (
+        current.execution_outputs
+        == current.delivery_outputs
+        == {
+            "final_model": model,
+            "training_config": f"/workspace{config.manifest.storage_ref}",
+        }
+    )
+    artifacts = versions.store.list_versions(owner.id)
+    report = next(item for item in artifacts if item.kind == "report")
+    assert {p.relation for p in report.manifest.parents} == {
+        "final_model",
+        "training_config",
+    }
+    await runtime._capture_plan_progress(active, store)
+    assert versions.store.list_versions(owner.id) == artifacts
+    assert reader.await_count == int(case == "fresh")
 
 
 @pytest.mark.parametrize("ledger_model", [None, "/workspace/stale/checkpoint-60"])

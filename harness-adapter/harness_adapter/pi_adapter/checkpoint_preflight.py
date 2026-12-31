@@ -47,6 +47,9 @@ from pyromind_runtime.ports.storage import (
 Submit = Callable[[str, JsonObject], Awaitable[JsonObject]]
 Generate = Callable[[JsonObject, Submit], Awaitable[JsonObject]]
 MAX_PREFLIGHT_REPAIRS = 3
+LEGACY_CLI_ERROR = (
+    "ValueError: Specify targets and predictions exactly once in CLI arguments"
+)
 GENERATION_ISSUES = (
     "model_idle",
     "model_disconnected",
@@ -180,23 +183,57 @@ def reopen_unsubmitted_preflight(
         return False
 
 
+def _previous_preflight(
+    root: Path, watch: dict, criteria: dict, attempt: int
+) -> dict | None:
+    key = preflight_key(watch, attempt)
+    try:
+        previous = json.loads((root / f"{key}.json").read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(previous, dict) or previous.get("context") != digest(
+        json.dumps([key, criteria], sort_keys=True)
+    ):
+        return None
+    return previous
+
+
+def rejected_cli_adapter(
+    root: Path, watch: dict, criteria: dict, attempt: int, error: str
+) -> str | None:
+    """Recover only a draft rejected by the old CLI check, even if STOP hid it."""
+    previous = _previous_preflight(root, watch, criteria, attempt)
+    if (
+        not previous
+        or previous.get("phase") != "failed"
+        or previous.get("failure_category") != "script_preflight"
+        or previous.get("reason") != "script_validation_failed"
+        or previous.get("error") != error
+        or not isinstance(source := previous.get("rejected_adapter"), str)
+        or not source
+        or len(source.encode()) > 128_000
+        or not isinstance(failures := previous.get("failures"), dict)
+    ):
+        return None
+    failure = validation_failure(
+        source, LEGACY_CLI_ERROR, previous["context"], failures
+    )
+    if failures.get(failure["failure_fingerprint"]) != LEGACY_CLI_ERROR:
+        return None
+    return source
+
+
 def _previous_worker(
     root: Path, watch: dict, criteria: dict, attempt: int, binding: dict
 ) -> dict | None:
     """A previous probe is a candidate, never proof of a successful platform Run."""
-    key = preflight_key(watch, attempt)
-    try:
-        previous = json.loads((root / f"{key}.json").read_bytes())
-    except (FileNotFoundError, ValueError):
-        return None
-    if not isinstance(previous, dict):
+    previous = _previous_preflight(root, watch, criteria, attempt)
+    if not previous:
         return None
     script = previous.get("script")
     old = previous.get("binding")
     if (
         previous.get("phase") != "preflight_ready"
-        or previous.get("context")
-        != digest(json.dumps([key, criteria], sort_keys=True))
         or not isinstance(script, str)
         or not script
         or len(script.encode()) > 1024 * 1024
@@ -322,15 +359,16 @@ async def prepare_checkpoint(
             if prepared is None:
                 return persist({"phase": "unsupported"})
             binding, evidence = prepared
-            # Only a version mismatch with no platform side effects can reuse
-            # an earlier worker. Re-read inputs and probe the exact bytes on CPU.
-            if (
+            can_recheck = (
                 attempt > 1
                 and allow_worker_reuse
-                and previous_failure == PREFLIGHT_VERSION_MISMATCH
                 and not state.get("candidate")
                 and not state.get("repair_round")
                 and not state.get("reuse_rejected")
+            )
+            if (
+                can_recheck
+                and previous_failure == PREFLIGHT_VERSION_MISMATCH
                 and (
                     old := _previous_worker(root, watch, criteria, attempt - 1, binding)
                 )
@@ -373,6 +411,18 @@ async def prepare_checkpoint(
                         }
                     )
                 persist({"reuse_rejected": True})
+            elif can_recheck and previous_failure:
+                # Rebuild with today's host and run the normal full CPU probe.
+                draft = await asyncio.to_thread(
+                    rejected_cli_adapter,
+                    root,
+                    watch,
+                    criteria,
+                    attempt - 1,
+                    previous_failure,
+                )
+                if draft:
+                    persist({"candidate": draft, "reused_attempt": attempt - 1})
             evidence.update(
                 kind="checkpoint",
                 preflight=True,
@@ -393,6 +443,7 @@ async def prepare_checkpoint(
                 repair = int(state.get("repair_round", 0))
                 count = int(state.get("validation_failures", 0)) + 1
                 state.pop("candidate", None)
+                state.pop("reused_attempt", None)
                 state.pop("generation_pending", None)
                 state.pop("retry_at", None)
                 state.pop("reason", None)
@@ -517,9 +568,18 @@ async def prepare_checkpoint(
                     result.get("phase") == "failed"
                     and result.get("reason") == "script_validation_failed"
                 ):
-                    reject(
-                        str(result.get("error") or "Evaluation preflight failed")[:800]
-                    )
+                    error = str(result.get("error") or "Evaluation preflight failed")
+                    if (
+                        result.get("generation_issue") == "model_stopped"
+                        or error == "STOP"
+                        or error.startswith("No complete adapter returned.")
+                    ):
+                        state["generation_stops"] = state.get("generation_stops", 0) + 1
+                        error = state.get("last_validation_error") or (
+                            "No complete adapter returned. Scorer generation "
+                            "stopped (STOP)."
+                        )
+                    reject(error[:800])
                     if state["phase"] == "failed":
                         return state
                     continue

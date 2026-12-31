@@ -349,7 +349,7 @@ def failure_summary(row: dict) -> dict[str, str | int]:
             "failure_category": "script_preflight",
             "failure_kind": reason,
         }
-        for field in ("validation_failures", "repair_round"):
+        for field in ("validation_failures", "repair_round", "generation_stops"):
             count = receipt.get(field)
             if type(count) is int and 0 <= count <= 4:
                 summary[field] = count
@@ -358,6 +358,12 @@ def failure_summary(row: dict) -> dict[str, str | int]:
                 ("Define load_references", "load_references_signature"),
                 ("Define score_predictions", "score_predictions_signature"),
                 ("No complete adapter returned", "incomplete_adapter"),
+                (
+                    "Specify targets and predictions exactly once in CLI arguments",
+                    "scorer_cli_arguments",
+                ),
+                ("Expected one targets and one predictions", "scorer_cli_arguments"),
+                ("Expected a list or tuple of scorer CLI", "scorer_cli_arguments"),
                 ("Use run_scorer", "scorer_cli_not_invoked"),
                 ("Reference ID mismatch", "reference_id_mismatch"),
                 ("Host parser", "prediction_parser_mismatch"),
@@ -369,6 +375,13 @@ def failure_summary(row: dict) -> dict[str, str | int]:
                 if marker in error:
                     summary["validation_issue"] = issue
                     break
+            if summary.get("validation_issue") == "scorer_cli_arguments":
+                counts = re.search(
+                    r"got targets=([0-9]{1,6}), predictions=([0-9]{1,6})\b", error
+                )
+                if counts:
+                    summary["targets_count"] = int(counts[1])
+                    summary["predictions_count"] = int(counts[2])
         return summary
     if not isinstance(error, str):
         return {}

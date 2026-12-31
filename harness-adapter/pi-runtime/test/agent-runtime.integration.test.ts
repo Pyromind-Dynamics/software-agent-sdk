@@ -356,6 +356,7 @@ test("preflight yields the first rejection to the durable repair loop, including
   const stopped = await evaluateCheckpoint(request, peer);
   assert.equal(stopped.phase, "failed");
   assert.equal(stopped.reason, "script_validation_failed");
+  assert.equal(stopped.generation_issue, "model_stopped");
   assert.match(String(stopped.error), /No complete adapter/);
   const truncated = await evaluateCheckpoint(request, peer);
   assert.equal(truncated.phase, "failed");

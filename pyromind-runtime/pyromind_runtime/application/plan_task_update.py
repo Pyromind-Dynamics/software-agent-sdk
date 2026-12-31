@@ -215,6 +215,48 @@ def _task_attempt(
     return None
 
 
+def _check_pending_progress(
+    snapshot: ConversationSnapshot,
+    run: ExperimentExecutionView | None,
+    record: dict,
+    update: PlanTaskUpdate,
+) -> None:
+    if not snapshot.active_run_id or not any(
+        job.run_id == snapshot.active_run_id
+        and job.kind in {"workflow_run", "workflow_debug"}
+        and job.status in {"pending", "running"}
+        and job.graph_run_id is None
+        and job.correlation
+        and job.correlation.type == "main"
+        and job.correlation.execution is None
+        for job in snapshot.external_tasks
+    ):
+        return
+    # An independent submission belongs to the turn. It cannot start a plan
+    # attempt or supply the platform binding for one.
+    if (
+        not run
+        or run.state != "preparing"
+        or run.platform_task_id
+        or run.platform_task_ids
+        or record.get("platform_task_id")
+        or record.get("attempt") != update.attempt
+        or record.get("business_status") != "in_progress"
+        or update.business_status != "in_progress"
+        or update.verified_outputs
+        or update.next_action is not None
+        or any(
+            other.project_id == run.project_id
+            and other.plan_sequence == run.plan_sequence
+            and other.role_id == "main"
+            and other.state == "preparing"
+            and other.task_id != run.task_id
+            for other in snapshot.experiment_executions or ()
+        )
+    ):
+        raise ValueError("Only record progress on the open attempt before waiting")
+
+
 def _check_evidence(
     task: ExperimentTask,
     stage: str | None,
@@ -291,6 +333,7 @@ def update_plan_task(
         record,
         studio_dataset=stage.kind == "dataset" and project.needs_dataset_studio(task),
     )
+    _check_pending_progress(snapshot, run, record, update)
     if task.id == project.sft_init_task_id and (
         update.business_status == "completed" or update.verified_outputs
     ):
