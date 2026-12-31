@@ -1296,8 +1296,13 @@ def plan_evidence_instruction(project: ProjectView, task_id: str | None = None) 
                 "run_checkpoint_eval(operation='watch', training_run="
                 "checkpoint_watch.training_run, directory=output_path, "
                 "gpu_product=..., recipe=..., rubric=..., sample_data=...). "
-                "Use the approved validation split, verified label source and "
-                "matching rules. A training_node alone cannot inherit an unscored "
+                "Use checkpoint_watch.sample_data when present. For unchanged "
+                "scoring copy previous_criteria verbatim if present. Otherwise "
+                "use the approved validation split, verified label source and "
+                "matching rules. Init Studio nodes do not define the Watch. "
+                "Use sdk_query(context) and baseline_manifest_path for Init "
+                "settings, not another Studio task lookup. "
+                "A training_node alone cannot inherit an unscored "
                 "Init. If frozen Reward is required, finish its review first."
             )
     if any(t.training_data for t in tasks):

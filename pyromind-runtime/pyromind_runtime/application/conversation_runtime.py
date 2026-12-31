@@ -5771,6 +5771,8 @@ class ConversationRuntime:
                                 project,
                                 checkpoint_training_validation(project.plan, task),
                             )
+                            if validation:
+                                binding["sample_data"] = validation
                             # Display prior scoring criteria, never inherit a watch,
                             # its training identity, or its output directory.
                             criteria = {

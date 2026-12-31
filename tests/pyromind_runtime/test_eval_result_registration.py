@@ -324,7 +324,10 @@ async def test_train_context_gives_exact_sdk_arguments_without_signed_addresses(
     assert "training_run=checkpoint_watch.training_run" in plan_evidence_instruction(
         project
     )
-    fresh = {"suggested_directory": suggested_checkpoint_directory(scope, train.run_id)}
+    fresh = {
+        "suggested_directory": suggested_checkpoint_directory(scope, train.run_id),
+        "sample_data": "/workspace/val.jsonl",
+    }
     assert await read(fresh) == {
         "train": {
             "project_id": project.project_id,
@@ -341,7 +344,10 @@ async def test_train_context_gives_exact_sdk_arguments_without_signed_addresses(
         "dsl_path=dsl_path, out_id=out_id)" in instruction
     )
     assert "reconcile the receipt before any retry" in instruction
-    assert "checkpoint_watch.suggested_directory" in plan_evidence_instruction(project)
+    assert "checkpoint_watch.suggested_directory" in instruction
+    assert "checkpoint_watch.sample_data" in instruction
+    assert "baseline_manifest_path" in instruction
+    assert "previous_criteria" in instruction
     ledger = CheckpointEvaluations(tmp_path)
     runtime.checkpoint_evaluations = ledger
     criteria = {
