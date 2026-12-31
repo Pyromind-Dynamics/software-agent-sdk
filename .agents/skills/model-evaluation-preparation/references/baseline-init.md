@@ -14,7 +14,7 @@
 
 训练计划以本会话已完成的基模 Init 为依据。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。按 [inference-evaluation](../../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_validated_workflow`，在 Studio 创建 Init 任务并核对 SDK 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。使用中心仓模型时按标识 clone。
 
-用户未指定基模时，合并本轮集群缓存和中心仓候选。按下方中心仓返回的真实 ID，或用户指定的 ID，用 sdk_local 执行 `python -m pyromind_common.platform.training_data --check-bases 供应商/型号`，一次最多核对 12 个。只查指定路径，禁止递归搜索共享模型目录。weights_present 仅表示配置及权重文件齐全，仍须核对来源和模态。未找到或未核验的模型不能宣称已缓存。中心仓不可用时只核对已知候选或请用户指定。
+用户未指定基模时，合并本轮集群缓存和中心仓候选。按下方中心仓返回的真实 ID，或用户指定的 ID，用 sdk_local 执行 `python -m pyromind_common.platform.training_data --check-bases 供应商/型号`，也可传标准路径 `/workspace/models/供应商/型号`，输出以供应商/型号为键，含架构与权重统计。一次最多核对 12 个。只查指定路径，禁止递归搜索共享模型目录。weights_present 仅表示配置及权重文件齐全，仍须核对来源和模态。未找到或未核验的模型不能宣称已缓存。中心仓不可用时只核对已知候选或请用户指定。
 中心仓优先调用 `sdk_query(operation="get_node_info", names=["CloneAndCacheModel"])`，读取 `nodes.CloneAndCacheModel.input.required.model[1].enum`。
 仅当工具不可用时，用 terminal 的 platform 模式运行以下查询。sdk_local 只做离线校验与暂存，不提供平台凭证。
 

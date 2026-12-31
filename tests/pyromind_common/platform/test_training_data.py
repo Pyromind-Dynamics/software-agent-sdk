@@ -333,6 +333,8 @@ def test_check_base_cache_only_checks_named_candidates(tmp_path):
     result = check_base_cache(names + names, mount=str(tmp_path))
     assert list(result) == names
     assert result["vendor/base"]["weight_bytes"] == 3
+    mounted = ["/workspace/models/" + name for name in names]
+    assert check_base_cache(mounted + names, mount=str(tmp_path)) == result
     assert [item["status"] for item in result.values()] == [
         "weights_present",
         "not_found",
@@ -344,6 +346,10 @@ def test_check_base_cache_only_checks_named_candidates(tmp_path):
         ["../base"],
         ["vendor/.."],
         ["/models/base"],
+        ["/workspace/models/../base"],
+        ["/workspace/models//vendor/base"],
+        ["/workspace/modelstore/vendor/base"],
+        ["/workspace/models/vendor/base/checkpoint-2"],
         ["vendor/run/checkpoint-1"],
         [f"a/m{i}" for i in range(13)],
     ]:

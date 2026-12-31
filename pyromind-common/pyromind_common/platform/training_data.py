@@ -315,7 +315,11 @@ def check_base_cache(
     models: list[str], *, mount: str = WORKSPACE_ROOT
 ) -> dict[str, dict]:
     """Probe named catalog entries only. Never enumerate the shared model tree."""
-    ids = list(dict.fromkeys(models))
+    # Canonical mounted model paths and catalog IDs name the same entry.
+    # Strip only this exact prefix before validation. Never resolve user paths.
+    ids = list(
+        dict.fromkeys(name.removeprefix("/workspace/models/") for name in models)
+    )
     if not 1 <= len(ids) <= 12 or any(
         not re.fullmatch(
             r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}/"
@@ -346,7 +350,11 @@ def check_base_cache(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--check-bases", nargs="+", required=True, metavar="PROVIDER/MODEL"
+        "--check-bases",
+        nargs="+",
+        required=True,
+        metavar="PROVIDER/MODEL",
+        help="Also accepts /workspace/models/PROVIDER/MODEL. Results use catalog IDs.",
     )
     args = parser.parse_args()
     print(json.dumps(check_base_cache(args.check_bases)))
