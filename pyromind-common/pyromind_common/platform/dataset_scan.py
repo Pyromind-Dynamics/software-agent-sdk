@@ -827,7 +827,12 @@ def main() -> None:
     parser.add_argument(
         "--stage-box-init",
         metavar="MODEL",
-        help="Stage paired pixel boxes with one GPU and uniform instruction",
+        help=(
+            "Stage prediction-only paired pixel boxes with one GPU and a uniform "
+            "instruction. Requires an unused report layout path. Writes fresh "
+            "train and validation manifests under public_data/image-splits, "
+            "then creates the layout. Does not submit a workflow."
+        ),
     )
     parser.add_argument("--gpu-product")
     parser.add_argument("--reference-field")
@@ -848,7 +853,17 @@ def main() -> None:
             if key not in {"source", "preview"}
         ):
             parser.error("--preview only accepts a dataset directory")
-        print(json.dumps(preview_training_manifests(args.source)))
+        preview = preview_training_manifests(args.source)
+        # A fresh session normally has no layout. Return that fact with the
+        # preview so callers need not probe an optional path with a shell.
+        layout = Path("public_data/eval-report-layout.html")
+        try:
+            layout.lstat()
+        except FileNotFoundError:
+            preview["report_layout"] = "absent"
+        else:
+            preview["report_layout"] = "occupied"
+        print(json.dumps(preview))
         return
     box_init = None
     if any(

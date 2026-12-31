@@ -711,3 +711,24 @@ def test_preview_checks_instruction_and_text_labels_only_on_paired_rows(tmp_path
         )
     for name in ["partial", "invalid"]:
         assert "paired_images" not in data[f"train_{name}.jsonl"]
+
+
+def test_preview_reports_optional_layout_without_writing_or_following_links(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["scan", ".", "--preview"])
+    layout = Path("public_data/eval-report-layout.html")
+    dataset_scan.main()
+    assert json.loads(capsys.readouterr().out)["report_layout"] == "absent"
+    assert not layout.parent.exists()
+    layout.parent.mkdir()
+    layout.write_text("custom layout")
+    dataset_scan.main()
+    assert json.loads(capsys.readouterr().out)["report_layout"] == "occupied"
+    assert layout.read_text() == "custom layout"
+    layout.unlink()
+    layout.symlink_to("missing")
+    dataset_scan.main()
+    assert json.loads(capsys.readouterr().out)["report_layout"] == "occupied"
+    assert layout.is_symlink()
