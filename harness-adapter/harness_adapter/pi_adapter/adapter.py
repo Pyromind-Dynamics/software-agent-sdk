@@ -4133,6 +4133,14 @@ class PiAdapter:
                 for item in exc.errors(include_url=False, include_input=False)
             )
             if operation == "watch":
+                if arguments.get("scoring_script_path") is not None:
+                    invalid += (
+                        ". Watch was not registered by this call. Omit "
+                        "scoring_script_path. Preserve the approved label source, "
+                        "parsing, matching, aggregation and ranking in rubric. "
+                        "Runtime builds and probes the scorer. A replacement "
+                        "script is only for retry after confirmed failure"
+                    )
                 invalid += ". Watch fields: " + ", ".join(
                     sorted(CheckpointEvalWatch.model_fields)
                 )
@@ -5388,6 +5396,10 @@ class PiAdapter:
                             },
                             "operation": {
                                 "type": "string",
+                                "description": (
+                                    "For watch describe scoring in rubric. "
+                                    "scoring_script_path is retry-only."
+                                ),
                                 "enum": [
                                     "submit",
                                     "inspect",

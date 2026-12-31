@@ -5855,3 +5855,29 @@ async def test_independent_retry_preserves_approved_inputs_and_preflights_once(
     with pytest.raises(ValueError, match="newer"):
         await adapter._checkpoint_eval(session, {**retry, **script})
     primary.submit.assert_called_once()
+
+
+async def test_watch_rejects_retry_adapter_before_registration(eval_session):
+    adapter, session, ledger, exchange = eval_session
+    with pytest.raises(ValueError, match="Omit scoring_script_path.*rubric"):
+        await adapter._checkpoint_eval(
+            session,
+            {
+                "operation": "watch",
+                "training_run": "test-project:train:1",
+                "node_id": "eval",
+                "training_node": "train",
+                "directory": "/workspace/run",
+                "recipe": "boxes",
+                "rubric": "Match labeled boxes",
+                "sample_data": "/workspace/val.jsonl",
+                "gpu_product": "H20",
+                "scoring_script_path": "public_data/repair.py",
+            },
+        )
+    exchange.assert_not_awaited()
+    assert not ledger.watches(
+        session.context.user_id,
+        session.context.x_cluster,
+        conversation=session.session_id,
+    )
