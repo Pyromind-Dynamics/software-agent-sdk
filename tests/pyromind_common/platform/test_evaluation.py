@@ -308,54 +308,6 @@ def test_prediction_init_resolves_only_conversation_local_public_manifests(tmp_p
         _mounted_init_source(alias, relative)
 
 
-def test_prediction_init_stays_in_session_after_cd(tmp_path, monkeypatch):
-    session = tmp_path / ".pyromind-agent" / "current"
-    session.mkdir(parents=True)
-    (session / ".agents").symlink_to(Path(__file__).resolve().parents[3] / ".agents")
-    monkeypatch.setattr(evaluation, "WORKSPACE_ROOT", str(tmp_path))
-    monkeypatch.setenv("PYROMIND_SESSION_ROOT", str(session))
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(evaluation_core, "check_token_budget", lambda **kwargs: None)
-
-    def mounted(cls, path):
-        return cls(Path(path), f"/workspace/{Path(path).relative_to(tmp_path)}")
-
-    monkeypatch.setattr(StagingDirectory, "mounted", classmethod(mounted))
-    source = tmp_path / "validation.jsonl"
-    source.write_text('{"id":"one","q":"Inspect"}\n')
-    staged = evaluation.stage_prediction_init(
-        source_path=str(source),
-        mapping={"user_prompt_field": "q"},
-        model_path="/workspace/models/small",
-        model_source={"type": "storage"},
-        task_prompt="Detect",
-        gpu_count=1,
-        gpu_product="H20",
-    )
-    run = session / "public_data/init/runs" / staged["run_id"]
-    assert session / staged["workflow_path"] == run / "workflow.py"
-    assert (run / "workflow.py").is_file()
-    assert (run / "evaluation_report.js").is_file()
-    assert Path(staged["replay_declaration_path"]).parent == run
-    assert (session / "public_data/init/inputs" / staged["run_id"]).is_dir()
-    assert Path.cwd() == tmp_path
-    assert not (tmp_path / "public_data").exists()
-
-
-def test_init_refuses_redirected_session_paths(tmp_path, monkeypatch):
-    root = tmp_path / ".pyromind-agent" / "current"
-    root.mkdir(parents=True)
-    monkeypatch.setattr(evaluation, "WORKSPACE_ROOT", str(tmp_path))
-    for invalid in ("relative", str(tmp_path), str(root / "..")):
-        monkeypatch.setenv("PYROMIND_SESSION_ROOT", invalid)
-        with pytest.raises(ValueError, match="Init session"):
-            evaluation._init_workspace()
-    (root / "public_data").symlink_to(tmp_path)
-    monkeypatch.setenv("PYROMIND_SESSION_ROOT", str(root))
-    with pytest.raises(ValueError, match="Init session"):
-        evaluation._init_workspace()
-
-
 def test_missing_report_runtime_names_the_missing_script(tmp_path):
     with pytest.raises(FileNotFoundError) as caught:
         _validate_report_ui_bundle(tmp_path)

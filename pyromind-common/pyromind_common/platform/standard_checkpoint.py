@@ -91,20 +91,13 @@ def _table_columns(
 
 
 def is_parity_reference(rubric: str, path: str, source: str) -> bool:
-    """Only explicit reference-only uses qualify. Ambiguous programs stay CLIs."""
-    if re.search(
+    """A function reference or a library is not a command-line scorer."""
+    # A function citation must not hide a separate use of the script itself.
+    uses = re.findall(re.escape(path) + r"\b(?::([A-Za-z_][A-Za-z_0-9]*)\b)?", rubric)
+    if uses and all(uses):
+        return True
+    return bool(re.search(r"(?m)^def\s+", source)) and not re.search(
         r"\b(?:argv|argparse|parse_args|click|typer|docopt|sys\.stdin)\b", source
-    ):
-        return False
-    uses = list(re.finditer(re.escape(path) + r"(?![\w./+-])", rubric))
-    return bool(uses) and all(
-        re.search(
-            r"(?:\bparity (?:against|with)|\breference (?:implementation|only)|"
-            r"仅(?:作|用作)对照|一致性对照)\s*[:：]?\s*[`'\"]?$",
-            rubric[: m.start()],
-            re.IGNORECASE,
-        )
-        for m in uses
     )
 
 

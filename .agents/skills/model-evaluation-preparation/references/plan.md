@@ -4,7 +4,7 @@
 预测型 Init（baseline_predictions）在未映射系统字段时会把 task_prompt 注入 system 消息。SFT 使用分列数据时，先核对 system_prompt_field。若缺失，另存训练清单，逐行补入同一系统指令并核对其余字段、顺序和总数不变。计划中训练资源和 splits.train 均指向核验后的新文件，train_fields 增加 system_prompt_field。保留原文件与固定验证清单，已有等效系统消息时不重复添加。
 普通 SFT 若要写训练步数或保存间隔，在保存计划前用实际训练行数、每卡微批、梯度累积和数据并行度核算。可在已有的 sdk_local 数据检查中使用 [训练资源配置](../../training-resource-config/SKILL.md) 的 estimate_sft_schedule。训练条数、图像数、优化器更新步数分开记录。选模覆盖与算力允许时把保存点均匀分布在训练中，避免只在结束时评测。不要改动用户给定的保存间隔。
 goal、resources、stages、tasks、edges 和 constraints 放在 plan 对象内，entry_task_id 与 plan 同级。
-首次准备的技术路线和输入确定后调用 set_preparation_plan。训练任务先确认本会话已核验 Init，仍有 training_init 提示时按其 next_action 继续。提交计划时先填顶层 `entry_task_id`（第一项可执行任务的 ID），再填 `plan`。无需保存 Checklist、
+首次准备的技术路线和输入确定后调用 set_preparation_plan。训练任务先确认本会话已核验 Init，仍有 training_init 提示时按其 next_action 继续。提交计划时先填顶层 `entry_task_id`（第一项可执行任务的 ID），再填 `plan`。本轮包含 Train 时，在与 `plan` 同级的位置填写 `training_method` 和 `route_evidence`，例如本轮做 SFT 时填 `"training_method": "sft"`。无需保存 Checklist、
 证据 ID、ready 标记或版本号。只规划用户需要的后续业务阶段。
 
 仅在 `set_preparation_plan` 明确返回 `repair_id` 时，用该值重发包括 `entry_task_id` 在内的本次顶层字段。`plan` 中只传变更的段落，列表整段替换。仅改顶层字段时传 `plan={}`。没有修订标识或标识失效时提交完整计划。
@@ -80,6 +80,8 @@ Train 声明处理后的文件，待上游产物就绪后在训练提交前校�
 技术假设可写入 `plan.hypotheses`（每项用 `claim` 描述），待解问题写入 `plan.open_questions`，实验中要观测的指标和调整依据写入 `plan.next_steps`。仅将确实阻止推进的问题列为 `blockers`。
 复用已核验的结果。路线、评分标准和资源估算已足够时提交计划，只有影响下一步决策或解决实际错误时才补查。
 entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用有实际位置的资源。
+
+每个 `training_data.splits` 文件都要在对应 Train 任务的 `inputs` 中绑定。若 `train_set` 覆盖训练文件，在该任务添加 `{"name":"source_batch","resource_id":"train_set","training_split":"train"}`。若来自 Dataset 输出，则绑定对应的 `task_id`、`output_name` 和 `training_split`。
 
 资源 ID 由计划命名。中心仓模型用 model_registry_id，Storage 资源用 storage_path。下游通过引用绑定同一资源或上游产物。
 

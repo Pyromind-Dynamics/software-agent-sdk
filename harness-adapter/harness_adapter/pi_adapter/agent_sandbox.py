@@ -18,9 +18,13 @@ from time import monotonic, time
 from typing import Any
 
 from filelock import AsyncFileLock
-from pyromind_sdk.client.base import PyroMindAPIError
+from pydantic import ValidationError
+from pyromind_sdk.client.base import PyroMindAPIError, trace_id_from_exception
 from pyromind_sdk.client.models import ResourceConfig, VolumeMount
+from pyromind_sdk.log_redaction import MASK
 from pyromind_sdk.rift.errors import RiftMisconfigured, RiftUnavailable
+from pyromind_sdk.token import TokenError
+from requests.exceptions import ConnectTimeout, InvalidSchema, InvalidURL, MissingSchema
 
 from harness_adapter.pi_adapter.agent_sandbox_client import (
     AgentSandbox,
@@ -71,6 +75,8 @@ from harness_adapter.pi_adapter.sdk_environment import (
     SANDBOX_SDK_PYTHON,
     sandbox_sdk_bootstrap_command,
 )
+from pyromind_common.platform.credentials import redact_failure_text
+from pyromind_common.platform.evaluation_jobs import evaluation_sdk_failure
 from pyromind_common.tools.utils.platform_env import platform_cluster_target
 
 
@@ -119,10 +125,18 @@ def _failure_reason(error: Exception) -> str:
 
 
 def _preparation_failure(
-    error: Exception, key: str, stage: str, sandbox_id: str | None, attempt: int = 1
+    error: Exception,
+    key: str,
+    stage: str,
+    sandbox_id: str | None,
+    attempt: int = 1,
+    *,
+    message: str = "",
 ) -> AgentSandboxUnavailable:
     sandbox_id = sandbox_id or "unknown"
     detail = f"stage={stage} reason={_failure_reason(error)} attempt={attempt}"
+    if message:
+        detail += f" {message}"
     origin = error.__traceback__
     while origin and origin.tb_next:
         origin = origin.tb_next
@@ -148,6 +162,48 @@ def _preparation_failure(
     return failure(
         f"sandbox_id={sandbox_id} Agent sandbox preparation failed ({detail}){hint}"
     )
+
+
+def _create_failure(
+    error: Exception, context: ToolExecutionContext
+) -> tuple[AgentSandboxUnavailable, bool]:
+    not_sent = isinstance(error, (TokenError, ValidationError, ConnectTimeout))
+    # SDK masking can consume a header name and leave its value after the mask.
+    message = str(error).partition(MASK)[0]
+    if isinstance(error, PyroMindAPIError):
+        info = evaluation_sdk_failure(error, "create")
+        not_sent = info.get("delivery") == "not_sent" or (
+            error.status_code is None
+            and isinstance(
+                error.__cause__ or error.__context__,
+                (InvalidSchema, InvalidURL, MissingSchema),
+            )
+        )
+        if info["error"] != type(error).__name__:
+            message = f"cause={info['error']} {message}"
+    if trace := trace_id_from_exception(error):
+        message = f"trace_id={trace} " + message.removesuffix(f" (trace_id={trace})")
+    request = context.request_context
+    key = request.platform_access_key
+    if context.sdk_secrets:
+        message = context.sdk_secrets.mask_secrets_in_output(message)
+    message = redact_failure_text(
+        message,
+        (
+            _auth_token(request),
+            request.cookie,
+            request.authorization,
+            key.get_secret_value() if key else None,
+        ),
+    )
+    failure = _preparation_failure(
+        error,
+        context.conversation_id,
+        "create",
+        None,
+        message=" ".join(message.split())[:512],
+    )
+    return failure, not_sent
 
 
 @contextmanager
@@ -306,8 +362,10 @@ async def _lookup(
         return current
     if expired:
         return None
+    cause = record.get("create_error")
     raise AgentSandboxUnavailable(
         f"Sandbox creation unconfirmed. Check {name} on the platform"
+        + (f". {cause}" if cause else "")
     )
 
 
@@ -512,15 +570,28 @@ class AgentSandboxExecutionManager:
                     ),
                 ],
             )
-        except PyroMindAPIError as error:
+        except Exception as error:
+            failure, not_sent = _create_failure(error, context)
+            rejected = (
+                isinstance(error, PyroMindAPIError)
+                and error.status_code in _CREATE_REJECTED
+            )
             # Rejecting a retry says nothing about the original POST.
-            if retry_name is None and error.status_code in _CREATE_REJECTED:
+            if retry_name is None and (not_sent or rejected):
                 if previous:
                     files.save_sandbox(previous)
                 else:
                     self._managed.pop(context.conversation_id, None)
                     files.clear_sandbox()
-            raise
+            else:
+                if not_sent:
+                    # The original POST's grace period already elapsed.
+                    candidate["create_requested_at"] = 0
+                candidate["create_error"] = str(failure)
+                files.save_sandbox(
+                    {**previous, "pending_create": candidate} if previous else candidate
+                )
+            raise failure from None
         return sandbox, candidate
 
     async def _stop(
@@ -681,6 +752,7 @@ class AgentSandboxExecutionManager:
             "sandbox_id"
         ):
             raise AgentSandboxUnavailable("Unexpected replacement sandbox identity")
+        candidate.pop("create_error", None)
         candidate["sandbox_id"] = current.id
         staged = {**previous, "pending_create": candidate} if previous else candidate
         return current, old, staged

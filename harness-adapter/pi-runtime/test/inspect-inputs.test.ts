@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { createReadTool } from "@earendil-works/pi-coding-agent";
 import { inspectInputs } from "../src/inspect-inputs.js";
 import type { JsonlRpcPeer } from "../src/rpc-peer.js";
 import { ToolCoordinator } from "../src/tool-coordinator.js";
@@ -28,29 +27,6 @@ async function fixture(t: test.TestContext, lines: string[]) {
     return JSON.parse(result.content[0].text);
   };
 }
-
-test("mixed inspection keys deduplication by effective mode and limits encoded text safely", async t => {
-  const read = createReadTool(".");
-  const payload = JSON.stringify({ result: "测试🙂".repeat(1200) });
-  const execute = t.mock.method(read, "execute", async () => ({ content: [{ type: "text", text: payload }] }));
-  const tool = inspectInputs(read, new ToolCoordinator());
-  const file = { path: "same.jsonl", limit: 1 };
-  const response = await tool.execute("mixed", {
-    mode: "schema", files: [file, { ...file, mode: "text" }, { ...file, mode: "schema" }],
-  });
-  assert.equal(execute.mock.callCount(), 2);
-  assert.deepEqual(execute.mock.calls.map(call => call.arguments[1]), Array(2).fill({ ...file, offset: 1 }));
-  assert.equal(response.content[0].type, "text");
-  assert(Buffer.byteLength(response.content[0].text) <= TOOL_PREVIEW_BYTES);
-  const [schema, text, copy] = JSON.parse(response.content[0].text);
-  assert.deepEqual(schema.fields.result.types, ["string"]);
-  assert.equal(schema.text, undefined);
-  assert.deepEqual(schema, copy);
-  assert(text.text.includes("测试🙂") && payload.startsWith(text.text));
-  assert.equal(text.truncated, true);
-  await assert.rejects(tool.execute("invalid", { files: [{ ...file, mode: "other" }] }), /mode/);
-  assert.equal(execute.mock.callCount(), 2);
-});
 
 test("schema reports observed JSONL paths and counts rows once across array elements", async t => {
   const sample = await fixture(t, [

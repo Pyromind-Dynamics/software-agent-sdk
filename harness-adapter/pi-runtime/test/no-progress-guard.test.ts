@@ -9,21 +9,34 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { ObservationRecorder } from "../src/observability/recorder.js";
 import { createNoProgressGuardExtension } from "../src/no-progress-guard.js";
+import { preparationCorrections } from "../src/preparation-recovery.js";
 
 type CallHandler = (event: ToolCallEvent) => ToolCallEventResult | undefined;
 type ResultHandler = (event: ToolResultEvent) => ToolResultEventResult | undefined;
 
-function guardHandlers() {
+function guardHandlers(echomind = false) {
   const handlers: Record<string, unknown> = {};
   const pi = {
     on(event: string, handler: unknown) {
       handlers[event] = handler;
     },
   } as unknown as ExtensionAPI;
-  const extension = createNoProgressGuardExtension();
+  const extension = createNoProgressGuardExtension(undefined, echomind ? preparationCorrections : undefined);
   const factory = typeof extension === "function" ? extension : extension.factory;
   factory(pi);
   return {
+    recover(branch: unknown[], root = "root") {
+      const before = handlers.before_agent_start as (
+        event: unknown, ctx: unknown,
+      ) => { systemPrompt: string } | undefined;
+      const hint = before({
+        systemPrompt: "base",
+        messageType: "custom",
+        message: { customType: "pyromind.recovery", details: { root_run_id: root } },
+      }, { sessionManager: { getBranch: () => branch } });
+      (handlers.agent_start as () => void)();
+      return hint?.systemPrompt;
+    },
     start: handlers.agent_start as () => void,
     call: handlers.tool_call as CallHandler,
     result: handlers.tool_result as ResultHandler,
@@ -398,4 +411,57 @@ test("read timestamps do not reset repeat counts, but receipt changes do", () =>
   assert.equal(h.call(callEvent("6", input, name))?.block, true);
   h.start();
   assert.equal(h.call(callEvent("7", input, name)), undefined);
+});
+
+test("EchoMind blocks only unchanged training errors, including after interrupted plan saves", () => {
+  const tool = "set_preparation_plan";
+  const args = { entry_task_id: "train", plan: { goal: "train" } };
+  const fixed = { ...args, training_method: "sft" };
+  const errors = [
+    ["request_failed: Select a training method for the plan", /training_method/],
+    ["request_failed: Training files for train must belong to its input resources or declared Dataset outputs.", /training_split/],
+    ["request_failed: repair_id=secret. Correct the plan fields: " + JSON.stringify([
+      { field: "training_method", code: "missing", correction: "untrusted" },
+      { field: "plan.tasks[0].inputs", code: "training_input_binding" },
+    ]), /training_method.*training_split/],
+  ] as const;
+  for (const [text, expected] of errors) {
+    const guard = guardHandlers(true);
+    const error = resultEvent("save", text, args, tool, true);
+    guard.result({ ...error, details: { retryable: true } });
+    assert.equal(guard.call(callEvent("retry", args, tool)), undefined);
+    guard.result(error);
+    assert.match(guard.call(callEvent("repeat", args, tool))?.reason ?? "", expected);
+    assert.equal(guard.call(callEvent("corrected", fixed, tool)), undefined);
+
+    const branch = [
+      { type: "custom", customType: "pyromind.turn", data: { runId: "root" } },
+      { type: "message", message: { role: "assistant", content: [
+        { type: "toolCall", id: "save", name: tool, arguments: args },
+      ] } },
+      { type: "message", message: { ...error, role: "toolResult" } },
+    ];
+    const fresh = guardHandlers(true);
+    const hint = fresh.recover(branch) ?? "";
+    assert.match(hint, expected);
+    assert.doesNotMatch(hint, /secret|untrusted/);
+    const rejected = fresh.call(callEvent("repeat", args, tool));
+    assert.equal(rejected?.block, true);
+    const blocked = resultEvent("save", rejected?.reason ?? "", args, tool, true);
+    assert.match(fresh.recover([
+      ...branch.slice(0, -1), { type: "message", message: { ...blocked, role: "toolResult" } },
+    ]) ?? "", expected);
+    assert.equal(fresh.call(callEvent("fixed", fixed, tool)), undefined);
+    fresh.start();
+    assert.equal(fresh.call(callEvent("new", args, tool)), undefined);
+    assert.equal(fresh.recover(branch, "other"), undefined);
+    for (const message of [
+      { role: "user" },
+      { ...error, role: "toolResult", isError: false },
+      { ...error, role: "toolResult", details: { retryable: true } },
+    ]) {
+      assert.equal(fresh.recover([...branch, { type: "message", message }]), undefined);
+      assert.equal(fresh.call(callEvent("later", args, tool)), undefined);
+    }
+  }
 });

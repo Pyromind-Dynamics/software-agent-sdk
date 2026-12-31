@@ -77,28 +77,6 @@ export class InputWaitRegistry {
   }
 }
 
-function withOptionIds(question: unknown) {
-  if (!isRecord(question) || typeof question.id !== "string" || !question.id.trim() ||
-      typeof question.prompt !== "string" || !question.prompt.trim() ||
-      Object.keys(question).some(key => !["id", "prompt", "options"].includes(key)) ||
-      !Array.isArray(question.options) || question.options.length < 2) return question;
-
-  // Ordinary choices are addressed by (question ID, option ID). Never infer
-  // IDs for a partial set, or for a review where IDs carry verdict semantics.
-  const labels = new Set<string>();
-  const options = [];
-  for (const option of question.options) {
-    if (!isRecord(option) || typeof option.label !== "string" ||
-        Object.keys(option).some(key => key !== "label" && key !== "description") ||
-        (option.description != null && typeof option.description !== "string")) return question;
-    const label = option.label.trim().normalize();
-    if (!label || labels.has(label)) return question;
-    labels.add(label);
-    options.push({ ...option, id: `option_${options.length + 1}` });
-  }
-  return { ...question, options };
-}
-
 export function createAskUserTool(
   peer: JsonlRpcPeer,
   spec: AskUserToolSpec,
@@ -115,17 +93,15 @@ export function createAskUserTool(
     prepareArguments(args: unknown) {
       if (preparationTool) return args;
       let parsed = decodeObjectArgument(args, "presentation");
-      if (isRecord(parsed) && Array.isArray(parsed.questions)) {
-        const original = parsed.questions;
-        const ordinary = !("checkpoint" in parsed);
-        const questions = original.map(q => {
-          if (isRecord(q) && !("prompt" in q) && typeof q.question === "string") {
-            const { question, ...fields } = q;
-            q = { ...fields, prompt: question };
-          }
-          return ordinary ? withOptionIds(q) : q;
+      if (isRecord(parsed) && Array.isArray(parsed.questions) &&
+          parsed.questions.some(q => isRecord(q) && "question" in q)) {
+        const questions = parsed.questions.map(q => {
+          // Let schema validation reject ambiguous or malformed questions.
+          if (!isRecord(q) || "prompt" in q || typeof q.question !== "string") return q;
+          const { question, ...fields } = q;
+          return { ...fields, prompt: question };
         });
-        if (questions.some((q, i) => q !== original[i])) parsed = { ...parsed, questions };
+        parsed = { ...parsed, questions };
       }
       if (!isRecord(parsed) || !isRecord(parsed.presentation)) return parsed;
       const presentation = parsed.presentation;

@@ -491,22 +491,6 @@ function bindPathTool(
   return {
     ...tool,
     parameters,
-    ...(tool.name === "edit" && {
-      prepareArguments(raw: unknown) {
-        if (!isRecord(raw) || !tool.prepareArguments) return raw;
-        // Pi decodes edits in place, then merges legacy oldText/newText.
-        // A malformed string must not disappear in that merge.
-        const input = { ...raw };
-        const prepared = tool.prepareArguments(input);
-        if (typeof input.edits === "string") {
-          throw new Error(
-            'Pass edit.edits directly as a JSON array like [{"oldText":"before","newText":"after"}]. ' +
-            'Escape line breaks inside text as \\n.',
-          );
-        }
-        return prepared;
-      },
-    }),
     description: operation === "read"
       ? tool.description + " Continue paging only if the result gives a next offset. A later offset returns an empty page at EOF."
       : tool.description,

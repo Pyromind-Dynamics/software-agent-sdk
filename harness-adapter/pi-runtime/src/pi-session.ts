@@ -36,6 +36,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createPiModelRuntime, parseThinkingLevel, type PiModelConfig } from "./pi-model.js";
 import { createNoProgressGuardExtension } from "./no-progress-guard.js";
+import { preparationCorrections } from "./preparation-recovery.js";
 import { createNoSpinExtension } from "./no-spin-extension.js";
 import { createCompletionReviewExtension } from "./completion-review.js";
 import { createToolResultExtension } from "./tool-results.js";
@@ -623,7 +624,7 @@ export async function createPiSession(
         });
       }] : []),
       createToolResultExtension(recorder),
-      createNoProgressGuardExtension(recorder),
+      createNoProgressGuardExtension(recorder, echomind ? preparationCorrections : undefined),
       outputPreview(
         outputWorkspace, secrets, config.tools.filter(tool => !tool.interactive).map(tool => tool.name), outputAliases,
       ),

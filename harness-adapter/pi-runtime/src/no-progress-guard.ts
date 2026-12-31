@@ -1,6 +1,6 @@
 import type { ObservationRecorder } from "./observability/recorder.js";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
-import type { InlineExtension } from "@earendil-works/pi-coding-agent";
+import type { BeforeAgentStartEvent, ExtensionContext, InlineExtension } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./protocol.js";
 
 const REPEATED_RESULT_NOTICE = "[no new information: identical call and result]";
@@ -77,19 +77,34 @@ function isArgumentError(
   );
 }
 
+export interface CallCorrections {
+  reason(toolName: string, content: readonly ObservationBlock[]): string | undefined;
+  recover(event: BeforeAgentStartEvent, ctx: ExtensionContext): {
+    toolName: string; input: unknown; correction: string; systemPrompt: string;
+  } | undefined;
+}
+
 export function createNoProgressGuardExtension(
   recorder?: ObservationRecorder,
+  corrections?: CallCorrections,
 ): InlineExtension {
   return (pi) => {
     const outcomes = new Map<string, CallOutcome>();
     const blockedCalls = new Set<string>();
-    const invalidCalls = new Set<string>();
+    const invalidCalls = new Map<string, string>();
+    let recovered: ReturnType<CallCorrections["recover"]>;
+    if (corrections) pi.on("before_agent_start", (event, ctx) => {
+      recovered = corrections.recover(event, ctx);
+      if (recovered) return { systemPrompt: recovered.systemPrompt };
+    });
     pi.on("agent_start", () => {
       // A callback or user request can introduce new receipts even when the
       // tool arguments have not changed since the preceding run.
       outcomes.clear();
       blockedCalls.clear();
       invalidCalls.clear();
+      if (recovered) invalidCalls.set(callKey(recovered.toolName, recovered.input), recovered.correction);
+      recovered = undefined;
     });
 
     pi.on("tool_call", (event) => {
@@ -97,9 +112,10 @@ export function createNoProgressGuardExtension(
       const polling = isPolling(event.toolName, event.input);
       const outcome = outcomes.get(key);
       const invoke = () => {
-        if (invalidCalls.has(key)) {
+        const reason = invalidCalls.get(key);
+        if (reason) {
           blockedCalls.add(event.toolCallId);
-          return { block: true, reason: INVALID_ARGUMENTS_BLOCK_REASON };
+          return { block: true, reason };
         }
         if (outcome === undefined || outcome.repeats < REPEATED_CALL_BLOCK_AT) {
           return undefined;
@@ -139,7 +155,8 @@ export function createNoProgressGuardExtension(
       const priorRepeats = prior?.digest === digest && prior.failed === failed ? prior.repeats : 0;
       const retryable = failed && details?.retryable === true;
       const workspaceChanged = !failed && details?.workspace_changed === true;
-      const invalid = details?.invalid_arguments === true || isArgumentError(failed, event.content);
+      const correction = failed && !retryable ? corrections?.reason(event.toolName, event.content) : undefined;
+      const invalid = !!correction || details?.invalid_arguments === true || isArgumentError(failed, event.content);
       // Identical successful status reads are normal while the platform is busy.
       const skip = retryable || (polling && !failed && !invalid);
       const notice = !blockedCalls.has(event.toolCallId) && !skip && !workspaceChanged && !invalid &&
@@ -156,7 +173,7 @@ export function createNoProgressGuardExtension(
           outcomes.clear();
           return undefined;
         }
-        if (invalid) invalidCalls.add(key);
+        if (invalid) invalidCalls.set(key, correction ?? INVALID_ARGUMENTS_BLOCK_REASON);
         else outcomes.set(key, { digest, repeats: priorRepeats + 1, failed });
         if (!notice) return undefined;
         return {

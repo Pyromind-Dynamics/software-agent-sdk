@@ -84,7 +84,8 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         plan = by_name["set_preparation_plan"]
         plan["description"] = (
             "Required: entry_task_id (enabled first task from plan.tasks), plan. "
-            "For Train, wait for verified Init before calling this tool. "
+            "For Train, wait for verified Init. Include top-level training_method "
+            "and route_evidence alongside plan, also on repairs. "
             "Bind each Train file to a Train input resource covering its path "
             "or to a Dataset output with matching training_split. "
             "Omitting baseline_run_id never starts Init. "
@@ -191,7 +192,8 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             add(
                 "plan_validate",
                 f"Static preflight only. Pass the same arguments as {name}, "
-                "including plan and entry_task_id. Does not save, verify live files "
+                "including plan, entry_task_id and, for Train, training_method. "
+                "Does not save, verify live files "
                 "or start work.",
                 {**schema, "required": []},
             )
@@ -213,7 +215,7 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "description": (
                     "Only after a rejected draft. Resend top-level fields and "
                     "replace only changed plan sections. Lists replace in full. "
-                    "Use plan={} for an entry-only fix."
+                    "Use plan={} for a top-level fix."
                 ),
             },
         }
