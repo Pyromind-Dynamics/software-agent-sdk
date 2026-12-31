@@ -61,7 +61,7 @@ Markdown 代码围栏；无法提取对象时保留去除首尾空白的字符�
 `bbox_iou` 接收框列表，单框可为 `[x1,y1,x2,y2]`、包含 `bbox` / `box` 的对象，
 或包含 `x1,y1,x2,y2` 的对象。预测与 GT 必须对应同一图像并使用相同坐标系；
 算子直接计算坐标，不缩放或归一化，没有 `normalized`、`image_size` 参数。
-它不评价类别，类别需单独指标。
+它不评价类别，类别需单独指标。逐行文本框或同类匹配用 [Init 预测](../../model-evaluation-preparation/references/baseline-init.md) 配合同一评分脚本回放，保留原始标签。
 汇总沿用这些 rubric，无需新增配置：字符串 `field_equals` 生成分类混淆矩阵和各类
 Precision/Recall/F1、Macro-F1（按 GT 中出现的类别平均），并给出各真值类别的预测流向比例；矩阵未出现的组合计 0。
 缺失或非法输出、请求失败仍计入已知 GT 的 support，记为 unclassified，不会抬高召回率；
