@@ -348,3 +348,25 @@ test("a user steering an execution refreshes memory and cannot inherit temporary
     assert(!tools.includes(name), name);
   }
 });
+
+test("Main routes plan saves to an active handoff without enabling workspace writes", async () => {
+  const metrics = new ContextMetrics(100000);
+  const search = new ExecutionCatalog(metrics, true, true);
+  let lookup: any;
+  let active = search.reset(["handoff_to_platform", "tool_search", "write"]);
+  search.install({
+    registerTool: (tool: unknown) => { lookup = tool; },
+    getAllTools: () => active.map(name => ({name})),
+    getActiveTools: () => active,
+    setActiveTools: (next: string[]) => { active = next; },
+  } as any);
+  const find = async (query: string) => (await lookup.execute("id", {query})).details;
+  for (const query of ["set_preparation_plan", "plan save draft preparation", "set_iteration_plan"]) {
+    assert.deepEqual((await find(query)).available_now, ["handoff_to_platform"]);
+    assert(search.hidden("write"));
+  }
+  assert.equal(metrics.searches.loaded, 0);
+  assert.deepEqual((await find("save draft plan file")).available_now, ["write"]);
+  active = search.reset(["tool_search", "write"]);
+  assert.deepEqual(await find("set_preparation_plan"), {searchable: ["write"]});
+});

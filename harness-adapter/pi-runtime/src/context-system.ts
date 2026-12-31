@@ -149,10 +149,17 @@ export class ExecutionCatalog {
         const names = [...this.available];
         const q = query.trim().toLowerCase();
         const terms = q.split(/[\s,，、/]+/).filter(Boolean);
+        // A workspace write only creates a file, never a reviewable project
+        // plan. Suggest the existing relay without loading any business tool.
+        const viaPlatform = this.main && this.eligible.has("handoff_to_platform") &&
+            pi.getActiveTools().includes("handoff_to_platform") &&
+            (terms.includes("set_preparation_plan") || terms.includes("set_iteration_plan") ||
+              (terms.includes("plan") && terms.includes("save") &&
+                terms.some(t => ["draft", "preparation", "iteration"].includes(t)) && !terms.includes("file")));
         const found = names.includes(q) ? [q] : names.filter(name =>
           terms.some(t => (name + " " + this.keywords[name]).toLowerCase().includes(t)));
         const active = q === "*" || names.includes(q) ? [] : this.activeMatches(pi, terms);
-        const matches = q === "*" ? [] : [...new Set([...found.slice(0, 4), ...active.slice(0, 4)])];
+        const matches = viaPlatform ? ["handoff_to_platform"] : q === "*" ? [] : [...new Set([...found.slice(0, 4), ...active.slice(0, 4)])];
         const add = matches.filter(name => this.available.has(name) && !this.loaded.has(name));
         if (add.length) {
           const next = [...new Set([...pi.getActiveTools(), ...add])];
@@ -162,7 +169,11 @@ export class ExecutionCatalog {
         stats.calls++;
         stats.loaded += add.length;
         if (!matches.length && q !== "*") stats.misses++;
-        const details = matches.length ? { available_now: matches } : { searchable: names };
+        const details = viaPlatform ? {
+          available_now: matches,
+          hint: "Only Platform can save a plan for review. A workspace file is not a saved plan. " +
+            "Check the latest receipt before any retry. Do not repeat an unchanged or uncertain submission.",
+        } : matches.length ? { available_now: matches } : { searchable: names };
         return { content: [{ type: "text", text: JSON.stringify(details) }], details };
       },
     });
