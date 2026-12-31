@@ -8,7 +8,8 @@
 2. 用 `write` / `edit` 在 `public_data/<name>.py` 创建单个脚本；不得写会话根目录、知识库或 Skill 目录。
 3. 检查函数签名、返回类型、空输入和异常样本；能本地导入时做一次最小调用。本地模式用 `python3 -B` 核验普通 Reward 脚本，`$PYROMIND_SDK_PYTHON` 在 local 模式未设置。部分写入后先核对现有文件和摘要，不重复复制。
 4. 远端 Storage 已挂载为 `/workspace`，先确认真实目标目录，再将脚本写入或复制到该目录。
-   用文件大小和 SHA-256 核对目标文件与已验证脚本一致。
+   用文件大小和 SHA-256 核对目标文件与已验证脚本一致。保留写入回执中的完整子目录，避免从文件名重新拼接路径。
+   例如，自检时导入自定义模块 `reward_module` 后，用 `source = Path(reward_module.__file__).resolve(strict=True)` 和 `payload = source.read_bytes()` 取实际文件，打印 `source, len(payload), hashlib.sha256(payload).hexdigest()`。
 5. 只使用实际落位并核对过的 `/workspace/.../<name>.py`，拼成 `<storage_path>:<function_name>`。
 6. 文件落位或核对失败立即停止；不得猜测路径或先写 DSL 后补传。
 
