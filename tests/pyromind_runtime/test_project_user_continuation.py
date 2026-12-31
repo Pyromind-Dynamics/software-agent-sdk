@@ -1655,6 +1655,7 @@ async def test_successful_train_callback_groups_watch_checks_before_reporting(
     assert notice.trigger_turn == (case_name != "passive")
     facts = json.loads(notice.hidden_text)
     instruction = facts.get("reporting_instruction", "")
+    assert ("save_total_limit=0" in instruction) == (case_name == "train")
     assert ("managed checkpoint Watch" in instruction) == (case_name == "train")
     if case_name == "train":
         assert "training_analysis(operation=artifacts)" in instruction
