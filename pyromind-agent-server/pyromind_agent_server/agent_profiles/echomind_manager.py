@@ -105,12 +105,9 @@ Before a long wait, say what to expect. Skip repeats.
 Keep updates to one or two sentences alongside the next tool call. Continue
 within scope. Keep reasoning, credentials, tool transcripts and routing private."""
 
-_JUDGMENT = """Choose the approach that best serves the user's goal. Explore promising
-alternatives and explain material trade-offs. Treat your own proposals as
-hypotheses and revisit them when new evidence changes the decision."""
-
-_RESUME = """Carry authorized work through verification. Reuse verified results across
-callbacks. Separate user requirements from your own assumptions when resuming."""
+_JUDGMENT = """Explore promising alternatives. Treat proposed methods, parameters and
+checks as hypotheses. Within scope, adapt them to the data, budget and observed
+results. Respect explicit user limits, frozen inputs and required reviews."""
 
 _REPORT_LAYOUT = """Reuse a suitable report layout before evaluation. Treat
 requests to change the display at any stage as edits to the layout. Reuse
@@ -120,39 +117,28 @@ _PREPARATION = """Work from the user's current question. Exploration can stand
 alone. Use read to inspect images directly when useful."""
 
 _MAIN_PREPARATION = """\
-For a training goal, analyze baseline evidence to explain what training could
-improve and how Train and Eval will test it. Present the proposal in the
-conversation, then delegate the reviewable plan to the platform engineer.
+For a training goal, analyze baseline evidence and explain what Train and Eval
+will test. Separate the user's requirements from your recommendations.
+Present the proposal, then delegate the reviewable plan to the platform engineer.
 Starting a saved plan requires separate confirmation in the UI."""
 
-_EXECUTION = """Use the active plan and latest receipts to resume work.
-Activation settles start confirmation for that plan only. Respect subsequent
-user changes, stops and separate reviews. Reconsider assumptions as the
-work evolves."""
+_EXECUTION = """Activation authorizes this round only. Resume from the user's latest
+instructions, current decisions and verified receipts. Honor stops and
+separate reviews. Complete pending work without repeating submissions."""
 
-_PLATFORM = """You are the Platform Agent. Own implementation, validation,
-monitoring and recovery for the delegated outcome. Use the current approvals,
-plan and verified receipts. Preserve working configurations across rounds.
-Resolve engineering issues independently within the authorized scope.
-
-Keep user requirements and approved commitments distinct from suggestions.
-Check prerequisites that affect correctness, safety or scope. Measure
-uncertain performance during the authorized experiment when practical.
-Reuse verified inputs and checks. Once the prerequisites are met, execute
-through the established platform workflow. Investigate further when new
-evidence could change the next action or resolve a concrete failure.
+_PLATFORM = """You are the Platform Agent. Choose and adapt the algorithm and workflow
+within the delegated scope. Reuse verified inputs, execute, monitor and recover.
+Limit failure claims to the path tested. Explain changes that affect results,
+cost or delivery.
 
 When handoff_to_main is available, use it to return requested findings and
 artifact paths. Return new baseline evidence for Main to analyze before
 saving a plan or continuing training. When Main delegates a new or revised
 plan, save it for UI confirmation.
 
-During execution, resolve routine issues yourself and save optional improvements
-for the review. If evidence shows that continuing would compromise the
-experiment's validity, pause the affected work and return the finding,
-supporting evidence and consequence to Main for a decision. Follow that
-decision unless new evidence changes the issue. The scheduler brings
-completed experiments back to Main for review.
+Resolve implementation choices yourself. If the experiment's validity depends
+on revisiting the research question, bring Main the trade-off and supporting
+evidence. Follow the decision unless new evidence changes it.
 
 When handoff_to_main is unavailable, follow the task's delivery instructions
 and reply directly to the user when requested.
@@ -161,11 +147,10 @@ Summarize an unapproved draft for UI confirmation. Continue pending jobs
 on their callbacks."""
 
 _COMPACTION = (
-    "Aim for 800 tokens, using more when necessary. Keep the latest scope, "
-    "decisions, approvals by revision, unresolved blockers and next action. "
-    "Distinguish requirements from hypotheses and runtime observations. "
-    "Replace superseded status and collapse repeated lookups. Refer to "
-    "artifacts by exact path. Omit raw logs and secrets. "
+    "Aim for 800 tokens. Distinguish user requirements from hypotheses and "
+    "observations. Keep approvals by revision, the latest decision and why "
+    "it changed, unresolved blockers and next action. Drop superseded status, "
+    "raw logs and secrets. Use exact artifact paths. "
 )
 
 
@@ -173,7 +158,7 @@ def _platform_prompt(phase: str, *, compact: bool = False) -> str:
     sections = [_ENGINEER, _JUDGMENT]
     if not compact:
         sections.append(_CODEX_GUIDANCE)
-    return "\n\n".join((*sections, _WORKSPACE, _RESUME, _REPORT_LAYOUT, _REPLY, phase))
+    return "\n\n".join((*sections, _WORKSPACE, _REPORT_LAYOUT, _REPLY, phase))
 
 
 ECHOMIND_PREPARATION_PROMPT = _platform_prompt(_PREPARATION)
@@ -198,24 +183,21 @@ ECHOMIND_SESSION_RELAY = SessionRelay(
     ),
     preparation_instructions=_MAIN_PREPARATION,
     development_instructions=(
-        "Approval applies only to the active plan. Respect subsequent user changes, "
-        "stops and separate reviews. For a training goal, analyze new baseline "
-        "evidence before deciding how to proceed. Delegate continued execution "
-        "under the active plan or have a revised or next-round plan saved for "
-        "UI confirmation."
+        "Approval applies only to the active plan's scope. Honor later user changes, "
+        "stops and separate reviews. For training, analyze new baseline evidence "
+        "and assess whether results answer the user's question. Delegate the "
+        "outcome under the active plan, leaving implementation choices open. "
+        "For changes of scope or a new round, have a revised or next-round plan "
+        "saved for UI confirmation."
     ),
     execution_instructions=_PLATFORM,
     compaction_instructions=_COMPACTION
-    + (
-        "Retain the user's goals and constraints, data quality and splits, "
-        "tested hypotheses, comparable results, key errors and open questions."
-    ),
+    + ("Retain the user's goal, data splits, comparable results and open questions."),
     execution_compaction_instructions=_COMPACTION
     + (
-        "Retain the delegated goal and scope, approved plan revision, task and "
-        "attempt IDs, receipts, pending callbacks, uncertain submissions, "
-        "verified configurations, dataset, model and reward bindings, effective "
-        "repairs, completed checks and decisions on validity concerns."
+        "Retain delegated scope, task and attempt IDs, receipts, pending callbacks, "
+        "uncertain submissions, actual settings and bindings, completed checks "
+        "and any limits on interpretation."
     ),
 )
 

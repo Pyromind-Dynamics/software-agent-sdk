@@ -993,6 +993,9 @@ def test_shared_execution_rules_do_not_dispatch_on_agent_or_role_names():
     for filename in (
         "application/conversation_runtime.py",
         "application/experiments.py",
+        "application/plan_execution.py",
+        "application/plan_task_update.py",
+        "application/project_memory.py",
         "application/snapshot_projector.py",
         "infrastructure/sql_preparation.py",
         "infrastructure/file_product_store.py",
@@ -1016,6 +1019,27 @@ def test_shared_execution_rules_do_not_dispatch_on_agent_or_role_names():
                 if isinstance(value, ast.Constant) and isinstance(value.value, str)
             }
             assert not (discriminants and literals & names), (path, node.lineno)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "pyromind-runtime/pyromind_runtime/application/preparation.py",
+        "pyromind-common/pyromind_common/platform/workflows.py",
+        "pyromind-common/pyromind_common/platform/training_data.py",
+    ],
+)
+def test_training_input_checks_are_independent_of_agent_identity(source):
+    # Input roles (dataset, model) describe the data. Agent selection belongs
+    # to the profile and must not be consulted to validate a training graph.
+    identity = {"profile", "profile_id", "scenario", "agent", "agent_id", "role_id"}
+    for node in ast.walk(ast.parse((ROOT / source).read_text())):
+        if isinstance(node, (ast.If, ast.IfExp, ast.Compare)):
+            test = node if isinstance(node, ast.Compare) else node.test
+            for value in ast.walk(test):
+                if isinstance(value, (ast.Name, ast.Attribute)):
+                    key = value.id if isinstance(value, ast.Name) else value.attr
+                    assert key not in identity, (source, value.lineno)
 
 
 def test_preparation_exposes_only_review_state_and_catalog():

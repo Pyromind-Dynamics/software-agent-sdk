@@ -13,6 +13,7 @@ from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.protocol import encode_frame
 from pyromind_runtime.application.plan_execution import (
     PLAN_PATH,
+    merge_plan_task_update,
     plan_executions,
     read_plan_tasks,
     validate_plan_write,
@@ -156,6 +157,70 @@ def test_unsubmitted_train_block_carries_validated_evidence(project, snapshot, e
     for bad in ({"status": "unknown"}, {"evidence": " "}, {"reason": ""}):
         with pytest.raises(ValueError):
             record({**action, **bad})
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_repair_reuses_attempt_and_clears_old_train_action(project, snapshot, legacy):
+    block = {
+        "status": "required_check",
+        "reason": "Check the reader",
+        "evidence": "unsupported optional field",
+    }
+    ledger = json.loads(initial_plan_text(project))
+    evidence = ["/workspace/.pyromind-agent/c/public_data/preflight.json"]
+    ledger["runtime"]["tasks"]["train"] = {
+        "business_status": "blocked",
+        "next_action": block,
+        "evidence_paths": evidence,
+    }
+    [waiting] = plan_executions(project, read_plan_tasks(json.dumps(ledger), project))
+    snapshot = snapshot.model_copy(update={"experiment_executions": (waiting,)})
+    if legacy:
+        ledger["runtime"]["tasks"]["train"].update(
+            business_status="in_progress", next_action=json.dumps(block)
+        )
+    text = json.dumps(ledger)
+
+    repaired = PlanTaskUpdate(
+        task_id="train",
+        plan_sequence=2,
+        business_status="in_progress",
+        decision="Removed the unsupported field",
+    )
+    with pytest.raises(ValueError, match="Cannot start attempt 2"):
+        update_plan_task(
+            text, project, snapshot, repaired.model_copy(update={"attempt": 2})
+        )
+    compact = merge_plan_task_update(
+        text,
+        {
+            "project_id": project.project_id,
+            "plan_sequence": project.plan_sequence,
+            "task_id": repaired.task_id,
+            "attempt": 1,
+            "changes": {"business_status": "in_progress"},
+        },
+        project,
+        current_attempt=1,
+    )
+    assert "next_action" not in json.loads(compact)["runtime"]["tasks"]["train"]
+    text, result = update_plan_task(text, project, snapshot, repaired)
+    row = json.loads(text)["runtime"]["tasks"]["train"]
+    assert "next_action" not in row
+    assert row["evidence_paths"] == evidence
+    assert result["decision"] == repaired.decision
+    [resumed] = plan_executions(
+        project, read_plan_tasks(text, project), registered=(waiting,)
+    )
+    assert resumed.run_id == waiting.run_id
+    assert resumed.train_block is None and resumed.waiting_reason is None
+    follow_up = repaired.model_copy(update={"next_action": "Validate the new graph"})
+    text, _ = update_plan_task(text, project, snapshot, follow_up)
+    text, _ = update_plan_task(text, project, snapshot, repaired)
+    assert (
+        json.loads(text)["runtime"]["tasks"]["train"]["next_action"]
+        == follow_up.next_action
+    )
 
 
 def test_workflow_evidence_resolves_only_public_files_in_this_conversation(

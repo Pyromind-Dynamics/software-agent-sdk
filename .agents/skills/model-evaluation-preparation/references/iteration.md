@@ -9,14 +9,14 @@ training_data.splits.train 指向同一文件。固定验证集独立绑定，�
 需要清洗、转换、标注或筛选时使用 Dataset → Train → Eval，按本轮 reader 与 Reward 约定导出；
 Train 绑定选定的模型产物，LoRA 同时保留对应基模；Eval 使用同版 Reward、同一评测集
 比较本轮起点和 RL 候选。切换冻结版本时用[原 Init 预测重评分](../../inference-evaluation/references/reward-rescoring.md)绑定同版基线。
-新轮次使用新的阶段和任务 ID，保留已有计划、任务状态和产物；技术修复递增原任务 attempt。
+新轮次使用新的阶段和任务 ID，保留已有计划、任务状态和产物。
 已有 Project 的当前工作结束后，用 `set_iteration_plan(plan, entry_task_id)` 保存下一轮计划，
 展示本轮数据和参数变化，结束回合等待用户在 UI 确认。确认前不提交新任务；确认后 Runtime
 切换执行上下文，保留旧计划和结果。版本记录中的 new_iteration 不会创建执行任务。
 计划记录切换依据、模型来源、奖励版本和本轮停止条件，沿用范围内的训练授权。
 SFT 下一轮要求重新跑基线时，新增启用的 init 阶段和 bench 任务，将 entry_task_id 指向它，绑定本轮基模和原验证集，留空该阶段的 stage_executions。确认后按[已激活 SFT 项目重新执行 Init](../../inference-evaluation/references/iteration-baseline.md#已激活-sft-项目重新执行-init)提交。复用旧基线时直接从后续任务开始，或在 stage_executions 中明确绑定原 Init。
-同轮更换数据、训练配置或验收范围时，用 `set_iteration_plan(revise_current_round=true)`
-提交剩余完整计划，使用新任务 ID 和已核验资源，保留历史并等待界面确认。台账备注不能更改审批。
+本轮范围内的算法、参数和检查按实际证据调整，继续[当前任务](../../workflow-execution/SKILL.md)。`iteration.can_revise` 仅指计划修订资格。
+变更授权范围或单独审核的绑定时，按 `sdk_query(context).iteration` 核对修订条件。用 `set_iteration_plan(revise_current_round=true)` 提交剩余完整计划，使用新任务 ID 和已核验资源，等待界面确认。
 SFT 提交前发现绑定的训练文件与目标不符时，用 record_plan_task 标为 blocked，next_action 传入含 status=check_failed、reason 和 evidence 的对象，写清实际差异。
 当 sdk_query(context).iteration.next_action 为 verify_training_data_revision 时，绑定核验通过的新训练文件，保留原 Init 和验证集，按同轮修订保存待确认计划。查重未通过时先核对原回执。没有平台任务时无需用户取消训练。
 核对 GRPO 参数时，优先同轮读取 knowledge/nodes/GRPOTrainingExtraConfigBuilderNode/GRPOTrainingExtraConfigBuilderNode.md 和 knowledge/nodes/ModelTrainGRPONode/ModelTrainGRPONode.md。前者约束 max_steps、num_generations 和生成长度，后者定义训练输入。已有有效节点说明时复用，缺失时用 sdk_query 的 get_node_info 查实际节点名。

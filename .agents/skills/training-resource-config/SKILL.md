@@ -13,9 +13,7 @@ description: >-
 参数可以增大、减小或沿用，由当前任务的证据决定。
 
 生成或修改训练配置前，读取 [参数决策准则](references/decision-rules.md)。
-每个显式参数记录「取值、依据、影响、验证状态」；相关固定字段可以合并说明。
-继承已有值也要确认适用性，示例值和平台默认值不能代替选择理由。
-区分估算与实测，字段校验通过不等于已验证不 OOM。
+说明影响效果、成本或交付的设置及取舍，区分估算与实测。
 
 ## 决策入口
 
@@ -76,11 +74,9 @@ print(schedule)
 
 ## 平台执行边界
 
-准备阶段只查 [训练节点契约](../../../knowledge/nodes/TrainingConfigBuilderNode/TrainingConfigBuilderNode.md)，
-不读取尚未开放的工作流生成技能。进入 Project 执行阶段并启用该技能后，结合
-[节点映射](../generate-workflow-dsl/references/workflow-contracts.md) 和实时校验核对节点字段。
-知识库使用逻辑路径 `knowledge/nodes/TrainingConfigBuilderNode/TrainingConfigBuilderNode.md` 读取。
-不编造未暴露的验证 batch、精度或 warmup 字段，不通过终端探索平台源码补造契约。
+在承诺固定参数前，按需查 `knowledge/nodes/` 中对应的节点契约或 `sdk_query(get_node_info)`。
+建议值无法指定时可调整或省略。用户固定的参数无法满足时说明差异。
+执行时按[节点映射](../generate-workflow-dsl/references/workflow-contracts.md) 和实时校验核实字段，不通过终端探索平台源码补造契约。
 
 只要求生成/校验工作流时，交付候选配置和依据即可。已有获准试跑时，
 在预算内覆盖较长样本、完整优化器更新和验证生成，依据峰值显存、吞吐与效果修正配置。

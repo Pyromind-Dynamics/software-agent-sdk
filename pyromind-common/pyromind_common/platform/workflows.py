@@ -643,9 +643,6 @@ def _check_training_data(
             continue
         assert reader is not None
         messages = reader_type == "DatasetConfigBuilderMessageNode"
-        config = reader.get("config", {})
-        reader_config = config
-        splits = {}
         extra = source(identity, "dataset_extra_config") or {}
         collator_entry = normalized_collator(
             extra.get("config", {}).get(
@@ -672,11 +669,13 @@ def _check_training_data(
         if training_data and collator_entry != training_data.collator_entry:
             raise ValueError(
                 f"{method} collator differs from the reviewed training_data. "
-                "Keep the reviewed entry. If none was declared, omit the "
-                "explicit override on DatasetExtraConfigBuilderNode."
+                "Use the approved custom entry or leave the override unset "
+                "when no custom code was approved."
             )
         if reader_probe:
             continue
+        reader_config = reader.get("config", {})
+        splits = {}
         require_inline_images = messages and collator_entry is None
         field = reader_config.get("messages_field", "messages")
         for port in ("train_data_path", "val_data_path"):
@@ -751,58 +750,55 @@ def _check_training_data(
                             "Use the Vision reader for a top-level images column."
                         )
 
-        fields = (
-            {"messages_field": reader_config.get("messages_field", "messages")}
-            if messages
-            else {
-                **(
-                    {"user_prompt_field": reader_config["user_prompt_field"]}
-                    if reader_config.get("user_prompt_field")
-                    else {}
-                ),
-                "assistant_response_field": reader_config.get(
-                    "assistant_response_field", "gt"
-                ),
-                **(
-                    {"image_field": reader_config.get("image_field", "")}
-                    if reader_type == "DatasetConfigBuilderVisionNode"
-                    else {}
-                ),
-                **(
-                    {"system_prompt_field": reader_config["system_prompt_field"]}
-                    if reader_config.get("system_prompt_field")
-                    else {}
-                ),
-            }
-        )
-        if (
-            messages
-            and collator_entry
-            and training_data
-            and "image_field" in training_data.train_fields
-        ):
-            fields["image_field"] = training_data.train_fields["image_field"]
-        if training_data is not None:
+        if messages:
+            fields = {"messages_field": field}
             if (
-                (set(splits) != set(training_data.splits) - {"test"})
-                or fields != training_data.train_fields
-                or any(
-                    to_storage_api_path(path)
-                    != to_storage_api_path(training_data.splits.get(split, "/invalid"))
-                    for split, path in splits.items()
-                )
+                collator_entry
+                and training_data
+                and "image_field" in training_data.train_fields
             ):
+                fields["image_field"] = training_data.train_fields["image_field"]
+        else:
+            fields = {
+                key: reader_config[key]
+                for key in ("user_prompt_field", "system_prompt_field")
+                if reader_config.get(key)
+            }
+            fields["assistant_response_field"] = reader_config.get(
+                "assistant_response_field", "gt"
+            )
+            if reader_type == "DatasetConfigBuilderVisionNode":
+                fields["image_field"] = reader_config.get("image_field", "")
+
+        reviewed_fields = None
+        if training_data is not None:
+            if {k: to_storage_api_path(v) for k, v in splits.items()} != {
+                k: to_storage_api_path(v)
+                for k, v in training_data.splits.items()
+                if k != "test"
+            }:
                 raise ValueError(
-                    f"{method} data or reader differs from the reviewed training_data; "
-                    "update the plan before submitting"
+                    f"{method} inputs differ from the registered training splits"
                 )
-        spec = training_data or TrainingDataSpec(
-            splits=splits,
-            train_fields=fields,
-            message_media="top_level" if messages and collator_entry else "inline",
-            collator_entry=collator_entry,
+            # Keep the held-out split and isolation policy. Verify a changed
+            # reader against the reviewed examples in the same data scan.
+            spec = training_data
+            if fields != spec.train_fields:
+                if digests or collator_entry:
+                    reviewed_fields = spec.train_fields
+                spec = TrainingDataSpec.model_validate(
+                    {**spec.model_dump(), "train_fields": fields}
+                )
+        else:
+            spec = TrainingDataSpec(
+                splits=splits,
+                train_fields=fields,
+                message_media="top_level" if messages and collator_entry else "inline",
+                collator_entry=collator_entry,
+            )
+        result = verify_training_data(
+            spec, WORKSPACE_ROOT, reviewed_fields=reviewed_fields
         )
-        result = verify_training_data(spec, WORKSPACE_ROOT)
         for key, digest in digests.items():
             observed = (
                 result["media_sha256"]
@@ -825,7 +821,7 @@ def _check_training_data(
                     for split, path in spec.mounted_splits(WORKSPACE_ROOT).items()
                     if split != "test"
                 },
-                fields=fields,
+                fields=spec.train_fields,
                 capacity=int(limits.get("max_seq_length", 4096)),
                 reserve=int(rollout.get("max_completion_length", 2048)) if grpo else 0,
                 prompt_limit=int(rollout.get("max_prompt_length", 2048))
@@ -1418,9 +1414,10 @@ def submit_workflow(
     ):
         raise ValueError("Test mode requires the workflow_debug callback address")
     managed_eval = os.environ.get("PYROMIND_EVAL_SUBAGENT_ONLY") == "1"
+    has_trainer = has_checkpoint_trainer(workflow)
     if (
         managed_eval
-        and has_checkpoint_trainer(workflow)
+        and has_trainer
         and (
             execution is None
             or not execution.requires_checkpoint_watch
@@ -1461,10 +1458,11 @@ def submit_workflow(
                     "Train policy"
                 )
         _check_dataset_sample(workflow, dataset_sample_dir)
-    if not has_checkpoint_trainer(workflow) and any(
+    reader_probe = not has_trainer and any(
         node.get("data", {}).get("nodeType") == _GRPO_READER
         for node in workflow.get("nodes", [])
-    ):
+    )
+    if reader_probe:
         if execution is not None and execution.requires_checkpoint_watch:
             raise ValueError(
                 "GRPO reader validation cannot use Train's callback. For an "
@@ -1618,7 +1616,7 @@ def submit_workflow(
                     grpo=True,
                     digests=execution.training_digests if execution else {},
                 )
-            else:
+            elif not reader_probe or execution is not None:
                 _check_sft_training_data(
                     workflow, spec, execution.training_digests if execution else None
                 )

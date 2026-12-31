@@ -2477,6 +2477,44 @@ async def test_train_recheck_is_bound_to_the_unsubmitted_attempt(stopped_project
     assert not current.platform_task_id
 
 
+@pytest.mark.parametrize(
+    ("status", "can_continue"),
+    [
+        ("required_check", True),
+        ("check_failed", True),
+        ("user_decision", False),
+        ("submission_uncertain", False),
+    ],
+)
+async def test_train_repair_does_not_override_user_or_receipt_holds(
+    stopped_project, status, can_continue
+):
+    case = stopped_project
+    _blocked_training_attempt(case)
+    case.row["next_action"] = {
+        "status": status,
+        "reason": "Check the effective configuration",
+        "evidence": "preflight.json",
+    }
+    [run] = plan_executions(case.project, [case.row])
+    case.runtime._record_execution(case.store, run)
+    (case.store.conversation_dir / PLAN_PATH).write_text(
+        json.dumps({"tasks": [case.row]})
+    )
+    [entry] = await _start_user_turn(
+        case,
+        UserMessageCommand(
+            command_id="check",
+            immediate=True,
+            content=(TextContent(text="Check progress"),),
+        ),
+    )
+    assert entry["is_current_turn"] is can_continue
+    assert entry["attempt"] == run.plan_attempt
+    assert not entry["platform_task_ids"]
+    assert not case.store.load_snapshot().experiment_queue
+
+
 async def test_train_block_resolution_distinguishes_user_decisions_and_receipts(
     stopped_project,
 ):

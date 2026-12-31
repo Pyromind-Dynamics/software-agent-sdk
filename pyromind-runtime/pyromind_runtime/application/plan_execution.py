@@ -1232,9 +1232,10 @@ def plan_evidence_instruction(project: ProjectView, task_id: str | None = None) 
     tasks = [t for t in project.plan.tasks if task_id is None or t.id == task_id]
     notes = [
         f"Plan {project.plan_sequence} in {PLAN_PATH}. Check current receipts first. "
-        "Never retry an uncertain submission. Record verified local outputs "
-        "or blockers via record_plan_task (legacy: update only this ledger row). "
-        "Runtime binds submissions and reports."
+        "Within user scope, adapt proposed steps and settings to actual inputs "
+        "and evidence. Keep explicit user limits and reviewed bindings. "
+        "Never retry an uncertain submission. Use record_plan_task for material "
+        "decisions, verified local outputs or blockers. Runtime binds jobs and reports."
     ]
     if any(t.id == project.sft_init_task_id for t in tasks):
         notes.append(
@@ -1263,39 +1264,52 @@ def plan_evidence_instruction(project: ProjectView, task_id: str | None = None) 
         )
     if any(t.kind == "train_run" for t in tasks):
         notes.append(
-            "Train: use project_task_out_id(**execution['project_task_out_id_args']) "
-            "from sdk_query(context) for the current attempt in platform mode. "
-            "The keywords are project_id, task_id, attempt, task_kind='workflow_run'. "
-            "train_run is a plan kind. plan_task_id belongs to studio_task_status. "
-            "For a managed Train, reuse checkpoint_watch.directory if registered. "
-            "Otherwise use checkpoint_watch.suggested_directory for Watch and "
-            "Train output_path unless a different output was specified. Never "
-            "copy paths from previous training runs. "
-            "Managed LoRA needs ModelConfigBuilderNode.model_path set directly "
-            "to the approved, verified /workspace/ model directory. Registry IDs "
-            "and download node outputs cannot be merged. For the approved Init "
-            "base, use baseline_model_path from sdk_query(context) when present. "
-            "Verify identity and weights with inspect_training_model(model_path) "
-            "from pyromind_common.platform.training_data in sdk_local. Avoid "
-            "handwritten file checks. Never require chat_template.jinja. "
-            "Submission checks the offline processor on actual vision inputs. "
-            "Preserve the approved plan and check bound Reward if present. "
+            "Train: use current project_task_out_id_args from sdk_query(context) "
+            "in platform mode (task_kind='workflow_run'). Check bound Reward. "
+            "Managed Train output_path must match checkpoint_watch.directory. "
+            "For a new Watch use checkpoint_watch.suggested_directory unless "
+            "another fresh path was specified. Managed LoRA needs the verified "
+            "/workspace/ directory directly in ModelConfigBuilderNode.model_path. "
+            "Use baseline_model_path for the approved Init base when available. "
+            "Check identity and weights with inspect_training_model(model_path) "
+            "from pyromind_common.platform.training_data in sdk_local."
         )
     if any(t.training_data for t in tasks):
         notes.append(
             "Use only resolved_training_splits for Train reader paths. "
             "The SDK compares sdk_rechecks entries against approved bytes during "
-            "submission. Do not repeat full scans or hard-code digests. If needed "
-            "read dataset_sha256 and evaluation_config.task_prompt directly from "
-            "baseline_manifest_path. A fallback prompt is not a template for "
-            "mapped messages. Check their roles and order separately. "
-            "When val is absent, omit val_data_path. training_validation is the "
-            "Watch input and may contain no answers. On a fresh canvas write "
-            "the DSL first; read an old workflow.py only if known to exist. "
+            "submission. Do not repeat full scans or hard-code digests. "
+            "Verify the actual reader mapping. When val is absent, omit "
+            "val_data_path. training_validation is the Watch input and may "
+            "contain no answers."
         )
     if any(t.kind == "analysis" and t.report_output for t in tasks):
         notes.append("Supply evidence_paths as pending until report registration.")
     return " ".join(notes) + " "
+
+
+def decode_plan_action(value: object) -> object:
+    # Older ledgers serialized Train blocks as JSON strings.
+    if isinstance(value, str) and value.lstrip().startswith("{"):
+        try:
+            return json.loads(value)
+        except ValueError:
+            pass
+    return value
+
+
+def merge_runtime_task(record: dict, changes: dict) -> dict:
+    merged = {**record, **changes}
+    if (
+        changes.get("business_status") not in (None, "blocked")
+        and "next_action" not in changes
+    ):
+        old = decode_plan_action(record.get("next_action"))
+        if record.get("business_status") == "blocked" or (
+            isinstance(old, dict) and old.get("status") in _TRAIN_BLOCK_STATUSES
+        ):
+            merged.pop("next_action", None)
+    return merged
 
 
 def merge_plan_task_update(
@@ -1409,8 +1423,7 @@ def merge_plan_task_update(
             **changes,
             "verified_outputs": {**row.get("verified_outputs", {}), **paths},
         }
-    row.update(changes, attempt=attempt)
-    records[task_id] = row
+    records[task_id] = merge_runtime_task(row, {**changes, "attempt": attempt})
     merged = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False)
     if len(merged.encode()) > 1024 * 1024:
         raise ValueError("Plan exceeds 1 MiB. Move evidence into separate files")
@@ -2056,6 +2069,16 @@ def report_input_paths(
     )
 
 
+def _approved_tasks(project: ProjectView) -> dict[str, ExperimentTask]:
+    enabled = {s.id for s in project.plan.stages if s.enabled and not s.placeholder}
+    excluded = project.pending_task_ids.union(project.superseded_task_ids)
+    return {
+        task.id: task
+        for task in project.plan.tasks
+        if task.stage_id in enabled and task.id not in excluded
+    }
+
+
 def independent_plan_steps(
     project: ProjectView,
     snapshot: ConversationSnapshot,
@@ -2063,7 +2086,7 @@ def independent_plan_steps(
     *,
     completed_native_evaluations: set[str] | None = None,
 ) -> Iterator[tuple[ExperimentTask, dict[str, str], ExperimentExecutionView | None]]:
-    """Run ordered execution work and ready analysis work on separate tracks."""
+    """Prefer plan order among ready inputs, with one main dispatch at a time."""
     current: dict[str, ExperimentExecutionView] = {}
     for run in snapshot.experiment_executions or ():
         if (
@@ -2078,8 +2101,7 @@ def independent_plan_steps(
     if baseline := preparation_baseline_execution(project):
         current.setdefault(baseline.task_id, baseline)
     resources = {item.id: item.reference for item in project.plan.resources}
-    enabled = {s.id for s in project.plan.stages if s.enabled and not s.placeholder}
-    tasks = {task.id: task for task in project.plan.tasks if task.stage_id in enabled}
+    tasks = _approved_tasks(project)
     external = {t.task_id: t for t in snapshot.external_tasks}
 
     def execution_completed(run: ExperimentExecutionView) -> bool:
@@ -2112,7 +2134,6 @@ def independent_plan_steps(
         if isinstance(row, dict) and isinstance(row.get("id"), str)
     }
     main_open = True
-    completed_main = set()
     for task in tasks.values():
         child = task.kind == "analysis" and task.report_output is not None
         row = ledger.get(task.id, {})
@@ -2136,7 +2157,6 @@ def independent_plan_steps(
             )
         run = current.get(task.id)
         if not child and run and execution_completed(run):
-            completed_main.add(task.stage_id)
             continue
         if child:
             if task.stage_id not in completed_stages and not any(
@@ -2145,7 +2165,7 @@ def independent_plan_steps(
                 continue
         else:
             eligible = main_open and (
-                bool(completed_main) or bool(run and (run.plan_attempt or 1) > 1)
+                bool(completed_stages) or bool(run and (run.plan_attempt or 1) > 1)
             )
             main_open = False
             if not eligible:
@@ -2177,6 +2197,7 @@ def independent_plan_steps(
             analysis = run
         if run and (
             run.platform_task_id
+            or run.platform_task_ids
             or run.report_input_paths
             or run.registered_report_ids
             or (
@@ -2221,6 +2242,14 @@ def independent_plan_steps(
                 producer = current.get(item.task_id)
                 declaration = tasks.get(item.task_id)
                 if not producer or producer.state != "succeeded" or not declaration:
+                    # A pending consumer can appear before its producer. Live
+                    # submissions and explicit stops still own the main slot.
+                    if (
+                        not child
+                        and declaration
+                        and (not producer or producer.state == "queued")
+                    ):
+                        main_open = True
                     break
                 report = declaration.report_output
                 if (
@@ -2265,16 +2294,10 @@ def next_approved_task(
         if isinstance(row, dict) and isinstance(row.get("id"), str)
     }
     completed = records.get(completed_task_id, {})
-    primary_reports = {
-        task.id for task in project.plan.tasks if task.report_output is not None
-    }
+    tasks = _approved_tasks(project)
     if (
-        completed.get("business_status") != "completed"
-        or (
-            ready_deliveries is not None
-            and completed_task_id in primary_reports
-            and completed_task_id not in ready_deliveries
-        )
+        completed_task_id not in tasks
+        or completed.get("business_status") != "completed"
         or not isinstance(completed.get("verified_outputs"), dict)
         or not completed["verified_outputs"]
         or any(
@@ -2286,24 +2309,11 @@ def next_approved_task(
         )
     ):
         return None
-    enabled = {
-        stage.id
-        for stage in project.plan.stages
-        if stage.enabled and not stage.placeholder
-    }
     resources = {item.id: item.reference for item in project.plan.resources}
-    for task in project.plan.tasks:
-        if task.stage_id not in enabled:
-            continue
+    for task in tasks.values():
         row = records.get(task.id, {})
         status = _business_status(row) if "business_status" in row else "pending"
         if status == "completed":
-            if (
-                ready_deliveries is not None
-                and task.id in primary_reports
-                and task.id not in ready_deliveries
-            ):
-                return None
             continue
         if (
             status != "pending"
@@ -2311,10 +2321,19 @@ def next_approved_task(
             or row.get("actual_platform_task_id")
         ):
             return None
+        if any(
+            i.task_id in tasks
+            and _business_status(records.get(i.task_id, {})) in (None, "pending")
+            for i in task.inputs
+        ):
+            continue
         inputs = {}
         for item in task.inputs:
             path = resources.get(item.resource_id or "")
             if item.task_id:
+                producer = tasks.get(item.task_id)
+                if not producer:
+                    return None
                 upstream = records.get(item.task_id, {})
                 outputs = upstream.get("verified_outputs")
                 if upstream.get("business_status") != "completed" or not isinstance(
@@ -2323,7 +2342,11 @@ def next_approved_task(
                     return None
                 if (
                     ready_deliveries is not None
-                    and item.task_id in primary_reports
+                    and (report := producer.report_output)
+                    and (
+                        item.output_name == report.name
+                        or frozen_checkpoint_training(project, producer) is not None
+                    )
                     and item.task_id not in ready_deliveries
                 ):
                     return None

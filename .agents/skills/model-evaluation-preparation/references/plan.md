@@ -56,7 +56,7 @@ Dataset 尚未生成的输入也填写约定的绝对 `/workspace/...` 路径；
 通过后可直接规划 Train → Eval。需要清洗、转换、标注或重切分时保留 Dataset，
 Train 声明处理后的文件，待上游产物就绪后在训练提交前校验。校验失败时依据错误修正数据或读取配置。
 无论是否经过 Dataset，提交时都会按实际训练输入重验；旧的校验记录不能替代它。
-经用户确认的训练重采样需在 `training_data` 中声明 `allow_train_oversampling=true`；仅允许训练集内重复，val/test 仍须唯一且隔离。Dataset 导出应保持计划约定的读取字段；变更读取格式需重新核对训练配置。
+经用户确认的训练重采样需在 `training_data` 中声明 `allow_train_oversampling=true`，仅允许训练集内重复，val/test 仍须唯一且隔离。调整字段映射时，保留已审数据和自定义入口，核对实际输入、媒体顺序和监督信号一致。
 
 ### 比较结果的依赖
 
@@ -76,7 +76,7 @@ Train 声明处理后的文件，待上游产物就绪后在训练提交前校�
 
 ### 计划与执行
 
-计划写明目标、真实输入与交付物。用 `plan.constraints` 记录用户要求和已确认的约束，任务 `description` 说明目的和必要执行条件。训练读取字段供数据校验使用，其余实现细节留到执行时决定。
+计划写明目标、输入与交付物。`plan.constraints` 仅记录用户明确限制和产品要求。任务 `description` 区分真实依赖和建议做法。无需独立交付的检查留在任务内，按实际需要取舍。
 技术假设可写入 `plan.hypotheses`（每项用 `claim` 描述），待解问题写入 `plan.open_questions`，实验中要观测的指标和调整依据写入 `plan.next_steps`。仅将确实阻止推进的问题列为 `blockers`。
 复用已核验的结果。路线、评分标准和资源估算已足够时提交计划，只有影响下一步决策或解决实际错误时才补查。
 entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用有实际位置的资源。
@@ -106,7 +106,7 @@ entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用�
 
 提交计划后向用户概述方案，等待用户在界面确认。确认后 Runtime 派发 Project 入口并装配执行工具。
 Project 激活后使用 `record_plan_task`，按 `plan_sequence`、`task_id` 和 `attempt` 更新单个任务。Runtime 从平台回执关联任务 ID，负责登记训练模型、托管 Eval 结果和报告。仅旧版不支持结构化更新时，保留会话内 `public_data/workflowPLAN.json` 的当前计划头，按任务 ID 更新 `runtime.tasks`。
-执行中按任务 ID 记录当前 `attempt` 和实际执行状态。
+执行中随进度用 `decision` 和 `evidence_paths` 记录影响结论、成本或交付的调整及依据。
 例如，任务 `clean` 核验执行产物后，记录 `business_status: "completed"`、当前 `attempt` 和 `verified_outputs`。产物按计划声明的名称记录已核验的绝对路径。
 例如 `"verified_outputs": {"train_messages": "/workspace/run/train.jsonl"}`，每个值只能是 `/workspace/` 绝对路径字符串，不能嵌套对象。
 条数、哈希等元数据另存证据文件，在 `evidence_paths` 中记录文件路径。

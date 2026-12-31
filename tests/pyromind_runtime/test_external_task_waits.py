@@ -272,9 +272,18 @@ async def test_session_relay_preserves_mode_and_origin_across_activation(
         active = runner.start.await_args.args[0]
         assert ("session_relay" in active) == paired
         if paired:
-            prompt = active["session_relay"]["system_prompt"]
+            resumed = active["session_relay"]
+            prompt = resumed["system_prompt"]
             assert relay.development_instructions in prompt
             assert relay.preparation_instructions not in prompt
+            assert relay.execution_instructions in active["system_prompt"]
+            assert resumed["compaction_instructions"] == relay.compaction_instructions
+            assert (
+                resumed["execution_compaction_instructions"]
+                == relay.execution_compaction_instructions
+            )
+            assert resumed["tool_allowlist"] == list(relay.tool_allowlist)
+            assert "record_plan_task" not in resumed["tool_allowlist"]
         await adapter.notify_external_task(
             handle,
             ExternalTaskNotification(

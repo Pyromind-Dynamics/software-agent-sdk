@@ -23,11 +23,12 @@ from pyromind_runtime.application.model_evaluation_plan import (
 )
 from pyromind_runtime.application.preparation import (
     Preparations,
+    plan_issues,
     validate_workflow_catalog,
 )
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.commands import CreateProjectCommand, UserMessageCommand
-from pyromind_runtime.domain.content import TextContent
+from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_plans import (
@@ -1142,6 +1143,49 @@ async def test_project_identity_name_and_resource_lineage_precede_plan(
         )
     finally:
         await runtime.close()
+
+
+def test_optional_split_review_is_local_to_one_training_task(
+    preparation_setup, ready_request
+):
+    store, owner, policy = preparation_setup
+    policy = policy.model_copy(
+        update={
+            "workflow_nodes": (
+                policy.workflow_nodes[0].model_copy(update={"id": "train"}),
+            )
+        }
+    )
+    body = ready_request.model_dump(mode="json")
+    body["training_method"] = "rule_rl"
+    plan = body["plan"]
+    plan["stages"][0]["kind"] = "train"
+    plan["resources"][0]["storage_path"] = "/workspace/data"
+    first = plan["tasks"][0]
+    plan["tasks"].append({**first, "id": "later"})
+    first["training_data"] = {
+        "splits": {"train": "/workspace/data/train.jsonl"},
+        "train_fields": {"messages_field": "messages"},
+    }
+    current = store.get(owner)
+    assert not plan_issues(body, policy, current, SetPreparationPlan)
+    issues = plan_issues(
+        {**body, "training_method": "sft"}, policy, current, SetPreparationPlan
+    )
+    assert [issue["field"] for issue in issues] == ["plan.tasks[1].training_data"]
+    request = SetPreparationPlan.model_validate(body)
+    verified = []
+
+    def verify(spec) -> JsonObject:
+        verified.append(spec)
+        return {"splits": {"train": {"sha256": "abc", "n_records": 1}}}
+
+    saved = Preparations(store).set_plan(
+        owner, request, policy, 0, training_verifier=verify
+    )
+    assert saved.phase == "ready"
+    assert verified == [request.plan.tasks[0].training_data]
+    assert set(saved.training_data_checks) == {"first"}
 
 
 @pytest.mark.parametrize(

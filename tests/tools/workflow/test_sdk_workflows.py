@@ -2478,6 +2478,84 @@ def test_project_sft_revalidates_actual_training_inputs_before_create(
         assert len(studio_http.requests) == 1
 
 
+@pytest.mark.parametrize("method", ["SFT", "GRPO"])
+@pytest.mark.parametrize(
+    "reader", ["alias", "messages", "question", "label", "suggestion", "overlap"]
+)
+def test_train_checks_effective_reader_against_reviewed_examples(
+    tmp_path, monkeypatch, method, reader
+):
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    budget = MagicMock()
+    monkeypatch.setattr(sdk_workflows, "check_token_budget", budget)
+    rows = []
+    for index in range(2):
+        question = f"question {index}"
+        rows.append(
+            {
+                "question": question,
+                "answer": "A",
+                "prompt": "different" if index and reader == "question" else question,
+                "label": "B" if index and reader == "label" else "A",
+                "dialog": [
+                    {"role": "user", "content": question},
+                    {"role": "assistant", "content": "A"},
+                ],
+            }
+        )
+    path = tmp_path / "train.jsonl"
+    path.write_text("\n".join(map(json.dumps, rows)))
+    splits = {"train": "/workspace/train.jsonl"}
+    if reader == "overlap":
+        splits["test"] = "/workspace/test.jsonl"
+        (tmp_path / "test.jsonl").write_text(json.dumps(rows[1]))
+    reviewed = reader not in {"suggestion", "overlap"}
+    planned_field = "question" if reviewed else "suggested_column"
+    spec = sdk_workflows.TrainingDataSpec(
+        splits=splits,
+        train_fields={
+            "user_prompt_field": planned_field,
+            "assistant_response_field": "answer",
+        },
+    )
+    kind = (
+        'DatasetConfigBuilderMessageNode(messages_field="dialog")'
+        if reader == "messages"
+        else (
+            'DatasetConfigBuilderTextNode(user_prompt_field="prompt", '
+            'assistant_response_field="label")'
+        )
+    )
+    graph = DslConverter().from_python(
+        f"""kind = {kind}
+data = DatasetConfigBuilderNode(
+    train_data_path="/workspace/train.jsonl",
+    dataset_kind_config=kind.dataset_kind_config,
+)
+train = ModelTrain{method}Node(dataset_config=data.dataset_config)"""
+    )
+
+    def check():
+        sdk_workflows._check_training_data(
+            graph,
+            spec,
+            grpo=method == "GRPO",
+            digests={"train": hashlib.sha256(path.read_bytes()).hexdigest()}
+            if reviewed
+            else {},
+        )
+
+    if reader in {"question", "label", "overlap"}:
+        reason = "duplicated" if reader == "overlap" else "row 2: .*reviewed"
+        with pytest.raises(ValueError, match=reason):
+            check()
+        budget.assert_not_called()
+    else:
+        check()
+        assert budget.call_args.kwargs["fields"] == graph["nodes"][0]["data"]["config"]
+        assert spec.train_fields["user_prompt_field"] == planned_field
+
+
 @pytest.mark.parametrize(
     "reader", ["vision_no_prompt", "custom_messages", "changed_collator"]
 )
@@ -3044,6 +3122,8 @@ def test_grpo_reader_probe_never_claims_train(
 def test_grpo_reader_real_sample_uses_session_and_reviewed_collator(
     studio_http, direct_sdk, monkeypatch, tmp_path, reviewed
 ):
+    sft_check = MagicMock(wraps=sdk_workflows._check_sft_training_data)
+    monkeypatch.setattr(sdk_workflows, "_check_sft_training_data", sft_check)
     path = "/workspace/train.jsonl"
     entry = {
         "project_id": "p",
@@ -3091,6 +3171,9 @@ def test_grpo_reader_real_sample_uses_session_and_reviewed_collator(
         submit_workflow(direct_sdk, graph, out_id="unknown")
     with pytest.raises(ValueError, match="cannot use Train"):
         submit_workflow(direct_sdk, graph, out_id="train")
+    mixed = {**graph, "nodes": [*graph["nodes"], node("train", "ModelTrainGRPONode")]}
+    with pytest.raises(ValueError, match="current Train task"):
+        submit_workflow(direct_sdk, mixed, out_id="run")
     if not reviewed:
         extra["data"]["config"]["grpo_collator_entry"] = (
             "train.data.default_vision_grpo_collate:create_grpo_collate_fn"
@@ -3106,6 +3189,7 @@ def test_grpo_reader_real_sample_uses_session_and_reviewed_collator(
         (200, {"data": {"task_id": "42", "name": "check", "status": "Pending"}})
     )
     submit_validated_workflow(direct_sdk, receipt, out_id="run")
+    sft_check.assert_not_called()
     [(_, request)] = studio_http.requests
     assert request["workflow"]["execution_argos"] == [{"out_id": "run"}]
     assert request["workflow"]["nodes"] == graph["nodes"]

@@ -206,6 +206,7 @@ from pyromind_runtime.application.plan_execution import (
     dataset_oversampling_policy,
     dataset_revision_evidence,
     dataset_studio_succeeded,
+    decode_plan_action,
     delivery_rows,
     has_plan_report,
     independent_plan_steps,
@@ -3371,7 +3372,9 @@ class ConversationRuntime:
         cls,
         snapshot: ConversationSnapshot,
         project: ProjectView,
+        current: PreparationState | None = None,
     ) -> JsonObject:
+        """Describe plan replacement, independent of repairs to the current attempt."""
         blockers = cls._iteration_blockers(snapshot, project)
         if snapshot.pending_inputs:
             action = "answer_pending_input"
@@ -3384,7 +3387,7 @@ class ConversationRuntime:
         elif waiting := cls._waiting_training(snapshot, project):
             action = (
                 "verify_training_data_revision"
-                if cls._failed_training_check(project, waiting)
+                if current and cls._training_data_revision(project, waiting, current)
                 else "check_training_inputs_and_receipts"
             )
         elif any(r.state == "preparing" and not r.platform_task_id for r in blockers):
@@ -3455,10 +3458,7 @@ class ConversationRuntime:
                 and run.train_block.reason == run.waiting_reason
             )
         # Legacy snapshots sometimes stored the entire action in waiting_reason.
-        try:
-            action = json.loads(run.waiting_reason or "")
-        except ValueError:
-            return False
+        action = decode_plan_action(run.waiting_reason)
         return (
             isinstance(action, dict)
             and action.get("status") == "check_failed"
@@ -3474,16 +3474,20 @@ class ConversationRuntime:
         project: ProjectView,
         run: ExperimentExecutionView,
         current: PreparationState,
-        request: SetIterationPlan,
+        request: SetIterationPlan | None = None,
     ) -> bool:
+        if current.training_method != "sft" or not cls._failed_training_check(
+            project, run
+        ):
+            return False
+        if request is None:
+            return True
         if (
-            current.training_method != "sft"
-            or request.training_method not in (None, "sft")
+            request.training_method not in (None, "sft")
             or not request.revise_current_round
             or request.new_init
             or request.baseline_score
             or request.reward_approval_id
-            or not cls._failed_training_check(project, run)
         ):
             return False
         original = next(t for t in project.plan.tasks if t.id == run.task_id)
@@ -3689,13 +3693,19 @@ class ConversationRuntime:
                     )
                 )
             ):
-                if current.training_method == "sft" and not project.reward_bundle:
-                    raise ValueError(
-                        f"Training {waiting.task_id} is waiting. Check "
-                        "sdk_query(context) resolved_training_splits and receipts. "
+                if not project.reward_bundle:
+                    guidance = (
                         "Only a documented pre-submit check_failed allows replacing "
                         "the train file with revise_current_round=true, "
                         "a fresh train_run and fixed validation."
+                        if self._training_data_revision(project, waiting, current)
+                        else "In-scope implementation changes before submission "
+                        "use the same task and attempt. Respect any outstanding holds."
+                    )
+                    raise ValueError(
+                        f"Training {waiting.task_id} is waiting. Check "
+                        "sdk_query(context) resolved_training_splits and receipts. "
+                        + guidance
                     )
                 raise ValueError(
                     f"Training {waiting.task_id} is waiting. Check sdk_query(context) "
@@ -3734,7 +3744,7 @@ class ConversationRuntime:
                 or snapshot.pending_permissions
                 or snapshot.experiment_queue
             ):
-                status = self._iteration_status(snapshot, project)
+                status = self._iteration_status(snapshot, project, current)
                 raise ValueError(
                     "settle the current Project work before a new iteration. "
                     f"next_action={status['next_action']}, "
@@ -5293,7 +5303,11 @@ class ConversationRuntime:
                         and task_id.endswith(":checkpoint-binding-repaired")
                     ):
                         attempt = attempt.model_copy(
-                            update={"state": "queued", "waiting_reason": None}
+                            update={
+                                "state": "queued",
+                                "waiting_reason": None,
+                                "train_block": None,
+                            }
                         )
                         self._record_execution(store, attempt)
                 if attempt is None:
@@ -5670,6 +5684,8 @@ class ConversationRuntime:
                     "platform_task_ids": identities,
                     "state": run.state if run else None,
                 }
+                if operation == "context" and run and run.train_block:
+                    row["train_block"] = run.train_block.model_dump(mode="json")
                 if (
                     operation == "context"
                     and (
@@ -5780,6 +5796,21 @@ class ConversationRuntime:
                     }
                     break
         baseline = project.baseline if project else None
+        current = None
+        if (
+            project
+            and operation == "context"
+            and self._preparations
+            and (waiting := self._waiting_training(snapshot, project))
+            and self._failed_training_check(project, waiting)
+        ):
+            owner = self._preparation_owner(conversation_id, context)
+            state = await self._plan_io(self._preparations.store.get, owner)
+            if (
+                state.project_id == project.project_id
+                and state.plan_sequence == project.plan_sequence
+            ):
+                current = state
         if (
             not project
             and policy
@@ -5804,7 +5835,7 @@ class ConversationRuntime:
             **callback,
             **(
                 {
-                    "iteration": self._iteration_status(snapshot, project),
+                    "iteration": self._iteration_status(snapshot, project, current),
                     "checkpoint_read_allowed": store.permits_tool(
                         "run_checkpoint_eval"
                     ),

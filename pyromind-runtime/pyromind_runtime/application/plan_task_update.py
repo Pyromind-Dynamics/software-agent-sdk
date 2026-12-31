@@ -12,7 +12,9 @@ from pyromind_runtime.application.plan_execution import (
     accepts_pending_retry,
     dataset_output_within,
     dataset_studio_succeeded,
+    decode_plan_action,
     load_plan_for_write,
+    merge_runtime_task,
     platform_output_directories,
     platform_results_ready,
     validate_plan_size,
@@ -45,8 +47,11 @@ class PlanTaskUpdate(ContractModel):
     Supply only local or successful Dataset output paths by declared name.
     Omit verified_outputs entirely for Train and Eval, even for final_model.
     Include supporting files in evidence_paths. Runtime registers models,
-    evaluations and reports. For an authorized repair,
-    start the next attempt with in_progress before submitting.
+    evaluations and reports. iteration.can_revise concerns replacing the plan.
+    For in-scope changes before submission, keep this attempt and record
+    material changes in decision. Resume with in_progress after repair.
+    Respect user pauses and reconcile uncertain receipts before proceeding.
+    Start a new attempt only for an authorized retry of settled work.
     """
 
     task_id: str = Field(min_length=1, max_length=128)
@@ -349,16 +354,11 @@ def update_plan_task(
     if isinstance(update.next_action, TrainBlock) and stage.kind != "train":
         raise ValueError("Structured next_action requires a Train task")
     if stage.kind == "train" and update.business_status == "blocked":
-        if isinstance(update.next_action, str):
-            # Older skill examples serialized the same object as a string.
-            try:
-                action = json.loads(update.next_action)
-            except ValueError:
-                action = None
-            if isinstance(action, dict):
-                patch["next_action"] = TrainBlock.model_validate(action).model_dump(
-                    mode="json"
-                )
+        action = decode_plan_action(update.next_action)
+        if isinstance(action, dict):
+            patch["next_action"] = TrainBlock.model_validate(action).model_dump(
+                mode="json"
+            )
         validate_train_blocks(project, [{"id": task.id, **patch}], snapshot)
     validate_persisted_payload(patch)
     paths = [
@@ -374,7 +374,7 @@ def update_plan_task(
     patch["verified_outputs"] = {**previous_outputs, **update.verified_outputs}
     if run and run.platform_task_id:
         patch["platform_task_id"] = run.platform_task_id
-    rows[task.id] = {**record, **patch}
+    rows[task.id] = merge_runtime_task(record, patch)
     result = _serialize_ledger(document)
     validate_plan_write(result, project)
     # This hint is transient. A training handoff must not park independent

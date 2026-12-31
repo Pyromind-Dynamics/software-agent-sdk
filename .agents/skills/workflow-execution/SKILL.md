@@ -8,7 +8,16 @@ description: Formally run an existing Pyromind Storage workflow and follow its t
 Use `public_data/workflow_canvas/workflow.py` for the generated canvas, or the
 actual `/workspace/.../workflow.py` Storage path.
 
-Use an existing receipt first. For managed Eval or checkpoint selection,
+Resume from verified receipts and the latest decision. Within scope and budget,
+adapt the method, settings and optional checks to the evidence. Preserve explicit
+requirements and reviewed bindings.
+
+For Project work, reuse verified results from `get_project_assets` when available.
+Before submission, register or resume `in_progress` with `record_plan_task`.
+Repairs before job creation keep the same `plan_sequence`, `task_id` and `attempt`.
+Include material changes in `decision` and `evidence_paths` with the next update.
+
+For managed Eval or checkpoint selection,
 use `sdk_query(operation="checkpoint_status")` alone. A selection plan node
 does not have a separate Studio task. Never query that node via
 `studio_task_status`. For a submitted training execution, use
@@ -34,7 +43,7 @@ task ID, or pass one bound `studio_task_id`. In older catalogs use `sdk_query` w
    and pass the returned `validated_workflow_path` unchanged as a receipt.
    Leave the receipt unopened. If it is missing or `artifact_unavailable` is
    returned, fix the issue and revalidate before submission. Revalidate edits.
-2. For each EchoMind Train attempt, register the [checkpoint Watch](../inference-evaluation/SKILL.md#echomind-平台评测)
+2. For each EchoMind Train attempt, reuse or register the [checkpoint Watch](../inference-evaluation/SKILL.md#echomind-平台评测)
    before submission and confirm `managed=true`. When `run_checkpoint_eval` is
    already available, call it directly with `operation="watch"`. It is a primary
    tool, so searching the optional catalog repeatedly will not load it.
@@ -60,22 +69,17 @@ task ID, or pass one bound `studio_task_id`. In older catalogs use `sdk_query` w
 3. In the current terminal, call
    `pyromind_common.platform.workflows.submit_validated_workflow`
    with `PyroMindAPIClient(max_retries=0)` and the current task's supplied out_id.
-   Complete plan/configuration edits before submission. Print the returned task ID
-   and status in that submission call and record the receipt as progress.
-   Runtime waits for the terminal callback and resumes execution automatically.
-   On callback, verify outputs and continue the user's goal. Track Prepare Init
-   through `prepare-init.json`. On Project start or recovery, use
-   `get_project_assets` when available to reuse verified inputs and results.
-   For active Project tasks, use `record_plan_task` separately from terminal
-   submission. Record the attempt before submission and status afterward.
+   Print the returned task ID and status in the same call. Track Prepare Init
+   through `prepare-init.json`. Update Project status separately from submission.
+   Runtime resumes execution on the terminal callback.
    For Train and Eval omit `verified_outputs`, including `final_model`. Put
    evidence in `evidence_paths` and let Runtime register models and reports.
-   Runtime binds task IDs from receipts. Only legacy sessions without this
-   tool need write/edit on the conversation's `public_data/workflowPLAN.json`.
+   Runtime binds task IDs from receipts. Only legacy sessions without
+   `record_plan_task` need edits to `public_data/workflowPLAN.json`.
    If recording fails, retry the ledger update without resubmitting the job.
-   If Runtime rejects an attempt, reconcile the latest execution and receipts
-   before retrying. Submit only after registration succeeds. Report any remaining
-   blocker without inferring a workbench reauthorization step from the rejection.
+   Reconcile a rejected attempt against current receipts. Submit only after
+   registration succeeds.
+   Report any remaining blocker without inferring a workbench reauthorization step.
    On `WorkflowSubmissionUncertain`, use `client.studio.list_tasks_by_out_id(out_id)`
    and callbacks to reconcile the exact task. Multiple tasks can share an out_id.
    Never pick the first result or repeat an unconfirmed submission.
@@ -143,9 +147,9 @@ On the terminal callback, use the submitted task ID:
   and request a failed node's log with `node_id` and `include_log=True` if
   the structured errors are insufficient. Missing node states remain unknown.
   Compare the evidence with the submitted DSL and bound data. The approved
-  task covers corrective attempts within its scope and
-  budget. Repair the DSL, validate it, and submit a new attempt when the evidence
-  supports a fix. If progress requires a platform change or a user decision,
+  task covers corrective attempts within its scope and budget. For a confirmed
+  failed job, preserve its receipt and register the next attempt before submitting
+  the validated fix. If progress requires a platform change or a user decision,
   explain the blocker and the evidence in your reply.
 - Succeeded: verify the requested outputs. For authorized training follow-up,
   use [training-analysis](../training-analysis/SKILL.md) for artifacts and metrics,
