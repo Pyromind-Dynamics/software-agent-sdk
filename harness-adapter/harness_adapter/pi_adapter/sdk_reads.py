@@ -315,6 +315,23 @@ def describe(request: Describe) -> dict[str, Any]:
                 "entry_task_id and training_method. rule_rl is for a confirmed "
                 "deterministic rule. rubric_rl requires an approved Reward."
             )
+        elif query in {"preparation_plan", "set_preparation_plan"}:
+            page["plan_hint"] = (
+                "Use the set_preparation_plan tool schema after verified Init: "
+                "plan, entry_task_id, training_method and observed route_evidence. "
+                "Include task kind and list approved training settings in "
+                "plan.constraints. Save the draft before requesting UI approval."
+            )
+        elif query in {"hyperparameters", "training_hyperparameters"}:
+            page["plan_hint"] = (
+                "For plan review, record approved values in plan.constraints. "
+                "For workflow DSL use TrainingConfigBuilderNode for batch_size, "
+                "grad_accum, num_epochs and save_steps, DatasetExtraConfigBuilderNode "
+                "for train_max_samples, and GRPOTrainingExtraConfigBuilderNode "
+                "for max_steps and num_generations. For unpacked SFT use "
+                "pyromind_common.platform.training_data.estimate_sft_schedule. "
+                "See the workflow-contracts.md tables in generate-workflow-dsl."
+            )
         if request.source:
             exact = [
                 hit

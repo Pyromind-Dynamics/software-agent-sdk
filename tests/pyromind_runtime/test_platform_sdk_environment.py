@@ -2814,9 +2814,17 @@ async def test_discover_sdk_entries_without_import_or_credentials(
         "tool": "sdk_query",
         "arguments": {"operation": "get_node_info", "query": "exclude_modules"},
     }
+    assert scope.await_count == 7
+    for query, expected in (
+        ("preparation_plan", "set_preparation_plan"),
+        ("training_hyperparameters", "DatasetExtraConfigBuilderNode"),
+        ("hyperparameters", "estimate_sft_schedule"),
+    ):
+        result = await lookup(query=query)
+        assert expected in result["plan_hint"] and "related_lookup" not in result
     monkeypatch.setenv("PYROMIND_SDK_QUERY", "0")
     assert "related_lookup" not in await lookup(query="exclude_modules")
-    assert scope.await_count == 8
+    assert scope.await_count == 11
     source = await lookup(query=target, source=True)
     assert any("source" in hit for hit in source["matches"])
     words = await lookup(query="iteration", source=True)
