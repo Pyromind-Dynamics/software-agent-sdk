@@ -332,6 +332,8 @@ async def test_independent_model_eval_tracks_its_execution_and_scope(
     [
         "valid",
         "watched_final_model",
+        "previous_plan_alias",
+        "unknown_plan_alias",
         "watched_sibling_merge",
         "watched_running",
         "watched_succeeded",
@@ -478,6 +480,22 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
         config["model_path"] = "/workspace/other/merged"
     if evidence == "wrong_training":
         config["training_run"] = "older-train:1"
+    if evidence in {"previous_plan_alias", "unknown_plan_alias"}:
+        config.update(training_run="previous-train:1", node_id="eval")
+        if evidence == "previous_plan_alias":
+            earlier = train.model_copy(
+                update={
+                    "task_id": "other-train",
+                    "run_id": "previous-train:1",
+                    "plan_sequence": project.plan_sequence,
+                    "state": "succeeded",
+                }
+            )
+            runtime._record_execution(store, earlier)
+            project = project.model_copy(
+                update={"plan_sequence": project.plan_sequence + 1}
+            )
+            monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
     scope: dict = dict(
         owner=context.user_id,
         conversation=project.conversation_id,
@@ -578,7 +596,10 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
     path.write_text("<!doctype html><html>Verified checkpoint report</html>")
     await runtime._register_native_evaluation_reports(store, context)
     saved = runtime._plan_attempt(store.load_snapshot(), project, "validation")
-    if evidence in {"wrong_dataset", "wrong_training"}:
+    if evidence == "previous_plan_alias":
+        assert saved is None
+        return
+    if evidence in {"wrong_dataset", "wrong_training", "unknown_plan_alias"}:
         assert saved is not None and saved.state == "needs_input"
         assert saved.blockers == ("evaluation_input_binding_mismatch",)
         assert saved.waiting_reason

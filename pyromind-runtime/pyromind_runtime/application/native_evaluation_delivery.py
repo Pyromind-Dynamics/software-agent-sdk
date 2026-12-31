@@ -486,6 +486,18 @@ def completed_model_evaluations(
         project, snapshot, checkpoint_sources=set(checkpoint_tasks.values())
     )
     model_copies = model_copies | registered_serving_copies(artifacts)
+    # A project retains previous Watch rows. Reusing a stage ID such as
+    # "select" must not flag an earlier plan's checkpoint as a live blocker.
+    previous_trainers = {
+        run.run_id
+        for run in snapshot.experiment_executions or ()
+        if run.project_id == project.project_id
+        and run.role_id == "main"
+        and run.plan_sequence is not None
+        and run.plan_sequence < project.plan_sequence
+        and (run.stage_snapshot or {}).get("kind") == "train"
+        and run.state == "succeeded"
+    } - {run.run_id for run in runs.values()}
     latest = {}
     for row in attempts:
         if row["kind"] not in {"test", "baseline", "checkpoint"}:
@@ -591,6 +603,13 @@ def completed_model_evaluations(
             continue
         expected = evaluation_training_runs(project, task.id, runs)
         if config.get("training_run") not in expected:
+            if (
+                checkpoint
+                and row["node"] == task.stage_id
+                and config.get("training_run") == row.get("training_run")
+                and row.get("training_run") in previous_trainers
+            ):
+                continue
             if issues is not None and task.id not in latest:
                 issues[task.id] = (
                     "Evaluation does not belong to the current "
