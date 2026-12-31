@@ -15,7 +15,10 @@ from pyromind_runtime.infrastructure.file_artifact_snapshots import (
 )
 from pyromind_runtime.infrastructure.sqlite_version_store import SQLiteVersionStore
 from pyromind_runtime.ports.harness import ProjectReportAgent, SessionSpec
-from pyromind_runtime.ports.storage import EvaluationStorage
+from pyromind_runtime.ports.storage import (
+    EvaluationStorage,
+    EvaluationUploadLoginRequired,
+)
 
 from .fake_adapter import FakeAdapter
 
@@ -195,7 +198,7 @@ async def test_new_bound_outputs_retry_once_without_looping_on_unchanged_evidenc
     assert register.await_count == 2
 
 
-@pytest.mark.parametrize("timeout_after_write", [False, True, "unknown"])
+@pytest.mark.parametrize("timeout_after_write", [False, True, "unknown", "login"])
 async def test_missing_predictions_feedback_can_be_corrected_with_existing_evidence(
     report_delivery_setup, tmp_path, timeout_after_write
 ):
@@ -208,7 +211,12 @@ async def test_missing_predictions_feedback_can_be_corrected_with_existing_evide
     prediction.write_bytes(original)
     written = []
 
+    uploads = []
+
     def write(path, payload):
+        uploads.append(path)
+        if timeout_after_write == "login":
+            raise EvaluationUploadLoginRequired("Expired", retryable=False)
         target = snapshots.path(path, active.context)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(payload)
@@ -242,6 +250,12 @@ async def test_missing_predictions_feedback_can_be_corrected_with_existing_evide
         assert not written
         args = {"report": body, "outputs": {"predictions": source}}
         result = await tool("submit_report", args)
+        if timeout_after_write == "login":
+            assert result["error"] == "credentials_required"
+            assert (await tool("submit_report", args))[
+                "error"
+            ] == "credentials_required"
+            return
         if timeout_after_write == "unknown":
             assert result["error"] == "storage_unavailable"
             assert (await tool("submit_report", args))[
@@ -263,6 +277,12 @@ async def test_missing_predictions_feedback_can_be_corrected_with_existing_evide
         (),
         lambda _: None,
     )
+    if timeout_after_write == "login":
+        with pytest.raises(ValueError, match="^credentials_required$"):
+            await delivery
+        assert len(uploads) == 1
+        assert not written
+        return
     if timeout_after_write == "unknown":
         from pyromind_runtime.application.plan_artifact_delivery import (
             InvalidPlanDelivery,

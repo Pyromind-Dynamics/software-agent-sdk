@@ -77,6 +77,10 @@ class EvaluationStorageAuthenticationError(EvaluationStorageUnavailableError):
     """The Storage portal requires the owning account to sign in again."""
 
 
+class EvaluationUploadLoginRequired(EvaluationStorageAuthenticationError):
+    """Authorization failed before any artifact data was sent."""
+
+
 class EvaluationStorage(Protocol):
     """Byte-level access to one run's Storage output directory.
 

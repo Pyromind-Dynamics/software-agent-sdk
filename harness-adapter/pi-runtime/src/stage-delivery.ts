@@ -121,6 +121,8 @@ export async function deliverStage(request: JsonObject, peer: JsonlRpcPeer, obse
       : stageToolPayload(await execute());
     if (isRecord(result) && result.error === "delivery_superseded") {
       terminal = { accepted: false, outcome: "superseded", errorCode: "delivery_superseded" };
+    } else if (isRecord(result) && result.error === "credentials_required") {
+      terminal = { accepted: false, outcome: "error", errorCode: "credentials_required" };
     } else if (tool.name === "submit_report") {
       if (isRecord(result) && result.accepted === true) {
         terminal = { accepted: true, outcome: "completed" };

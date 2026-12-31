@@ -301,3 +301,30 @@ def test_checkpoint_probe_retry_budget(monkeypatch, path, status, attempts):
     with pytest.raises(EvaluationStorageUnavailableError):
         storage.read_bounded(path, 1024)
     assert calls == [2] * attempts
+
+
+@pytest.mark.parametrize("prior_failure", [False, True])
+def test_upload_login_requires_definite_pretransfer_denial(monkeypatch, prior_failure):
+    from pyromind_runtime.ports.storage import EvaluationUploadLoginRequired
+
+    calls = []
+
+    def post(url, **kwargs):
+        assert url.endswith("/presigned_upload_url")
+        calls.append(url)
+        if prior_failure and len(calls) == 1:
+            return httpx.Response(503, request=httpx.Request("POST", url))
+        return httpx.Response(
+            401, json={"error": "private-fixture"}, request=httpx.Request("POST", url)
+        )
+
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    storage = evaluation_storage.PyromindEvaluationStorage(
+        base_url="https://storage.example.test/api", headers={}
+    )
+    with pytest.raises(EvaluationStorageUnavailableError) as error:
+        storage.write("/output/report.json", b"{}")
+    assert len(calls) == (2 if prior_failure else 1)
+    assert isinstance(error.value, EvaluationUploadLoginRequired) is not prior_failure
+    assert "private-fixture" not in str(error.value.__cause__)

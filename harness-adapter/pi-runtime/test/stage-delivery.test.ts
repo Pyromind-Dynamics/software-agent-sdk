@@ -207,6 +207,23 @@ test("stage child stops before another tool when the host supersedes delivery", 
   assert.equal(requests.length, 1);
 });
 
+test("expired upload authorization ends delivery without another model turn", async t => {
+  const { config, peer, requests } = await fixture(t, (_body, response) => {
+    return toolBatch(response, "submit_report");
+  });
+  let submissions = 0;
+  peer.request = async () => {
+    submissions++;
+    return { error: "credentials_required" };
+  };
+  assert.deepEqual(
+    await deliverStage({ model: config.model, role: "evaluation_analysis", evidence: {} }, peer),
+    { accepted: false, outcome: "error", errorCode: "credentials_required" },
+  );
+  assert.equal(submissions, 1);
+  assert.equal(requests.length, 1);
+});
+
 test("a model failure after a report rejection becomes the delivery terminal cause", async t => {
   let submissions = 0;
   const { config, peer, requests } = await fixture(t, (_body, response) => {

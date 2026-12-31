@@ -39,6 +39,7 @@ from pyromind_runtime.ports.storage import (
     EvaluationStorage,
     EvaluationStorageMissingError,
     EvaluationStorageUnavailableError,
+    EvaluationUploadLoginRequired,
     EvidenceRangeReader,
 )
 
@@ -230,6 +231,7 @@ async def prepare_report_outputs(
     accepted: dict[str, str] = {}
     submission_pending = False
     write_started = False
+    login_required = False
     inspected_paths: set[str] = set()
     last_error: InvalidPlanDelivery | None = None
     evidence_storage_failure: EvaluationStorageUnavailableError | None = None
@@ -425,6 +427,7 @@ async def prepare_report_outputs(
 
     async def tool(method: str, args: JsonObject) -> JsonObject:
         nonlocal last_error, evidence_storage_failure, superseded, submission_pending
+        nonlocal login_required
         if method not in {"list_evidence", "read_evidence", "submit_report"}:
             return {"error": "Unknown report tool"}
         metrics: JsonObject = {"storage_request_count": 0, "cache_hit": False}
@@ -441,6 +444,8 @@ async def prepare_report_outputs(
         ):
             superseded = True
             return measured({"error": "delivery_superseded"})
+        if login_required:
+            return measured({"error": "credentials_required"})
         if method == "submit_report":
             if submission_pending and not accepted:
                 return measured({"error": "report_submission_unconfirmed"})
@@ -528,6 +533,11 @@ async def prepare_report_outputs(
             return measured(feedback)
         except (ValueError, LookupError) as exc:
             return measured({"error": str(exc)[:240]})
+        except EvaluationUploadLoginRequired:
+            # A confirmed rejection before upload cannot be fixed by asking the
+            # same agent to regenerate the report with the same credentials.
+            login_required = True
+            return measured({"error": "credentials_required"})
         except EvaluationStorageUnavailableError as exc:
             if method in {"list_evidence", "read_evidence"}:
                 evidence_storage_failure = exc
@@ -793,6 +803,8 @@ async def prepare_report_outputs(
                 # The runner may expire during cleanup after a successful write.
                 # A thread handling a submission may also still be running.
                 if not accepted:
+                    if login_required:
+                        raise InvalidPlanDelivery("credentials_required") from exc
                     if last_error and not submission_pending:
                         raise last_error from exc
                     code = (
@@ -810,6 +822,8 @@ async def prepare_report_outputs(
     if superseded:
         return None
     if not accepted:
+        if login_required:
+            raise InvalidPlanDelivery("credentials_required")
         if submission_pending:
             raise InvalidPlanDelivery("report_submission_unconfirmed")
         if (

@@ -69,6 +69,10 @@ class StorageFileTooLargeError(ValueError):
     """A download exceeded its configured byte limit."""
 
 
+class UploadLoginRequired(ValueError):
+    """Portal rejected the first authorization request before any upload."""
+
+
 class StorageReadError(ValueError):
     """Sanitized read failure with a bounded retry decision."""
 
@@ -291,6 +295,13 @@ def upload_local_file_to_pyromind(
                 transfer=transfer,
                 timeout=timeout,
             )
+        except UploadLoginRequired as exc:
+            if attempt > 1:
+                # An earlier transfer may have reached storage.
+                raise ValueError(
+                    "Upload outcome unknown after a previous attempt"
+                ) from exc
+            raise
         except _TransientStorageError as exc:
             last_error = exc
             if attempt < _UPLOAD_ATTEMPTS:
@@ -330,6 +341,8 @@ def _upload_local_file_once(
             f"{type(exc).__name__}: {exc}"
         ) from exc
 
+    if response.status_code == 401:
+        raise UploadLoginRequired("Storage upload authorization requires login")
     if _is_transient_storage_status(response.status_code):
         raise _TransientStorageError(
             "Pyromind storage presigned_upload_url API returned HTTP "

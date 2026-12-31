@@ -15,6 +15,7 @@ from pyromind_common.tools.pyromind_dataset.definition import (
     StorageFileNotFoundError,
     StorageFileTooLargeError,
     StorageReadError,
+    UploadLoginRequired,
     _default_storage_base_url,
     _extract_api_data,
     download_file_from_pyromind,
@@ -34,6 +35,7 @@ from pyromind_runtime.ports.storage import (
     EvaluationStorageMissingError,
     EvaluationStorageTooLargeError,
     EvaluationStorageUnavailableError,
+    EvaluationUploadLoginRequired,
 )
 
 
@@ -243,6 +245,10 @@ class PyromindEvaluationStorage(EvaluationStorage):
                     headers=self._headers,
                     timeout=self._timeout,
                 )
+        except UploadLoginRequired as exc:
+            raise EvaluationUploadLoginRequired(
+                "Refresh the owning account login before uploading", retryable=False
+            ) from exc
         except Exception as exc:
             logger.error("evaluation storage write failed for %s: %s", path, exc)
             raise EvaluationStorageUnavailableError(
