@@ -203,6 +203,10 @@ class PiRunnerProcess:
             if task is not None and task is not current
         )
         for task in tasks:
+            # stdout may already be persisting the terminal receipt. Cancelling
+            # it after the once-only exit flag is set loses that receipt.
+            if task is self._reader_task and self._exit_notified:
+                continue
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._request_tasks.clear()

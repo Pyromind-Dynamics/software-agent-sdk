@@ -5710,6 +5710,35 @@ class ConversationRuntime:
                         binding["suggested_directory"] = suggested_checkpoint_directory(
                             conversation_id, training_run
                         )
+                        if not project.reward_bundle:
+                            validation = self._checkpoint_input_path(
+                                snapshot,
+                                project,
+                                checkpoint_training_validation(project.plan, task),
+                            )
+                            # Display prior scoring criteria, never inherit a watch,
+                            # its training identity, or its output directory.
+                            criteria = {
+                                (cfg["recipe"], cfg["rubric"])
+                                for prior in registered
+                                if validation
+                                and prior["project"] == project.project_id
+                                and prior["training_run"] != training_run
+                                and (cfg := prior["config"]).get("managed")
+                                and not cfg.get("frozen_reward")
+                                and cfg.get("sample_data") == validation
+                                and isinstance(cfg.get("recipe"), str)
+                                and cfg["recipe"]
+                                and isinstance(cfg.get("rubric"), str)
+                                and cfg["rubric"]
+                            }
+                            if len(criteria) == 1:
+                                recipe, rubric = criteria.pop()
+                                binding["previous_criteria"] = {
+                                    "recipe": recipe,
+                                    "rubric": rubric,
+                                    "sample_data": validation,
+                                }
                     row["checkpoint_watch"] = binding
                 if (
                     operation == "context"
@@ -18992,8 +19021,11 @@ class ConversationRuntime:
             ):
                 active.init_checked_seq = op.started_seq
                 try:
+                    # A Storage read plus Studio verification can exceed 8s.
+                    # Keep the turn here until the verified receipt is persisted
+                    # so Platform cannot race its callback by handing back early.
                     await asyncio.wait_for(
-                        self.get_preparation(conversation_id, context), timeout=8
+                        self.get_preparation(conversation_id, context), timeout=30
                     )
                 except (
                     TimeoutError,

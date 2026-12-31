@@ -376,6 +376,7 @@ for (const mode of ["stop", "repeat", "revise"]) {
       const body = await readJson(request);
       calls++;
       assert.match(JSON.stringify(body), /Local inference supports requests without credentials/);
+      assert.match(JSON.stringify(body), /For test jobs the runner may supply no generation settings/);
       assert.match(JSON.stringify(body), /workers, timeout_seconds, max_retries = echomind_checkpoint_options\(config, len\(samples\), approved_generation\)/);
       assert.match(JSON.stringify(body), /ATIF-relative path without parent segments/);
       assert.ok(JSON.stringify(body).includes(

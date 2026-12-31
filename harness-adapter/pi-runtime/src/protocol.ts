@@ -139,7 +139,18 @@ export function decodeObjectArgument(args: unknown, field: string): unknown {
   try {
     const decoded: unknown = JSON.parse(value);
     if (isRecord(decoded)) return { ...args, [field]: decoded };
-  } catch { /* Leave malformed values to native schema validation. */ }
+  } catch {
+    // GLM can omit the closing bracket of a single completion condition
+    // before the next task. Repair only that delimiter, never field values.
+    if (field !== "plan") return args;
+    const missing = /"completion_conditions"\s*:\s*\[\s*\{\s*"kind"\s*:\s*"(?:[^"\\]|\\.)+"\s*,\s*"description"\s*:\s*"(?:[^"\\]|\\.)+"\s*\}(?=\s*\}\s*,\s*\{\s*"id"\s*:)/;
+    const fixed = value.replace(missing, "$&]");
+    if (fixed === value) return args;
+    try {
+      const plan: unknown = JSON.parse(fixed);
+      if (isRecord(plan) && Array.isArray(plan.tasks)) return { ...args, plan };
+    } catch { /* Keep ambiguous or incomplete inputs for schema validation. */ }
+  }
   return args;
 }
 

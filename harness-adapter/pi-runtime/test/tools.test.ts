@@ -765,3 +765,36 @@ test("planning GPU snapshots preserve an explicit wait before submission", async
   assert.deepEqual((await run).details.gpu, ["H20"]);
   assert.equal(request.mock.callCount(), 3);
 });
+
+test("iteration drops stale display links without rewriting receipts or dependencies", () => {
+  const prepare = (name: string) => businessTool({} as JsonlRpcPeer,
+    { name, description: "", inputSchema: {} }).prepareArguments!;
+  const plan = {stages: [{id: "rl"}], tasks: [{stage_id: "rl"}], edges: [{source: "eval", target: "rl"}],
+    stage_executions: {eval: ["project:select_checkpoint:1"], rl: ["current"], invalid: [null]}};
+  const before = structuredClone(plan);
+  assert.deepEqual(prepare("set_iteration_plan")({plan}), {plan: {...plan,
+    stage_executions: {rl: ["current"], invalid: [null]}}});
+  assert.deepEqual(plan, before);
+  for (const name of ["plan_validate", "set_preparation_plan"]) {
+    assert.deepEqual(prepare(name)({plan}), {plan});
+  }
+});
+
+test("workflow receipts and submissions wait for earlier canvas edits in the same Pi turn", () => {
+  const mode = (name: string) => businessTool({} as JsonlRpcPeer,
+    { name, description: "", inputSchema: {} }).executionMode;
+  assert.equal(mode("validate_workflow_dsl"), "sequential");
+  assert.equal(mode("submit_workflow"), "sequential");
+  assert.equal(mode("sdk_query"), undefined);
+});
+
+test("recover a single missing completion array terminator before the next task", () => {
+  const tool = businessTool({} as JsonlRpcPeer,
+    { name: "set_preparation_plan", description: "", inputSchema: {} });
+  const plan = {tasks:[{id:"train", completion_conditions:[{kind:"artifact",description:'验证 "ckpt" 路径'}]}, {id:"eval"}]};
+  const malformed = JSON.stringify(plan).replace('}]}', '}}');
+  assert.deepEqual(tool.prepareArguments!({plan:malformed}), {plan});
+  for (const broken of [malformed.slice(0,-2), malformed.replace("completion_conditions","inputs")]) {
+    assert.deepEqual(tool.prepareArguments!({plan:broken}), {plan:broken});
+  }
+});

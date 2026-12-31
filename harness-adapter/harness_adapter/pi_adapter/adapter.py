@@ -9306,7 +9306,13 @@ class PiAdapter:
             if session.checkpoint_wait and session.checkpoint_wait[0] == run_id:
                 session.checkpoint_wait = None
             session.running = False
-            completion = await self._completion_event(session, frame)
+            try:
+                completion = await self._completion_event(session, frame)
+            except asyncio.CancelledError:
+                # Control RPC termination can interrupt a remote snapshot read.
+                # The exit handler must still be able to settle this run.
+                session.finished_runs.discard(run_id)
+                raise
             inflight = session.files.load_inflight() or {"run_id": run_id}
             session.files.save_pending_completion(
                 run_id,

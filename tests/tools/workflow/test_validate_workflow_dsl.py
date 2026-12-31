@@ -781,3 +781,33 @@ def test_grpo_tracking_warning_does_not_mutate_or_block_graph(monkeypatch, track
         assert "Auto-fill" in result.text and "wandb_config" in result.text
     else:
         assert not result.warnings
+
+
+@pytest.mark.parametrize(
+    ("model_type", "dynamic", "warn"),
+    [("auto", False, True), ("qwen3vl", False, False), ("auto", True, False)],
+)
+def test_vision_grpo_auto_architecture_warning(monkeypatch, model_type, dynamic, warn):
+    response = _valid_response()
+    edges = [_edge("1", "2", "dataset_kind_config"), _edge("2", "4", "dataset_config")]
+    edges.append(_edge("5", "4", "model_config"))
+    if dynamic:
+        edges.append(_edge("6", "5", "model_type"))
+    edges.append(_edge("3", "2", "dataset_extra_config"))
+    response.json()["data"]["workflow"] = {
+        "nodes": [
+            _node("1", "DatasetConfigBuilderVisionNode"),
+            _node("2", "DatasetConfigBuilderNode"),
+            _node("3", "DatasetExtraConfigBuilderNode"),
+            _node("4", "ModelTrainGRPONode"),
+            _node("5", "ModelConfigBuilderNode", model_type=model_type),
+            _node("6", "StringNode"),
+        ],
+        "edges": edges,
+    }
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: response)
+    result = ValidateWorkflowDslExecutor()(ValidateWorkflowDslAction(dsl="train"))
+    assert result.valid
+    assert any(w.code == "GRPO_VISION_AUTO_MODEL" for w in result.warnings) is warn
+    if warn:
+        assert "qwen3vl" in result.text

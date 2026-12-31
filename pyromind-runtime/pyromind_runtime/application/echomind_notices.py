@@ -463,7 +463,12 @@ def ready_plan_continuation(
         return task_id, (
             "The active experiment has completed. Review the evidence against "
             "the user's objective and earlier hypotheses. Check original results "
-            "where needed. Explain what changed and decide whether to finish, "
+            "where needed. Match the selected step to its run in the comparison "
+            "report before reading predictions. Check row keys first: checkpoint "
+            "predictions can contain only id and prediction. Join by id to the "
+            "verified validation data for labels. Do not assume Init's sample "
+            "field or use row position. Explain what changed and decide whether "
+            "to finish, "
             "investigate or delegate the next proposal within scope. Build on "
             "published reports without repeating them. Future steps are proposals. "
             "Respect current reviews and approvals. This scheduler notice and "

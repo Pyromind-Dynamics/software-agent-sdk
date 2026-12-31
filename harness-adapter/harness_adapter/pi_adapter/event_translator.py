@@ -167,6 +167,11 @@ def translate_runner_event(frame: dict[str, Any]) -> tuple[HarnessEvent, ...]:
             "operation_id": tool_operation_id(payload, common["turn_id"]),
             "name": payload.get("tool_name") or "tool",
             "category": "tool",
+            **(
+                {"agent_role": payload["agent_role"]}
+                if payload.get("agent_role") in ("main", "platform")
+                else {}
+            ),
             "arguments": payload.get("arguments", {}),
             "thought": [],
         }

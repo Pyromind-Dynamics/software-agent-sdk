@@ -103,6 +103,7 @@ export class PiEventNormalizer {
       case "tool_execution_start":
         this.toolArguments.set(event.toolCallId, { args: sanitizeJson(event.args), turnId: this.turnId });
         return [this.make("tool.started", {
+          ...(source ? { agent_role: source } : {}),
           tool_call_id: event.toolCallId, tool_name: visibleToolName(event.toolName), arguments: sanitizeJson(event.args),
         })];
       case "tool_execution_update": return [this.make("tool.progress", {

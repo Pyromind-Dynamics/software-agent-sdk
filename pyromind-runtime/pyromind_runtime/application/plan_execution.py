@@ -1263,7 +1263,9 @@ def plan_evidence_instruction(project: ProjectView, task_id: str | None = None) 
         )
     if any(t.kind == "train_run" for t in tasks):
         notes.append(
-            "Train: use project_task_out_id(**execution['project_task_out_id_args']) "
+            "Train: from pyromind_common.platform.workflows import "
+            "project_task_out_id, submit_validated_workflow. "
+            "Use project_task_out_id(**execution['project_task_out_id_args']) "
             "from sdk_query(context) for the current attempt in platform mode. "
             "The keywords are project_id, task_id, attempt, task_kind='workflow_run'. "
             "train_run is a plan kind. plan_task_id belongs to studio_task_status. "
@@ -1271,6 +1273,10 @@ def plan_evidence_instruction(project: ProjectView, task_id: str | None = None) 
             "Otherwise use checkpoint_watch.suggested_directory for Watch and "
             "Train output_path unless a different output was specified. Never "
             "copy paths from previous training runs. "
+            "After advancing an attempt, refresh sdk_query(context). Register "
+            "a new Watch for this training_run before submission, even if the "
+            "previous attempt failed before step 1. Revalidate the graph if "
+            "output_path changed. "
             "Managed LoRA needs ModelConfigBuilderNode.model_path set directly "
             "to the approved, verified /workspace/ model directory. Registry IDs "
             "and download node outputs cannot be merged. For the approved Init "
@@ -1280,7 +1286,21 @@ def plan_evidence_instruction(project: ProjectView, task_id: str | None = None) 
             "handwritten file checks. Never require chat_template.jinja. "
             "Submission checks the offline processor on actual vision inputs. "
             "Preserve the approved plan and check bound Reward if present. "
+            "For Studio logs use a nonempty node_id from get_task().nodes, "
+            "not id or name. When only submitted work remains, end the turn "
+            "and let the scheduler resume it. Do not hold the terminal open "
+            "with sleep or polling loops. "
         )
+        if not project.reward_bundle:
+            notes.append(
+                "When checkpoint_watch.mode is explicit, register with "
+                "run_checkpoint_eval(operation='watch', training_run="
+                "checkpoint_watch.training_run, directory=output_path, "
+                "gpu_product=..., recipe=..., rubric=..., sample_data=...). "
+                "Use the approved validation split, verified label source and "
+                "matching rules. A training_node alone cannot inherit an unscored "
+                "Init. If frozen Reward is required, finish its review first."
+            )
     if any(t.training_data for t in tasks):
         notes.append(
             "Use only resolved_training_splits for Train reader paths. "

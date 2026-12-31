@@ -3058,3 +3058,39 @@ async def test_training_analysis_artifact_hook_is_best_effort(tmp_path, register
     assert result["details"]["lineage"]["status"] == (
         "pending" if register_fails else "registered"
     )
+
+
+async def test_exit_can_settle_cancelled_snapshot_read(tmp_path, monkeypatch) -> None:
+    adapter = PiAdapter(tmp_path, terminal_backend="sandbox")
+    files = PiSessionFiles(tmp_path / "conversation-1")
+    files.initialize({"model": {"provider": "openai", "id": "gpt-5"}})
+    session = pi_adapter_module._PiSession(
+        session_id="conversation-1",
+        workspace_root=tmp_path / "conversation-1",
+        files=files,
+        config=files.load_session(),
+        context=RequestContext(user_id="42"),
+        running=True,
+    )
+
+    async def interrupted(_session):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(adapter, "_read_workflow", interrupted)
+    frame = {
+        "eventId": "finish",
+        "sessionId": session.session_id,
+        "runId": "run",
+        "kind": "run.finished",
+        "payload": {"outcome": {"status": "cancelled"}},
+    }
+    with pytest.raises(asyncio.CancelledError):
+        await adapter._runner_event(session, frame)
+    frame["payload"] = {
+        "outcome": {"status": "failed", "error_code": "pi_runner_exited"},
+        "workflow_snapshot_error": True,
+    }
+    await adapter._runner_event(session, frame)
+    await adapter._runner_event(session, frame)
+    assert session.queue.qsize() == 1
+    assert "run" in files.load_pending_completions()

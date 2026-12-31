@@ -450,3 +450,20 @@ test("ask_user forwards display content without turning it into an action", asyn
   assert.equal(peer.calls.length, 1);
   assert.equal(peer.calls[0]?.method, "input.request");
 });
+
+test("ask_user supplies stable option ids only for fully unlabeled ids", () => {
+  const tool = createAskUserTool(recordingPeer(), toolSpec, new InputWaitRegistry(), () => true);
+  const options = [{label: "混合", description: "含模板"}, {label: "双图"}];
+  const question = {id: "task_form", prompt: "训练范围？", options};
+  const args = {questions: [question]};
+  const expected = {questions: [{...question, options: [
+    {...options[0], id: "option_1"}, {...options[1], id: "option_2"},
+  ]}]};
+  assert.deepEqual(tool.prepareArguments!(args), expected);
+  assert.deepEqual(tool.prepareArguments!(expected), expected);
+  assert.ok(!("id" in options[0]));
+  for (const invalid of [[{id: "existing", label: "A"}, {label: "B"}], [null], [{label: ""}]]) {
+    const raw = {questions: [{...question, options: invalid}]};
+    assert.deepEqual(tool.prepareArguments!(raw), raw);
+  }
+});

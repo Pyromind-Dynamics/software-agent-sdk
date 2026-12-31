@@ -552,8 +552,13 @@ export function businessTool(peer: JsonlRpcPeer, config: BusinessToolConfig, rol
   };
   return { name: config.name, label: config.name, description: config.description,
     parameters: config.inputSchema as TSchema, executeChild,
+    // Pi otherwise starts validation alongside a preceding canvas write,
+    // potentially minting a valid receipt for the previous workflow.
+    ...((config.name === "validate_workflow_dsl" || config.name === "submit_workflow") && {
+      executionMode: "sequential" as const,
+    }),
     ...((config.name === "set_preparation_plan" || config.name === "set_iteration_plan" || config.name === "plan_validate") && {
-      prepareArguments: preparePlanArguments,
+      prepareArguments: (args: unknown) => preparePlanArguments(args, config.name === "set_iteration_plan"),
     }),
     async execute(id, args, signal, onUpdate) {
       if (config.name !== "get_available_gpu") return executeChild(id, args, signal);
@@ -595,7 +600,7 @@ export function businessTool(peer: JsonlRpcPeer, config: BusinessToolConfig, rol
   };
 }
 
-function preparePlanArguments(args: unknown): unknown {
+function preparePlanArguments(args: unknown, iteration: boolean): unknown {
   const decoded = decodeObjectArgument(args, "plan");
   if (!isRecord(decoded) || ("plan" in decoded && !isRecord(decoded.plan))) return decoded;
   // Recover only misplaced ExperimentContext fields. Keep ambiguous arguments
@@ -612,6 +617,16 @@ function preparePlanArguments(args: unknown): unknown {
     delete outer[key];
   }
   if (!Array.isArray(plan.tasks)) return decoded;
+  // stage_executions holds optional display links, not task dependencies.
+  // Previous-stage receipts stay on the old plan when the stage is absent.
+  if (iteration && Array.isArray(plan.stages) && plan.stages.length &&
+      plan.stages.every(s => isRecord(s) && typeof s.id === "string" && s.id) &&
+      isRecord(plan.stage_executions)) {
+    const stages = new Set(plan.stages.map(s => s.id));
+    plan.stage_executions = Object.fromEntries(Object.entries(plan.stage_executions)
+      .filter(([id, runs]) => stages.has(id) || !Array.isArray(runs) ||
+        !runs.every(run => typeof run === "string" && run.length > 0 && run.length <= 128)));
+  }
   // Legacy tools serialized this implicit default. Keep every non-default
   // value for strict validation, particularly older media isolation rules.
   const tasks = plan.tasks.map((task: unknown) => {

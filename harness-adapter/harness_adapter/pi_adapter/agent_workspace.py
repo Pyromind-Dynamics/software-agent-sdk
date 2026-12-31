@@ -299,13 +299,6 @@ class AgentWorkspace(RemoteSandboxWorkspace):
         timeout: float,
         on_data: Callable[[bytes], Awaitable[None]] | None,
     ) -> tuple[int, bytes, bytes]:
-        chunks = self._sdk.exec_command_stream(
-            sandbox_id=self.sandbox_id,
-            command=argv,
-            cwd=cwd,
-            timeout=max(1, math.ceil(timeout)),
-            use_rift=True,
-        )
         stdout, stderr = bytearray(), bytearray()
 
         def first_frame() -> tuple[float, float, SandboxExecStreamChunk | None]:
@@ -315,7 +308,40 @@ class AgentWorkspace(RemoteSandboxWorkspace):
             chunk = next(chunks, None)
             return started, monotonic(), chunk
 
-        worker, first, chunk = await asyncio.to_thread(first_frame)
+        # The SDK exchanges the ticket before dispatch in the first next().
+        # Never reopen after a frame, an auth denial or an ambiguous disconnect.
+        retried = False
+        while True:
+            chunks = self._sdk.exec_command_stream(
+                sandbox_id=self.sandbox_id,
+                command=argv,
+                cwd=cwd,
+                timeout=max(1, math.ceil(timeout)),
+                use_rift=True,
+            )
+            try:
+                worker, first, chunk = await asyncio.to_thread(first_frame)
+                break
+            except TokenError as error:
+                reason = type(error.__cause__).__name__
+                if retried or reason not in {
+                    "ProxyError",
+                    "ConnectionError",
+                    "ConnectTimeout",
+                    "ReadTimeout",
+                    "Timeout",
+                }:
+                    raise
+                logger.warning(
+                    "agent_sandbox.token_retry sandbox_id=%s transport_error=%s",
+                    stream.sandbox_id,
+                    reason,
+                )
+                retried = True
+                await asyncio.sleep(0.5)
+                timeout -= monotonic() - stream.started
+                if timeout <= 0:
+                    raise
         first_type = chunk.type if chunk is not None else None
         forwarded = 0.0
         while chunk is not None:

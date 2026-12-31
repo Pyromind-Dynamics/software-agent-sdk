@@ -195,7 +195,7 @@ function modelReference(text: string, aliases: Map<string, string>) {
     /Full output: (pi\/terminal-output\/business-tool-[a-f0-9]{64}\.txt)(?= \(read offset\/limit(?: or grep)?\)\])/g,
     (original, target: string) => {
       const alias = outputAlias(target, aliases);
-      return alias === target ? original : "Session alias, unavailable in terminal or Python. Full output: " + alias;
+      return alias === target ? original : "Use the read tool with path set to this alias. It is unavailable in terminal or Python. Full output: " + alias;
     },
   );
 }

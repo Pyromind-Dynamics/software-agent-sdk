@@ -77,6 +77,17 @@ export class InputWaitRegistry {
   }
 }
 
+// An option id is local to the question. Allocate by position only when
+// every id was omitted. Mixed or invalid ids still require schema validation.
+function withOptionIds(question: unknown): unknown {
+  if (!isRecord(question) || !Array.isArray(question.options) || !question.options.length ||
+      !question.options.every(option => isRecord(option) && !("id" in option) &&
+        typeof option.label === "string" && option.label.trim())) return question;
+  return { ...question, options: question.options.map((option, index) => ({
+    ...option, id: `option_${index + 1}`,
+  })) };
+}
+
 export function createAskUserTool(
   peer: JsonlRpcPeer,
   spec: AskUserToolSpec,
@@ -93,9 +104,8 @@ export function createAskUserTool(
     prepareArguments(args: unknown) {
       if (preparationTool) return args;
       let parsed = decodeObjectArgument(args, "presentation");
-      if (isRecord(parsed) && Array.isArray(parsed.questions) &&
-          parsed.questions.some(q => isRecord(q) && "question" in q)) {
-        const questions = parsed.questions.map(q => {
+      if (isRecord(parsed) && Array.isArray(parsed.questions) && parsed.questions.length) {
+        const questions = parsed.questions.map(withOptionIds).map(q => {
           // Let schema validation reject ambiguous or malformed questions.
           if (!isRecord(q) || "prompt" in q || typeof q.question !== "string") return q;
           const { question, ...fields } = q;

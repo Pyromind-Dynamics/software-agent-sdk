@@ -164,7 +164,7 @@ export class ContextFolding {
         const ref = saved.get(text) ?? await this.snapshots.save(text);
         saved.set(text, ref);
         const path = this.aliases ? outputAlias(ref, this.aliases) : ref;
-        const prefix = "[" + message.toolName + " · " + length + " chars · read " + path + " for snapshot] ";
+        const prefix = "[" + message.toolName + " · " + length + " chars · read tool only, no shell · read " + path + " for snapshot] ";
         const excerpt = Array.from(text.slice(0, limit * 2).replace(/\s+/g, " ")).slice(0, limit - prefix.length - 1).join("");
         const key = message.toolName === "read" ? readKey(binding.call) : undefined;
         const duplicate = key && versions.get(key) === ref;

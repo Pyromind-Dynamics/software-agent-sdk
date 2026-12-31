@@ -611,6 +611,29 @@ def _grpo_issues(workflow: dict[str, Any]) -> list[WorkflowValidationIssue]:
                 )
             )
         dataset = sources.get((node_id, "dataset_config"))
+        model = sources.get((node_id, "model_config"))
+        builder = nodes.get(model, {})
+        kind = sources.get((dataset, "dataset_kind_config"))
+        if (
+            nodes.get(kind, {}).get("nodeType") == "DatasetConfigBuilderVisionNode"
+            and builder.get("nodeType") == "ModelConfigBuilderNode"
+            and (model, "model_type") not in sources
+            and (builder.get("config") or {}).get("model_type", "auto") == "auto"
+        ):
+            issues.append(
+                WorkflowValidationIssue(
+                    code="GRPO_VISION_AUTO_MODEL",
+                    level="warning",
+                    node_id=str(model),
+                    field="model_type",
+                    message=(
+                        "GRPO model_type=auto may select AutoModelForCausalLM. "
+                        "Check checkpoint config.json before submission. For "
+                        "Qwen3VLForConditionalGeneration set model_type='qwen3vl' "
+                        "and validate again."
+                    ),
+                )
+            )
         if dataset is not None and missing_vision_collator(dataset):
             issues.append(
                 WorkflowValidationIssue(

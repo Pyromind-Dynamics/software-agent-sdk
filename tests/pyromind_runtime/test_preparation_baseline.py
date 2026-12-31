@@ -829,6 +829,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             accepted.update(validated)
             platform_status = "Running"
             pending_report = storage.pop(out + "/report.json")
+            load_preparation = runtime.get_preparation
             pending_wait = None
             for kind in ("operation.started", "operation.completed"):
                 if kind == "operation.completed" and same_turn and custom_name:
@@ -841,6 +842,18 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
 
                     original = persisted.wait
                     monkeypatch.setattr(persisted, "wait", wait_for_terminal)
+                    # Advance the loop clock past the former 8s timeout while
+                    # the verified receipt is still being read.
+
+                    async def slow_receipt(*args, **kwargs):
+                        loop = asyncio.get_running_loop()
+                        clock = loop.time
+                        with monkeypatch.context() as patch:
+                            patch.setattr(loop, "time", lambda: clock() + 9)
+                            await asyncio.sleep(0.001)
+                        return await load_preparation(*args, **kwargs)
+
+                    monkeypatch.setattr(runtime, "get_preparation", slow_receipt)
                     pending_wait = asyncio.create_task(
                         runtime.pending_external_tasks(scope, "init-turn", ctx)
                     )
@@ -873,6 +886,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             if pending_wait:
                 runtime._publish(completed)
                 assert await pending_wait == ("task-123",)
+                monkeypatch.setattr(runtime, "get_preparation", load_preparation)
             assert await runtime.pending_external_tasks(scope, "init-turn", ctx) == (
                 ("task-123",) if same_turn else ()
             )

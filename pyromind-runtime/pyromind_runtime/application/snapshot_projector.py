@@ -626,7 +626,13 @@ class SnapshotProjector:
         category = self._string(event.payload, "category", default="tool")
         if category not in {"tool", "subagent", "observation"}:
             category = "tool"
+        role = event.payload.get("agent_role")
         operation = TimelineOperation(
+            agent_role="main"
+            if role == "main"
+            else "platform"
+            if role == "platform"
+            else None,
             parent_operation_id=self._optional_string(
                 event.payload, "parent_operation_id"
             ),

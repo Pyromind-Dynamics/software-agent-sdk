@@ -49,6 +49,8 @@ for await (const line of createInterface({input: process.stdin})) {
         pass
 
     async def on_exit(result):
+        # Simulate awaiting the completion snapshot before queueing the receipt.
+        await asyncio.sleep(0.05)
         exits.append(result)
 
     runner = PiRunnerProcess(

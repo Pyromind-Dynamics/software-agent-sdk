@@ -109,6 +109,9 @@ class TimelineMessage(TimelineEntry):
 
 
 class TimelineOperation(TimelineEntry):
+    agent_role: Literal["main", "platform"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     parent_operation_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

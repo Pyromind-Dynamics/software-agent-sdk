@@ -339,6 +339,7 @@ test("folded snapshots use exact short names shared with session reads", async t
   const history = [...round("old", "source.txt"), ...recent];
   const result = (await folder.project(history)).messages[1];
   assert.ok(result.role === "toolResult" && result.content[0].type === "text");
+  assert.match(result.content[0].text, /read tool only, no shell/);
   const path = result.content[0].text.match(/read (pi\/terminal-output\/result-[a-f0-9]{16}\.txt) for snapshot/)![1];
   const canonical = aliases.get(path)!;
   assert.match(canonical, /business-tool-[a-f0-9]{64}\.txt$/);

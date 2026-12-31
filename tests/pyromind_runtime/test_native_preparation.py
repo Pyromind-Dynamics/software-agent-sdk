@@ -197,6 +197,14 @@ async def test_relay_survives_approved_project_start(
             assert approved.status_code == 202, approved.text
             completed = await settled(5)
             assert "The input schemas differ." in json.dumps(completed["timeline"])
+            roles = {
+                item["name"]: item.get("agent_role")
+                for item in completed["timeline"]
+                if item["kind"] == "operation"
+            }
+            assert roles["handoff_to_platform"] == "main"
+            assert roles["set_preparation_plan"] == "platform"
+            assert roles["handoff_to_main"] == "platform"
             assert len(requests) == 5
             tools = [
                 {tool["function"]["name"] for tool in req["tools"]} for req in requests

@@ -606,3 +606,39 @@ async def test_checked_command_and_upload_capture_only_storage_category():
                 await asyncio.to_thread(call)
             assert failed.value.storage_error == "ENOSPC"
             assert "private-path" not in str(failed.value)
+
+
+@pytest.mark.parametrize("case", ["transient", "persistent", "denied", "after_frame"])
+async def test_ticket_retry_only_before_dispatch(case):
+    from requests.exceptions import ProxyError
+
+    sdk = Mock(spec=SandboxClient)
+
+    def failed():
+        if case == "after_frame":
+            yield SandboxExecStreamChunk(type="stdout", data=b"started")
+        if case == "denied":
+            raise agent_workspace.TokenError("token exchange rejected (HTTP 403)")
+        raise agent_workspace.TokenError(
+            "token exchange request failed"
+        ) from ProxyError()
+
+    sdk.exec_command_stream.side_effect = [
+        failed(),
+        failed()
+        if case == "persistent"
+        else iter([SandboxExecStreamChunk(type="exit", returncode=0)]),
+    ]
+    workspace = AgentWorkspace(
+        "/workspace", Mock(spec=RiftWsClient, sandbox_id=_SANDBOX_ID), sdk=sdk
+    )
+    if case == "transient":
+        assert (
+            await workspace.execute_stream("pwd", ".", {}, 60, asyncio.Queue().put) == 0
+        )
+    else:
+        with pytest.raises(agent_workspace.AgentConnectionLost):
+            await workspace.execute_stream("pwd", ".", {}, 60, asyncio.Queue().put)
+    assert sdk.exec_command_stream.call_count == (
+        2 if case in {"transient", "persistent"} else 1
+    )

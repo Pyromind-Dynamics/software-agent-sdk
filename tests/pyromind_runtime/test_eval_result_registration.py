@@ -321,6 +321,9 @@ async def test_train_context_gives_exact_sdk_arguments_without_signed_addresses(
             if "project_task_out_id_args" in r
         }
 
+    assert "training_run=checkpoint_watch.training_run" in plan_evidence_instruction(
+        project
+    )
     fresh = {"suggested_directory": suggested_checkpoint_directory(scope, train.run_id)}
     assert await read(fresh) == {
         "train": {
@@ -334,6 +337,35 @@ async def test_train_context_gives_exact_sdk_arguments_without_signed_addresses(
     assert "checkpoint_watch.suggested_directory" in plan_evidence_instruction(project)
     ledger = CheckpointEvaluations(tmp_path)
     runtime.checkpoint_evaluations = ledger
+    criteria = {
+        "recipe": "boxes",
+        "rubric": "match by IoU",
+        "sample_data": "/workspace/val.jsonl",
+    }
+    for key, path in [
+        ("different", "/workspace/test.jsonl"),
+        ("same", "/workspace/val.jsonl"),
+        ("conflict", "/workspace/val.jsonl"),
+    ]:
+        ledger.watch(
+            context.user_id,
+            scope,
+            project.project_id,
+            project.cluster,
+            key,
+            "prior",
+            "/workspace/" + key,
+            {
+                **criteria,
+                "managed": True,
+                "node_id": "old_eval",
+                "sample_data": path,
+                "rubric": "other" if key == "conflict" else criteria["rubric"],
+            },
+        )
+        assert await read(
+            {**fresh, "previous_criteria": criteria} if key == "same" else fresh
+        )
     ledger.watch(
         context.user_id,
         scope,
