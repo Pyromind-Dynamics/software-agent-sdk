@@ -150,6 +150,26 @@ function previewOnly(main: AgentSession) {
     isRecord(entry.details) && entry.details.origin === "user" && isPlanPreflight(userText(entry));
 }
 
+// A proposed plan in Platform prose is not an approval receipt. Carry only
+// the most recent save observation in this delegation, never the plan body.
+function planSaveEvidence(branch: SessionEntry[]) {
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (entry.type === "custom_message" && [HANDOFF, "pyromind.external_task", "pyromind.recovery"].includes(entry.customType)) break;
+    if (entry.type !== "message") continue;
+    const m = entry.message;
+    if (m.role === "user") break;
+    if (m.role !== "toolResult" || !["set_preparation_plan", "set_iteration_plan"].includes(m.toolName)) continue;
+    const d = m.details;
+    if (!m.isError && isRecord(d) && d.resultCategory !== "failure" && d.phase === "ready" &&
+        d.approval_required === true && typeof d.revision === "number" && Number.isSafeInteger(d.revision) && d.revision > 0) {
+      return { tool: m.toolName, phase: "ready", revision: d.revision, approval_required: true };
+    }
+    return "Unconfirmed. Reconcile current state before any write. Do not claim a new save.";
+  }
+  return "No new save receipt observed. Do not claim a new save or ask for UI approval based on prose alone.";
+}
+
 function handoffCompleted(branch: SessionEntry[], index: number): boolean {
   for (let i = index + 1; i < branch.length; i++) {
     const entry = branch[i];
@@ -230,7 +250,7 @@ export class SessionRelay {
       label: forward ? "Delegate execution" : "Return findings",
       description: forward
         ? "Transfer control to the platform agent. Conversation context is shared automatically."
-        : "Return verified execution results and key findings to the main engineer, with supporting artifact paths and any decision needed. Omit logs, tool transcripts, platform instructions and routine progress.",
+        : "Return verified execution results and key findings to the main engineer, with supporting artifact paths and any decision needed. For a requested draft, save it with the plan tool when ready or report what blocks saving. Omit logs and routine progress.",
       parameters: {
         type: "object", additionalProperties: false,
         ...(!forward && { required: ["summary"] }),
@@ -257,6 +277,7 @@ export class SessionRelay {
         if (!forward && !message) throw new Error("Missing summary");
         const payload = message ? serialize({
           [field]: message,
+          ...(!forward && { plan_save_this_handoff: planSaveEvidence(this.sessions.platform.sessionManager.getBranch()) }),
           ...(!forward && Array.isArray(args.artifacts) && { artifacts: args.artifacts.filter(v => typeof v === "string") }),
           ...(!forward && typeof args.question === "string" && { question: prose(args.question) }),
         }, this.sanitize) : "";

@@ -233,3 +233,28 @@ test("both directions survive restart and reconcile delivered but interrupted tu
   assert.equal(resumed.main.messages.length, 0);
   assert.equal(pair(dir).relay.pending, undefined);
 });
+
+test("return transfer binds plan status to the latest scoped receipt, never to prose", async () => {
+  const { main, platform, relay } = pair();
+  const add = (toolName: string, revision: number, isError = false, approval = true) =>
+    platform.manager.appendMessage({ role: "toolResult", toolName, toolCallId: String(revision), timestamp: revision,
+      isError, content: [], details: { phase: "ready", revision, approval_required: approval, plan: "private workflow" } });
+  const transfer = async (act: () => void) => {
+    await relay.tool("main").execute("delegate", {});
+    await relay.deliver();
+    act();
+    await relay.tool("platform").execute("back", { summary: "ready" });
+    await relay.deliver();
+    const text = main.messages.at(-1)!.content;
+    assert.doesNotMatch(text, /private workflow/);
+    return text;
+  };
+  for (const name of ["set_preparation_plan", "set_iteration_plan"]) {
+    assert.match(await transfer(() => add(name, 6)), /"revision":6,"approval_required":true/);
+    assert.match(await transfer(() => add("read", 7)), /No new save receipt/);
+    assert.match(await transfer(() => { add(name, 8); add(name, 9, true); }), /Unconfirmed/);
+    assert.match(await transfer(() => add(name, 10, false, false)), /Unconfirmed/);
+    assert.match(await transfer(() => { add(name, 11); platform.manager.appendCustomMessageEntry(
+      "pyromind.external_task", "callback", false, {}); }), /No new save receipt/);
+  }
+});
