@@ -201,12 +201,35 @@ export function capabilityCeiling(
   };
 }
 
+function sandboxEntryReadFailed(error: unknown, path: string): boolean {
+  if (!(error instanceof Error)) return false;
+  if ("code" in error) return error.code === "ENOENT";
+  const prefix = "sandbox read failed (1): ";
+  if (!error.message.startsWith(prefix)) return false;
+  const target = error.message.slice(prefix.length);
+  return target === path || (!isAbsolute(path) && target.replace(/^\/workspace\/\.pyromind-agent\/[^/]+\//, "") === path);
+}
+
 export function restrictSkillReads(
   tool: AgentTool, workspace: string, resourceRoots: string[], allowedRoots: string[] | undefined,
   skillsDirectory?: string, options: { canonicalizeWorkspacePaths?: boolean; allowedSkillNames?: string[] } = {},
 ): AgentTool {
   if (!allowedRoots || !["read", "grep", "find", "ls"].includes(tool.name)) return tool;
-  return { ...tool, execute: async (id, args: any, signal, update) => {
+  const available = options.allowedSkillNames ?? allowedRoots.map(root => basename(root));
+  const entryPath = (name: string): string | undefined => {
+    const index = available.indexOf(name);
+    const root = allowedRoots[index];
+    if (!skillsDirectory || !root || index !== available.lastIndexOf(name) || !/^[\w-][\w.-]*$/.test(name)) return;
+    if (!resourceRoots.some(parent => inside(root, parent))) return;
+    try {
+      if (realpathSync(resolve(skillsDirectory, name, "SKILL.md")) === resolve(root, "SKILL.md")) {
+        return `.agents/skills/${name}/SKILL.md`;
+      }
+    } catch {
+      return;
+    }
+  };
+  const guarded: AgentTool = { ...tool, execute: async (id, args: any, signal, update) => {
     if (typeof args.path === "string") {
       const raw: string = args.path.replaceAll("\\", "/");
       // Use the same relative alias spelling as SandboxReadMirror.resolveAlias.
@@ -249,10 +272,24 @@ export function restrictSkillReads(
         return tool.execute(id, args, signal, update);
       }
       if (resourceRoots.some(root => inside(canonical, root)) && !allowedRoots.some(root => inside(canonical, root))) {
-        const available = options.allowedSkillNames ?? allowedRoots.map(root => basename(root));
-        throw new Error(`Skill is not enabled for this conversation. Available skills: ${available.join(", ") || "none"}.`);
+        const paths = available.map(entryPath).filter(Boolean);
+        const hint = paths.length ? ` Read paths: ${paths.join(", ")}.` : "";
+        throw new Error(`Skill is not enabled for this conversation. Available skills: ${available.join(", ") || "none"}.${hint}`);
       }
     }
     return tool.execute(id, args, signal, update);
+  } };
+  if (!skillsDirectory || tool.name !== "read" || options.canonicalizeWorkspacePaths !== false) return guarded;
+  return { ...guarded, execute: async (id, args: any, signal, update) => {
+    try {
+      return await guarded.execute(id, args, signal, update);
+    } catch (error) {
+      const path = args.path;
+      if (signal?.aborted || typeof path !== "string" || !sandboxEntryReadFailed(error, path)) throw error;
+      const name = /^(?:\/workspace\/\.agents\/skills\/)?([^/]+)\/SKILL\.md$/.exec(path)?.[1];
+      const alias = name && entryPath(name);
+      if (!alias) throw error;
+      return guarded.execute(id, { ...args, path: alias }, signal, update);
+    }
   } };
 }

@@ -193,6 +193,35 @@ test("business tool content makes unsupported image URLs visible", () => {
   ]);
 });
 
+test("edit preserves native replacements and rejects broken JSON without altering the call", async () => {
+  const tools = await createTools({} as JsonlRpcPeer, ".", "sandbox", [], undefined, undefined, [], {
+    sandbox: async () => { throw new Error("unexpected sandbox access"); },
+  });
+  const edit = tools.find(tool => tool.name === "edit");
+  assert.ok(edit?.prepareArguments);
+  const path = "public_data/notes.md";
+  const replacement = { oldText: "line one\nline two", newText: "replacement\n" };
+  const expected = { path, edits: [replacement] };
+  for (const raw of [
+    expected, { path, ...replacement }, { path, edits: replacement },
+    { path, edits: JSON.stringify(replacement) }, { path, edits: JSON.stringify([replacement]) },
+  ]) {
+    const original = structuredClone(raw);
+    assert.deepEqual(edit.prepareArguments(raw), expected);
+    assert.deepEqual(raw, original);
+  }
+  for (const edits of ['[{"oldText":"line one\nline two","newText":"after"}]', "[] trailing", "null"]) {
+    for (const raw of [{ path, edits }, { path, edits, ...replacement }]) {
+      assert.throws(() => edit.prepareArguments!(raw), /edit\.edits.*JSON array.*\\n/);
+      assert.equal(raw.edits, edits);
+    }
+  }
+  const args = edit.prepareArguments({ path, edits: '[{"oldText":"missing replacement"}]' });
+  assert.throws(() => validateToolArguments(edit, {
+    type: "toolCall", id: "bad", name: edit.name, arguments: args,
+  }), /newText/);
+});
+
 test("workspace write and edit results report mutations while reads do not", async (context) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-file-mutation-")));
   context.after(() => rm(root, { recursive: true, force: true }));

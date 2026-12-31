@@ -71,6 +71,52 @@ test("ask_user normalizes only an unambiguous question label before Init", () =>
   assert.equal(prepare.prepareArguments?.(args), args);
 });
 
+test("ask_user fills missing choice IDs and returns only the user's picks", async () => {
+  const answers = [
+    { question_id: "format", option_id: "option_2" },
+    { question_id: "scope", option_id: "option_1" },
+  ];
+  const peer = recordingPeer(() => ({ status: "answered", answers }));
+  const tool = createAskUserTool(peer, toolSpec, new InputWaitRegistry(), () => true);
+  const raw = { questions: [
+    { id: "format", prompt: "Format?", options: [{ label: "CSV" }, { label: "PDF", description: "Printable" }] },
+    { id: "scope", prompt: "Scope?", options: [{ label: "Summary" }, { label: "All" }] },
+  ] };
+  const original = structuredClone(raw);
+  const prepared = tool.prepareArguments!(raw);
+  assert.deepEqual(raw, original);
+  const expected = raw.questions.map(q => ({
+    ...q, options: [{ ...q.options[0], id: "option_1" }, { ...q.options[1], id: "option_2" }],
+  }));
+  assert.deepEqual(prepared, { questions: expected });
+  assert.equal(tool.prepareArguments!(prepared), prepared);
+  assert.equal(peer.calls.length, 0);
+  const result = await tool.execute("ask", prepared);
+  assert.deepEqual(peer.calls[0].params.questions, expected);
+  assert.deepEqual(result.details, { user_input: { status: "answered", answers: [
+    { ...answers[0], option_label: "PDF" }, { ...answers[1], option_label: "Summary" },
+  ] } });
+});
+
+test("ask_user never fills partial, ambiguous or review choices", () => {
+  const tool = createAskUserTool(recordingPeer(), toolSpec, new InputWaitRegistry(), () => true);
+  const a = { label: "A" };
+  const b = { label: "B" };
+  const q = { id: "q", prompt: "Pick", options: [a, b] };
+  for (const args of [
+    ...[[], [a], [a, { label: " A " }], [a, { label: " " }], [a, { description: "B" }],
+      [a, { ...b, id: "b" }], [a, { ...b, id: "" }], [a, { ...b, selected: true }],
+    ].map(options => ({ questions: [{ ...q, options }] })),
+    { questions: [{ ...q, review_fields: [{}] }] },
+    { questions: [{ ...q, submit_if_all: "correct" }] },
+    { questions: [q], checkpoint: { run_id: "r", checkpoint_id: "1" } },
+  ]) assert.equal(tool.prepareArguments!(args), args);
+  const review = createAskUserTool(recordingPeer(), toolSpec, new InputWaitRegistry(), () => true,
+    undefined, "review_iteration_reward");
+  const args = { questions: [q] };
+  assert.equal(review.prepareArguments!(args), args);
+});
+
 test("ask_user adds the text discriminator only to exact text blocks", () => {
   const tool = createAskUserTool(recordingPeer(), toolSpec, new InputWaitRegistry(), () => true);
   const text = { text: "Review **this**" };

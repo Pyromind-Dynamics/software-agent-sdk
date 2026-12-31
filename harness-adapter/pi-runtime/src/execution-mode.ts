@@ -63,7 +63,7 @@ export function sdkPythonCommand(command: string, explicit: boolean): string {
 
 export function isolatedCommand(command: string, sdk: boolean): string {
   const quoted = "'" + command.replaceAll("'", "'\\''") + "'";
-  const python = sdk ? ' PYROMIND_SDK_PYTHON="$PYROMIND_SDK_PYTHON"' : "";
+  const python = sdk ? ' PYROMIND_SDK_PYTHON="$PYROMIND_SDK_PYTHON" PYROMIND_SESSION_ROOT="$PWD"' : "";
   return '/usr/bin/env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1' +
     python + " /bin/bash --noprofile --norc -c " + quoted;
 }

@@ -200,6 +200,22 @@ def _small_dense_vision_model(model: Path, mount: Path = Path("/workspace")) -> 
         return False
 
 
+def _init_workspace() -> Path:
+    """Use the terminal's original session directory even after a script changes cwd."""
+    configured = os.environ.get("PYROMIND_SESSION_ROOT")
+    if configured is None:
+        return Path.cwd()
+    root = Path(configured)
+    base = root / "public_data" / "init"
+    if (
+        root.parent != Path(WORKSPACE_ROOT) / ".pyromind-agent"
+        or not root.is_dir()
+        or any(path.resolve() != path for path in (base / "inputs", base / "runs"))
+    ):
+        raise ValueError("Invalid or redirected Init session directory")
+    return root
+
+
 def _mounted_init_source(root: Path, source_path: str) -> str:
     """Resolve a chat-local manifest without publishing it into user datasets."""
     path = Path(source_path)
@@ -253,7 +269,7 @@ def stage_prediction_init(
             "pass it unchanged and keep the field mapping."
         )
     auto_context = max_model_len == "auto"
-    root = Path.cwd()
+    root = _init_workspace()
     source_path = _mounted_init_source(root, source_path)
     run = uuid4()
     base = root / "public_data" / "init"
@@ -402,7 +418,7 @@ def _repair_proposal(run: Path) -> dict[str, Any]:
 def _init_repair(run_id: str) -> tuple[dict[str, Any], dict[str, Any], Path]:
     if not isinstance(run_id, str) or str(UUID(run_id)) != run_id:
         raise ValueError("Expected a canonical Init run UUID")
-    root = Path.cwd()
+    root = _init_workspace()
     run = root / "public_data" / "init" / "runs" / run_id
     if run.resolve(strict=True) != run:
         raise ValueError("Unexpected Init directory redirection")
@@ -476,7 +492,7 @@ def stage_init_response_repair(
     proposal, definition, source = _verified_init_repair(run_id)
     if proposal["status"] != "ready" or proposal["response_parser"] != response_parser:
         raise ValueError("Use the exact verified response parser of a repairable Init")
-    base = Path.cwd() / "public_data" / "init"
+    base = _init_workspace() / "public_data" / "init"
     inputs = base / "inputs"
     if inputs.resolve() != inputs:
         raise ValueError("Unexpected Init input directory redirection")

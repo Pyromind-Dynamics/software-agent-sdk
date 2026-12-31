@@ -130,6 +130,65 @@ test("sandbox reads leave remote and workspace paths to the execution plane", as
   ]);
 });
 
+test("sandbox skill entry reads prefer existing files and recover only exact granted aliases", async t => {
+  const workspace = realpathSync(await mkdtemp("/tmp/pi-skill-entry-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const skills = join(workspace, "skills");
+  const names = ["avi-baseline-evaluation", "dataset-labeling"];
+  const allowed = names.map(name => join(skills, name));
+  for (const root of [...allowed, join(skills, "other")]) {
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "SKILL.md"), "entry");
+  }
+  const calls: string[] = [];
+  const tool = { name: "read", execute: async (_id: string, { path, offset }: { path: string; offset?: number }) => {
+    calls.push(path);
+    if (path.startsWith(".agents/skills/") || offset === 2) {
+      return { content: [{ type: "text", text: path }], details: { offset } };
+    }
+    if (offset === 3) throw Object.assign(new Error("access denied"), { code: "EACCES" });
+    const requested = path.startsWith("/") ? path : "/workspace/.pyromind-agent/current/" + path;
+    throw new Error("sandbox read failed (1): " + requested);
+  } } as unknown as AgentTool;
+  const guard = (grants = allowed, labels = names) => restrictSkillReads(tool, workspace, [skills], grants, skills,
+    { canonicalizeWorkspacePaths: false, allowedSkillNames: labels });
+  const read = guard();
+  for (const path of [
+    "/workspace/.agents/skills/avi-baseline-evaluation/SKILL.md",
+    "avi-baseline-evaluation/SKILL.md", "dataset-labeling/SKILL.md",
+  ]) {
+    const expected = path.startsWith("/") ? path.slice("/workspace/".length) : ".agents/skills/" + path;
+    const result = await read.execute("missing", { path, offset: 1 });
+    assert.deepEqual(calls.splice(0), [path, expected]);
+    assert.deepEqual(result.details, { offset: 1 });
+    await read.execute("existing", { path, offset: 2 });
+    assert.deepEqual(calls.splice(0), [path]);
+    await assert.rejects(read.execute("forbidden", { path, offset: 3 }), /access denied/);
+    assert.deepEqual(calls.splice(0), [path]);
+  }
+  await assert.rejects(guard(allowed.slice(0, 1), names.slice(0, 1)).execute("denied", {
+    path: "/workspace/.pyromind-agent/current/.agents/skills/other/SKILL.md",
+  }), (error: Error) => {
+    assert.match(error.message, /\.agents\/skills\/avi-baseline-evaluation\/SKILL\.md/);
+    assert.doesNotMatch(error.message, /dataset-labeling|other|pi-skill-entry/);
+    return true;
+  });
+  assert.deepEqual(calls, []);
+  for (const path of ["other/SKILL.md", "public_data/dataset-labeling/SKILL.md",
+    "dataset-labeling/references/guide.md", "../dataset-labeling/SKILL.md"]) {
+    await assert.rejects(read.execute("unrelated", { path }), /sandbox read failed/);
+    assert.deepEqual(calls.splice(0), [path]);
+  }
+  const path = "avi-baseline-evaluation/SKILL.md";
+  const ambiguous = guard(allowed, [names[0], names[0]]);
+  await assert.rejects(ambiguous.execute("ambiguous", { path }), /sandbox read failed/);
+  assert.deepEqual(calls.splice(0), [path]);
+  await rm(join(allowed[0], "SKILL.md"));
+  await symlink(join(skills, "other", "SKILL.md"), join(allowed[0], "SKILL.md"));
+  await assert.rejects(read.execute("escape", { path }), /sandbox read failed/);
+  assert.deepEqual(calls.splice(0), [path]);
+});
+
 test("EchoMind scopes notifications, retries and direct tool calls to the granted stage", () => {
   const handlers = new Map<string, (...args: any[]) => any>();
   let active: string[] = [];

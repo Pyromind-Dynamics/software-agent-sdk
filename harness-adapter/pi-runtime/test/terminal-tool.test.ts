@@ -427,6 +427,20 @@ test("offline modes drop inherited credentials, preserve quoting and never retry
   assert.equal(sdk, 0);
 });
 
+test("only sdk_local preserves the session root across a user cd", async t => {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "session root ")));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const tool = createTerminalTool(cwd, {
+    operations: createLocalBashOperations(),
+    interpreterProvider: async () => ({ PYROMIND_SDK_PYTHON: "/offline/python" }),
+  });
+  for (const mode of ["sdk_local", "local"] as const) {
+    const result = await tool.execute(mode, { mode, command: 'cd / && printf "%s:%s" "$PWD" "$PYROMIND_SESSION_ROOT"' });
+    assert.equal(result.details.exitCode, 0);
+    assert.deepEqual(result.content, [{ type: "text", text: "/:" + (mode === "sdk_local" ? cwd : "") }]);
+  }
+});
+
 test("inspection routing parses quoted expressions and rejects commands with side effects", async () => {
   const tool = createTerminalTool(".", {
     environmentProvider: async () => ({}),
