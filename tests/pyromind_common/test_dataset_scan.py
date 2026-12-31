@@ -374,7 +374,9 @@ def test_prepare_image_splits_checks_actual_output_and_fresh_names(
     )
     assert run()["paired_input_option"]["append_flags"] == ["--select-images", "2"]
     val.write_bytes(originals[1])
-    with pytest.raises(ValueError, match="expected prompt string in system_prompt"):
+    with pytest.raises(
+        ValueError, match="expected prompt string in system_prompt.*--copy-train-system"
+    ):
         run("--select-images", "2")
     with pytest.raises(SystemExit):
         run("--select-images", "2", "--limit", "1")

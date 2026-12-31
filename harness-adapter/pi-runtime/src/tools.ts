@@ -408,7 +408,10 @@ function createSandboxLaneTools(
       "PYROMIND_SDK_PYTHON is for platform operations and data pipelines. " +
       "All modes run Bash. In sdk_local use python -m pyromind_common.platform.dataset_scan TRAIN " +
       "--validation VAL --media-root ROOT --media-field images --prompt-field prompt for image splits. " +
-      "For explicit image-count subsets, see --select-images in model-evaluation-preparation. " +
+      "Before --select-images, check both manifests with dataset_scan ROOT --preview. " +
+      "For matching paired tasks with a uniform nonempty training system_prompt and absent validation system_prompt, " +
+      "use --select-images 2 --copy-train-system together. Never replace conflicting instructions. " +
+      "For confirmed paired pixel boxes, include --stage-box-init MODEL and its required flags in the same export. " +
       "Wrap Python snippets with python - <<'PY' and a closing PY on its own line. " +
       "Never instantiate PyroMindAPIClient in sdk_local. Use sdk_query for status. " +
       "For single JSONL image audits prefer mode=sdk_local and python -m pyromind_common.platform.dataset_scan FILE --media-field FIELD --media-root ROOT. " +

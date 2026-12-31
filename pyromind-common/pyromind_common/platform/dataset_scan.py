@@ -694,6 +694,7 @@ def prepare_image_splits(
     system = None
     copied = 0
     has_system = False
+    uniform_train_system = True
     excluded = {}
     training_ids: set[str] = set()
     for name, source in (("train", train), ("validation", validation)):
@@ -748,6 +749,25 @@ def prepare_image_splits(
                     if not isinstance(gt, str) or not gt.strip():
                         raise ValueError(
                             "Box Init requires a nonempty text label on each pair"
+                        )
+                # Detect an incompatible validation schema before copying and
+                # decoding the entire validation split. Never change it implicitly.
+                if not copy_train_system:
+                    if name == "train":
+                        value = row.get("system_prompt")
+                        if len(ids) == 1:
+                            system = value
+                        uniform_train_system &= (
+                            isinstance(value, str)
+                            and bool(value.strip())
+                            and value == system
+                        )
+                    elif uniform_train_system and "system_prompt" not in row:
+                        raise ValueError(
+                            f"{source.name}: Line {line}: "
+                            "expected prompt string in system_prompt. "
+                            "Training has one shared instruction. If the tasks match, "
+                            "add --copy-train-system to fill missing validation fields."
                         )
                 # Preserve the original array order and resolve relative paths
                 # against the authorized media root before moving the manifest.

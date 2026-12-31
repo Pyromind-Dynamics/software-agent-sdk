@@ -153,6 +153,9 @@ test("relay sessions keep separate histories, callback permissions and terminal 
     assert.equal(result.details.resultCategory, "success");
     assert.deepEqual(calls, ["permission.check", "sandbox.ensure"]);
     assert.match(executor.session.getToolDefinition("terminal")!.description, /prepare-init/);
+    assert.match(executor.session.getToolDefinition("terminal")!.description,
+      /uniform nonempty training system_prompt.+absent validation system_prompt.+--select-images 2 --copy-train-system/);
+    assert.doesNotMatch(terminal.description, /--copy-train-system/);
     const snapshot = await new ToolSnapshots(root).save("Private platform output");
     const read = (side: typeof analyst) => side.session.getToolDefinition("read")!.execute(
       "lookup", { path: snapshot }, undefined, undefined, side.session.extensionRunner.createContext());
