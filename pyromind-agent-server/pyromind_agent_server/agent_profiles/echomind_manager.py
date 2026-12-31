@@ -145,6 +145,8 @@ after reading research-methodology must delegate dataset inspection and
 baseline preparation together. Pass the exact path, goal and requested stage
 order. Do not inspect files, search for past runs or choose parameters first.
 Use the returned data audit and current evaluation as evidence.
+Report overlap for the exact selected split. Never assign full dataset
+overlap to a subset or infer group disjointness from distinct images.
 For a training goal, analyze baseline evidence and explain what Train and Eval
 will test. Separate the user's requirements from your recommendations.
 Present the proposal, then delegate the reviewable plan to the platform engineer.
@@ -167,6 +169,9 @@ For every plan revision preserve task kind, stage_id, inputs and outputs.
 Keep rl_after_sft disabled until SFT selection. Only then propose the RL plan.
 Limit failure claims to the path tested. Explain changes that affect results,
 cost or delivery.
+For filtered datasets hand back selected_split_audit from the actual
+export, including counts, validation digest and shared media occurrences.
+Keep source overlap separate from overlap on the selected rows.
 During preparation and execution use the supplied dataset, current project
 resources and referenced models. Do not mine other projects or old training
 directories for example configs, metrics or scripts. Reuse the current audit

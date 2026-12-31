@@ -401,6 +401,7 @@ def test_prepare_image_splits_checks_actual_output_and_fresh_names(
     }
     assert result["audit"]["overlapping_inputs"] == 0
     assert result["audit"]["shared_media_by_position"] == {"2": 1}
+    assert result["selected_split_audit"]["shared_media_occurrences"] == 1
     assert result["prompt_fields"] == ["prompt", "system_prompt"]
     assert result["mapping"] == dict(
         user_prompt_field="prompt",
@@ -708,6 +709,11 @@ def test_box_init_runs_only_after_full_paired_audit(
     result = json.loads(capsys.readouterr().out)
     assert result["init"] == stage.return_value
     assert result["audit"]["unique_paths"] == 4
+    assert result["selected_split_audit"]["shared_media_occurrences"] == 0
+    assert (
+        result["selected_split_audit"]["validation_sha256"]
+        == result["audit"]["sha256"]["validation"]
+    )
     assert result["validation_system_prompts_copied"] == 1
     assert [p.read_bytes() for p in files] == before
     stage.assert_called_once()

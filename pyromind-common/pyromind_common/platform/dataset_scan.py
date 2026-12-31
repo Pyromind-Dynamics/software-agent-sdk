@@ -832,6 +832,14 @@ def prepare_image_splits(
         raise ValueError("Derived JSONL is incomplete. Rebuild at a fresh path.")
     result = {
         "manifests": manifests,
+        "selected_split_audit": {
+            "train_rows": audit["train"]["rows"],
+            "validation_rows": audit["validation"]["rows"],
+            "validation_sha256": audit["sha256"]["validation"],
+            "overlapping_inputs": audit["overlapping_inputs"],
+            "shared_media_occurrences": sum(audit["shared_media_by_position"].values()),
+            "scope": "Exported rows only. Report full-source overlap separately.",
+        },
         "excluded_by_image_count": excluded,
         "validation_system_prompts_copied": copied,
         "prompt_fields": prompt_fields,
