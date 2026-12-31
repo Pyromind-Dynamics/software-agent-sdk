@@ -8,6 +8,7 @@ from PIL import Image
 from pyromind_common.platform.training_data import (
     VERIFIER,
     TrainingDataSpec,
+    check_base_cache,
     estimate_sft_schedule,
     inspect_training_model,
     verify_training_data,
@@ -318,3 +319,33 @@ def test_inspect_training_model_rejects_untrusted_references(tmp_path):
     for path in ("vendor/base", "/alias", "/../base"):
         with pytest.raises(ValueError):
             inspect_training_model(path, mount=str(root))
+
+
+def test_check_base_cache_only_checks_named_candidates(tmp_path):
+    provider = tmp_path / "models" / "vendor"
+    (provider / "base").mkdir(parents=True)
+    (provider / "broken").mkdir()
+    (provider / "link").symlink_to(provider / "base", target_is_directory=True)
+    (provider / "base/config.json").write_text('{"model_type":"vl"}')
+    (provider / "base/model.safetensors").write_bytes(b"123")
+    (provider / "broken/config.json").write_text('{"model_type":"vl"}')
+    names = ["vendor/base", "vendor/missing", "vendor/link", "vendor/broken"]
+    result = check_base_cache(names + names, mount=str(tmp_path))
+    assert list(result) == names
+    assert result["vendor/base"]["weight_bytes"] == 3
+    assert [item["status"] for item in result.values()] == [
+        "weights_present",
+        "not_found",
+        "unverified",
+        "unverified",
+    ]
+    for invalid in [
+        [],
+        ["../base"],
+        ["vendor/.."],
+        ["/models/base"],
+        ["vendor/run/checkpoint-1"],
+        [f"a/m{i}" for i in range(13)],
+    ]:
+        with pytest.raises(ValueError, match="provider/model"):
+            check_base_cache(invalid, mount=str(tmp_path))

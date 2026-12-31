@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
+import re
 import runpy
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
@@ -306,3 +309,44 @@ def verify_training_data(
         message_media=spec.message_media,
         allow_train_oversampling=spec.allow_train_oversampling,
     )
+
+
+def check_base_cache(
+    models: list[str], *, mount: str = WORKSPACE_ROOT
+) -> dict[str, dict]:
+    """Probe named catalog entries only. Never enumerate the shared model tree."""
+    ids = list(dict.fromkeys(models))
+    if not 1 <= len(ids) <= 12 or any(
+        not re.fullmatch(
+            r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}/"
+            r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}",
+            name,
+        )
+        for name in ids
+    ):
+        raise ValueError("Provide 1 to 12 distinct provider/model IDs")
+    root = Path(mount).resolve(strict=True)
+
+    def probe(name: str) -> dict:
+        path = root / "models" / name
+        try:
+            if path.resolve() != path:
+                return {"status": "unverified"}
+            if not path.is_dir():
+                return {"status": "not_found"}
+            info = inspect_training_model(f"/workspace/models/{name}", mount=mount)
+            return {"status": "weights_present", **info}
+        except (OSError, ValueError, RuntimeError):
+            return {"status": "unverified"}
+
+    with ThreadPoolExecutor(max_workers=min(len(ids), 4)) as pool:
+        return dict(zip(ids, pool.map(probe, ids), strict=True))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check-bases", nargs="+", required=True, metavar="PROVIDER/MODEL"
+    )
+    args = parser.parse_args()
+    print(json.dumps(check_base_cache(args.check_bases)))
