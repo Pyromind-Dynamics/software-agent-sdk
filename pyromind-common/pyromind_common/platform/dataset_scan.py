@@ -639,6 +639,7 @@ def prepare_image_splits(
     prompt_fields: tuple[str, ...],
     image_count: int,
     copy_train_system: bool = False,
+    validation_count: int | None = None,
     box_init: PairedBoxInit | None = None,
 ) -> dict:
     """Create fresh, verified manifests for an explicitly chosen image count.
@@ -654,6 +655,10 @@ def prepare_image_splits(
         or "[]." in media_field
     ):
         raise ValueError("Select a positive image count and a flat image array field")
+    if validation_count is not None and (
+        type(validation_count) is not int or validation_count <= 0
+    ):
+        raise ValueError("validation_count must be a positive integer")
     root = media_root.resolve(strict=True)
     if box_init:
         layout = Path("public_data/eval-report-layout.html")
@@ -722,6 +727,13 @@ def prepare_image_splits(
                     raise ValueError(
                         f"{source.name}: missing or duplicate id at line {line}"
                     )
+                ids.add(str(key))
+                if (
+                    name == "validation"
+                    and validation_count is not None
+                    and len(ids) > validation_count
+                ):
+                    continue
                 if box_init:
                     if name == "train":
                         training_ids.add(str(key))
@@ -732,7 +744,6 @@ def prepare_image_splits(
                         raise ValueError(
                             "Box Init requires a nonempty text label on each pair"
                         )
-                ids.add(str(key))
                 # Preserve the original array order and resolve relative paths
                 # against the authorized media root before moving the manifest.
                 row[media_field] = [
@@ -760,6 +771,14 @@ def prepare_image_splits(
                 ).encode()
                 written.update(encoded)
                 output.write(encoded)
+        if (
+            name == "validation"
+            and validation_count is not None
+            and len(ids) < validation_count
+        ):
+            raise ValueError(
+                f"Expected {validation_count} validation rows, found {len(ids)}"
+            )
         if not ids or before != _stamp(source):
             raise ValueError(f"{source.name}: selection empty or source changed")
         expected[name] = written.hexdigest()
@@ -783,6 +802,8 @@ def prepare_image_splits(
         "prompt_fields": prompt_fields,
         "audit": audit,
     }
+    if validation_count is not None:
+        result["validation_selection"] = {"order": "source", "count": validation_count}
     user_fields = [key for key in prompt_fields if key != "system_prompt"]
     if len(user_fields) == 1:
         result["mapping"] = {
@@ -834,6 +855,13 @@ def main() -> None:
             "then creates the layout. Does not submit a workflow."
         ),
     )
+    parser.add_argument(
+        "--validation-count",
+        type=int,
+        metavar="N",
+        help="With --select-images, select exactly the first N matching validation "
+        "rows in source order. Does not limit training rows.",
+    )
     parser.add_argument("--gpu-product")
     parser.add_argument("--reference-field")
     parser.add_argument("--refresh", action="store_true")
@@ -846,6 +874,12 @@ def main() -> None:
             "Provide one validation manifest using TRAIN --validation VAL or TRAIN VAL"
         )
     args.validation = validations[0] if validations else None
+    if args.validation_count is not None and (
+        not args.validation or args.select_images is None or args.validation_count < 1
+    ):
+        parser.error(
+            "--validation-count requires positive N, --validation and --select-images"
+        )
     if args.preview:
         if any(
             val is not None and val is not False
@@ -854,6 +888,11 @@ def main() -> None:
         ):
             parser.error("--preview only accepts a dataset directory")
         preview = preview_training_manifests(args.source)
+        preview["validation_selection"] = (
+            "Only for an explicit sample budget, append --validation-count N "
+            "to --select-images K. Selects the first N matching validation rows "
+            "in source order. Reuse the returned validation manifest."
+        )
         # A fresh session normally has no layout. Return that fact with the
         # preview so callers need not probe an optional path with a shell.
         layout = Path("public_data/eval-report-layout.html")
@@ -904,6 +943,7 @@ def main() -> None:
                 prompt_fields=fields,
                 image_count=args.select_images,
                 copy_train_system=args.copy_train_system,
+                validation_count=args.validation_count,
                 box_init=box_init,
             )
         elif args.copy_train_system:

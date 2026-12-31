@@ -248,6 +248,71 @@ def test_split_audit_matches_explicit_ordered_media_despite_different_columns(tm
             audit()
 
 
+def test_exact_validation_count_applies_after_image_filter_only(
+    tmp_path, monkeypatch, capsys
+):
+    import sys
+
+    from pyromind_common.platform import dataset_scan as scan
+
+    monkeypatch.chdir(tmp_path)
+    for key, color in enumerate(("red", "green", "blue", "yellow", "black")):
+        Image.new("RGB", (2, 2), color).save(f"{key}.png")
+
+    def row(i, *images):
+        return (
+            json.dumps(
+                dict(
+                    id=i,
+                    images=[f"{k}.png" for k in images],
+                    prompt="p",
+                    answer="label",
+                )
+            )
+            + "\n"
+        )
+
+    train = Path("train.jsonl")
+    val = Path("val.jsonl")
+    train.write_text(row("t1", 0, 1) + row("t2", 1, 0))
+    source = row("aux", 1) + row("z", 2, 3) + row("a", 3, 4)
+    val.write_text(source)
+    args = [
+        "scan",
+        str(train),
+        "--validation",
+        str(val),
+        "--media-root",
+        ".",
+        "--media-field",
+        "images",
+    ]
+    for flags in (
+        ["--validation-count", "1"],
+        ["--select-images", "2", "--validation-count", "0"],
+    ):
+        monkeypatch.setattr(sys, "argv", args + flags)
+        with pytest.raises(SystemExit):
+            scan.main()
+    args.extend(["--select-images", "2", "--validation-count"])
+    monkeypatch.setattr(sys, "argv", [*args, "1"])
+    scan.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["validation_selection"] == {"count": 1, "order": "source"}
+    assert val.read_text() == source
+    assert len(Path(result["manifests"]["train"]).read_text().splitlines()) == 2
+    selected = json.loads(Path(result["manifests"]["validation"]).read_text())
+    assert selected["id"] == "z" and selected["answer"] == "label"
+    assert [Path(im).name for im in selected["images"]] == ["2.png", "3.png"]
+    monkeypatch.setattr(sys, "argv", [*args, "3"])
+    with pytest.raises(ValueError, match="found 2"):
+        scan.main()
+    val.write_text(source + row("z", 4, 3))
+    monkeypatch.setattr(sys, "argv", [*args, "1"])
+    with pytest.raises(ValueError, match="duplicate id"):
+        scan.main()
+
+
 def test_prepare_image_splits_checks_actual_output_and_fresh_names(
     tmp_path, monkeypatch, capsys
 ):
