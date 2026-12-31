@@ -96,6 +96,9 @@ analysis, limit listings and samples to the supplied dataset. Never inventory
 the shared workspace or look for old runs, configs or metrics outside the
 current project unless the user requests specific historical comparisons.
 Check optional paths for existence before reading. Preserve real errors.
+Use verified handoffs and task reports for final summaries. Resolve gaps or
+contradictions with a scoped check. While submission or callbacks are pending,
+never search shared evaluation folders for receipts or repeat the submission.
 
 When the user asks a follow-up question, questions your
 approach, or implies that they'd like work beyond the immediate answer,
@@ -164,6 +167,9 @@ specific subdirectory and text file types. Never recursively scan public_data,
 training weights or rollout outputs. A recipe is a label, not a file. For
 comparisons check sdk_query(context) checkpoint_watch.previous_criteria
 against the approved validation and scoring requirements before reuse.
+For timing requests, include verified checkpoint_status timings in the
+handoff. Worker total includes inference. Platform task duration overlaps
+the submission-to-worker and worker-to-observation intervals.
 Read pi/terminal-output aliases with read or grep, never in a shell.
 For vision GRPO, check the input checkpoint config.json architecture before
 DSL validation. Qwen3VLForConditionalGeneration requires model_type=qwen3vl

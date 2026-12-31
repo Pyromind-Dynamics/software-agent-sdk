@@ -4224,6 +4224,23 @@ async def test_checkpoint_scores_are_verified_bounded_and_read_only(
     ledger.attempts.return_value = [row]
     summary = await read("sdk_query", {"operation": "checkpoint_status"})
     assert summary["attempts"][0]["verified_metrics"] == expected
+    receipt.update(
+        worker_timings_ms={
+            "inference": 1490,
+            "scoring": 0,
+            "total": True,
+            "raw": "private",
+        },
+        envelope_timings_ms={
+            "submit_to_worker": 238953,
+            "worker_end_to_completion_observed": -1,
+        },
+        platform_timings_ms={"task": "secret", "finish_to_observed": 7562},
+    )
+    timed = (await read("sdk_query", {"operation": "checkpoint_status"}))["attempts"][0]
+    assert timed["worker_timings_ms"] == {"inference": 1490, "scoring": 0}
+    assert timed["envelope_timings_ms"] == {"submit_to_worker": 238953}
+    assert timed["platform_timings_ms"] == {"finish_to_observed": 7562}
     assert "predictions_path" not in report["data"]
     path = "/workspace/evaluations/output/runs/736/predictions.jsonl"
     receipt["predictions_path"] = path
@@ -4251,6 +4268,7 @@ async def test_checkpoint_scores_are_verified_bounded_and_read_only(
         row["receipt"] = {**receipt, **change}
         data = (await read("eval_inspect", {"run_id": 736}))["data"]
         assert "verified_metrics" not in data and "predictions_path" not in data
+        assert "worker_timings_ms" not in data
     ledger.record.assert_not_called()
 
 

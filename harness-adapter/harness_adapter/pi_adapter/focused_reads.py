@@ -120,7 +120,8 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "context for bindings, splits, blockers and recent recorded_checkpoints; "
             "checkpoint_status for all Eval steps, attempts, task/run IDs and known "
             "failure types, with verified scores when available. Independent "
-            "test submission status is separate in test_attempts. "
+            "test status is separate in test_attempts. "
+            "Verified checkpoints include available timings in ms. "
             "For Eval task IDs use checkpoint_status alone. In managed GT "
             "Eval Init replay can start before the last report. Only compare "
             "against Init from the final comparison. Do not run a second scorer. "
@@ -297,6 +298,24 @@ def score_summary(row: dict) -> dict:
         ):
             metrics[key] = value
     result: dict = {"verified_metrics": metrics} if metrics else {}
+    # Envelope and task clocks overlap. Keep their namespaces and units.
+    for group, fields in (
+        ("worker_timings_ms", ("inference", "scoring", "total")),
+        (
+            "envelope_timings_ms",
+            ("submit_to_worker", "worker_end_to_completion_observed"),
+        ),
+        ("platform_timings_ms", ("task", "finish_to_observed")),
+    ):
+        source = receipt.get(group)
+        if isinstance(source, dict):
+            times = {
+                k: source[k]
+                for k in fields
+                if type(source.get(k)) is int and 0 <= source[k] < 2**53
+            }
+            if times:
+                result[group] = times
     # Derive the one standard file name from the verified Run. Never forward
     # free-form manifest paths, URLs, tokens or predictions to the agent.
     run_id = receipt.get("run_id")
