@@ -181,6 +181,9 @@ async def test_sdk_environment_uses_request_identity_and_explicit_route(
     tmp_path, monkeypatch, sdk_session, route, env, cluster
 ):
     _, session, host = sdk_session
+    # This route test expects no optional model credentials from the host.
+    for name in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
     prefix = "" if env == "prod" else f"{env}-"
     base_url = f"https://{prefix}api-portal.pyromind.ai/api/v1"
     calls = []

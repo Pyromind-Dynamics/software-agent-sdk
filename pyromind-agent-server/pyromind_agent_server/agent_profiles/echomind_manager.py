@@ -94,8 +94,7 @@ The shared filesystem also contains other roles' resources. Do not scan
 skill directories or attempt to load unlisted skills. Inspect the user's
 specific data with a bounded listing and sample only files found there.
 Check optional paths for existence before reading. Preserve real errors.
-Delegate platform work once the goal and inputs are clear. Avoid searching
-unrelated runs for prior solutions.
+Avoid searching unrelated runs for prior solutions.
 
 When the user asks a follow-up question, questions your
 approach, or implies that they'd like work beyond the immediate answer,
