@@ -467,3 +467,20 @@ test("ask_user supplies stable option ids only for fully unlabeled ids", () => {
     assert.deepEqual(tool.prepareArguments!(raw), raw);
   }
 });
+
+test("ask_user uses the whole description when an option has no label", () => {
+  const tool = createAskUserTool(recordingPeer(), toolSpec, new InputWaitRegistry(), () => true);
+  const options = [{ id: "start", label: "启动", description: "2 步" },
+    { id: "hold", description: "仅保存计划，不启动训练。" }];
+  const raw = { questions: [{ id: "start_sft", prompt: "启动？", options }] };
+  const normalized = { questions: [{ ...raw.questions[0], options: [
+    options[0], { id: "hold", label: "仅保存计划，不启动训练。" },
+  ] }] };
+  assert.deepEqual(tool.prepareArguments!(raw), normalized);
+  assert.deepEqual(tool.prepareArguments!(normalized), normalized);
+  assert.ok(!("label" in options[1]));
+  for (const bad of [{ id: "hold" }, { description: " " }, { label: "", description: "No" }]) {
+    const input = { questions: [{ ...raw.questions[0], options: [bad] }] };
+    assert.deepEqual(tool.prepareArguments!(input), input);
+  }
+});

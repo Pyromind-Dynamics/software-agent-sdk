@@ -77,6 +77,19 @@ export class InputWaitRegistry {
   }
 }
 
+// Preserve all choice text verbatim. Never infer a label from an identifier
+// or replace an explicitly supplied (even invalid) label.
+function withOptionLabels(question: unknown): unknown {
+  if (!isRecord(question) || !Array.isArray(question.options)) return question;
+  const options = question.options.map(option => {
+    if (!isRecord(option) || "label" in option ||
+        typeof option.description !== "string" || !option.description.trim()) return option;
+    const { description, ...fields } = option;
+    return { ...fields, label: description };
+  });
+  return { ...question, options };
+}
+
 // An option id is local to the question. Allocate by position only when
 // every id was omitted. Mixed or invalid ids still require schema validation.
 function withOptionIds(question: unknown): unknown {
@@ -105,7 +118,7 @@ export function createAskUserTool(
       if (preparationTool) return args;
       let parsed = decodeObjectArgument(args, "presentation");
       if (isRecord(parsed) && Array.isArray(parsed.questions) && parsed.questions.length) {
-        const questions = parsed.questions.map(withOptionIds).map(q => {
+        const questions = parsed.questions.map(withOptionLabels).map(withOptionIds).map(q => {
           // Let schema validation reject ambiguous or malformed questions.
           if (!isRecord(q) || "prompt" in q || typeof q.question !== "string") return q;
           const { question, ...fields } = q;
