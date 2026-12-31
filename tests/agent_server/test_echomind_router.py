@@ -9,6 +9,7 @@ from pyromind_agent_server.agent_profiles.echomind_manager import (
     ECHOMIND_MANAGER_DEVELOPMENT_SKILLS,
     ECHOMIND_MANAGER_DEVELOPMENT_TOOLS,
     ECHOMIND_MANAGER_PROFILE,
+    ECHOMIND_SESSION_RELAY,
 )
 from pyromind_agent_server.api import echomind_observations
 from pyromind_agent_server.echomind_projects import (
@@ -150,6 +151,9 @@ def test_echomind_manager_planning_and_development_capabilities_are_explicit():
         "workflow-execution",
     )
     assert ECHOMIND_MANAGER_PROFILE.usage_id == "echomind-manager"
+    guidance = ECHOMIND_SESSION_RELAY.preparation_instructions
+    assert guidance and "disabled rl_after_sft" in guidance
+    assert "separate UI confirmation" in guidance
     assert "propose_runtime_resources" in ECHOMIND_MANAGER_DEVELOPMENT_TOOLS
     assert {"find", "grep"} <= set(ECHOMIND_MANAGER_DEVELOPMENT_TOOLS)
     assert (

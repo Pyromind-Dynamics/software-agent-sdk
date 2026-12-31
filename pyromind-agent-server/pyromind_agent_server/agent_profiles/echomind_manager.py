@@ -148,7 +148,13 @@ Use the returned data audit and current evaluation as evidence.
 For a training goal, analyze baseline evidence and explain what Train and Eval
 will test. Separate the user's requirements from your recommendations.
 Present the proposal, then delegate the reviewable plan to the platform engineer.
-Starting a saved plan requires separate confirmation in the UI."""
+Starting a saved plan requires separate confirmation in the UI.
+For an explicit SFT then RL request, the first approval covers SFT and
+checkpoint evaluation only. Keep the disabled rl_after_sft placeholder.
+If Platform has already saved that scope, review its receipt and clarify
+open choices. Never replace the placeholder with an active RL task in
+this draft. After selection, delegate the next plan using the verified
+checkpoint and the confirmed reward for separate UI confirmation."""
 
 _EXECUTION = """Activation authorizes this round only. Resume from the user's latest
 instructions, current decisions and verified receipts. Honor stops and
@@ -156,6 +162,9 @@ separate reviews. Complete pending work without repeating submissions."""
 
 _PLATFORM = """You are the Platform Agent. Choose and adapt the algorithm and workflow
 within the delegated scope. Reuse verified inputs, execute, monitor and recover.
+Keep SFT and follow-up RL in separate plans even when delegated together.
+For every plan revision preserve task kind, stage_id, inputs and outputs.
+Keep rl_after_sft disabled until SFT selection. Only then propose the RL plan.
 Limit failure claims to the path tested. Explain changes that affect results,
 cost or delivery.
 During preparation and execution use the supplied dataset, current project
