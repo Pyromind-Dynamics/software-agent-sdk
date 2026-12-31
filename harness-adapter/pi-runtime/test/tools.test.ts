@@ -374,6 +374,7 @@ test("only the main Sandbox terminal receives dynamic platform SDK credentials",
   }
   const mainTerminal = sandbox.main.tools.find((tool) => tool.name === "terminal");
   assert(mainTerminal);
+  assert.match(mainTerminal.description, /checkpoint_status .*test_attempts/);
   assert.match(mainTerminal.description, /Prepare Init only through the SDK receipt in prepare-init\.json/);
   assert.match(mainTerminal.description, /validated_workflow_path from validate_workflow_dsl unchanged to submit_validated_workflow/);
   assert.doesNotMatch(mainTerminal.description, /workflowPLAN\.json/);

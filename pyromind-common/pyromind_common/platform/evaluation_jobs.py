@@ -1462,6 +1462,24 @@ def executable_evaluation_script(
             if replace_embedded_loader:
                 content = authored_scoring_script(content)
                 module = ast.parse(content, filename="score.py")
+            # Check authored imports before prepending the runner helper. The
+            # submission SDK has requests, the isolated scoring image does not.
+            for stmt in module.body:
+                if (
+                    isinstance(stmt, ast.Import)
+                    and any(
+                        name.name.split(".")[0] == "requests" for name in stmt.names
+                    )
+                ) or (
+                    isinstance(stmt, ast.ImportFrom)
+                    and not stmt.level
+                    and (stmt.module or "").split(".")[0] == "requests"
+                ):
+                    raise InvalidEvaluationScript(
+                        f"score.py:{stmt.lineno}: requests is unavailable on the "
+                        "Eval worker. Use urllib.request with a timeout and the "
+                        "bound echomind_openai_endpoint(config)."
+                    )
             content = embed_evaluation_sample_loader(
                 content, module, require_checkpoint_options=require_checkpoint_options
             )

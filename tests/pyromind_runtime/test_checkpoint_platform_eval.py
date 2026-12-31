@@ -627,6 +627,32 @@ def test_checkpoint_uses_the_init_id_mapping_only_on_the_same_dataset(environmen
     assert changed["expected_sample_ids_sha256"] is None
 
 
+@pytest.mark.parametrize(
+    "dependency",
+    [
+        "import requests",
+        "import json, requests as r",
+        "from requests.adapters import HTTPAdapter",
+    ],
+)
+def test_unsupported_http_client_rejected_before_job_creation(environment, dependency):
+    request, _, create, client = environment
+    work = create(request)
+    script = (
+        "cfg = echomind_read_runner_config('config.json')\n"
+        "echomind_load_samples(cfg['sample_data'])\n"
+        "echomind_openai_endpoint(cfg)\n"
+    )
+    with pytest.raises(InvalidEvaluationScript, match="urllib.request"):
+        work.submit(client, dependency + "\n" + script, require_sample_loader=True)
+    client.evaluations.create_job.assert_not_called()
+    executable_evaluation_script(
+        "import urllib.request\n# import requests\n" + script,
+        require_sample_loader=True,
+    )
+    executable_evaluation_script(dependency)
+
+
 @pytest.mark.parametrize("access", ["Path", "open"])
 def test_runner_descriptor_is_not_a_file_path(environment, access):
     request, _, create, client = environment

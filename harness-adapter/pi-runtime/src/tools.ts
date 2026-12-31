@@ -394,6 +394,9 @@ function createSandboxLaneTools(
     " Search for this conversation's scripts, configs, and outputs under public_data/ " +
     "or use an exact path from this conversation's recorded artifacts. " +
     "Never search the shared agent directory or another conversation's workspace for examples, settings, or credentials. " +
+    "Do not grep or list /workspace/evaluations to locate a task by attempt ID. " +
+    "Use the exact recorded Run path or ask Platform for checkpoint_status (test_attempts for independent tests). " +
+    "When a submission is pending, finish the turn for its callback. " +
     "For external inputs, search only the dataset or project directory specified for this task. " +
     "If a file or credential is missing, ask for its approved source instead of broadening the search. " +
     "Use documented secret references or configured credentials without printing their values.";
