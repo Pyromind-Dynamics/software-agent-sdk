@@ -903,3 +903,21 @@ def test_vision_grpo_rejects_conflicting_sft_or_mixed_modes(tmp_path, monkeypatc
     with pytest.raises(SystemExit):
         dataset_scan.main()
     assert not Path("public_data").exists()
+
+
+def test_dataset_cli_refuses_shared_root_before_export(monkeypatch, capsys):
+    monkeypatch.setattr(Path, "cwd", lambda: Path("/workspace"))
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "scan",
+            "/workspace/datasets/train.jsonl",
+            "--grpo-system-from",
+            "sft.jsonl",
+            "--expect-images",
+            "2",
+        ],
+    )
+    with pytest.raises(SystemExit):
+        dataset_scan.main()
+    assert "Remove cd /workspace" in capsys.readouterr().err

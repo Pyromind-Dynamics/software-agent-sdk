@@ -1011,6 +1011,11 @@ def main() -> None:
     parser.add_argument("--reference-field")
     parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
+    if Path.cwd() == Path("/workspace"):
+        parser.error(
+            "Run dataset_scan from the conversation directory, not the shared "
+            "/workspace root. Remove cd /workspace and pass absolute input paths."
+        )
     if args.grpo_system_from is not None or args.expect_images is not None:
         if (
             args.grpo_system_from is None

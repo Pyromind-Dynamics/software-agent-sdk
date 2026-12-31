@@ -540,3 +540,27 @@ test("a broken heredoc after a completed write reports partial execution without
   const other = await tool.execute("other", { command: "printf 'other" });
   assert.equal(other.details.error_code, "command_exit_nonzero");
 });
+
+test("misplaced SDK exports are rejected before the shell opens shared output files", async () => {
+  let executions = 0;
+  const tool = createTerminalTool(".", {
+    interpreterProvider: async () => ({ PYROMIND_SDK_PYTHON: "/sdk/bin/python" }),
+    operations: { async exec() { executions++; return { exitCode: 0 }; } },
+  });
+  const scan = "-m pyromind_common.platform.dataset_scan /workspace/datasets/train.jsonl";
+  for (const command of [
+    'cd /workspace && D=/workspace/datasets; "$PYROMIND_SDK_PYTHON" -B ' + scan + " | tee public_data/log",
+    'cd "/workspace/" && python ' + scan,
+  ]) {
+    const result = await tool.execute("blocked", { mode: "sdk_local", command });
+    assert.equal(result.details.error_code, "dataset_scan_cwd");
+    assert.equal(result.details.exitCode, undefined);
+  }
+  assert.equal(executions, 0);
+  for (const command of [
+    "python " + scan,
+    "cd /workspace && test -d /workspace/models",
+    "python - <<'PY'\n# cd /workspace && python " + scan + "\nPY",
+  ]) await tool.execute("allowed", { mode: "sdk_local", command });
+  assert.equal(executions, 3);
+});

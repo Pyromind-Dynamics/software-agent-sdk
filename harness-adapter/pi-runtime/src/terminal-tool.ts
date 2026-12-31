@@ -132,6 +132,18 @@ export function createTerminalTool(
       const timings: Record<string, number> = {};
       let sdkRequested = false;
       const selected = params.mode;
+      // Catch a common misplaced export before Bash starts tee or any other
+      // side effect. Leave ordinary directory changes and script bodies alone.
+      const firstLine = params.command.split("\n", 1)[0] ?? "";
+      if (selected === "sdk_local" &&
+          /^\s*cd\s+(?:\/workspace\/?|"\/workspace\/?"|'\/workspace\/?')\s*(?:&&|;)/.test(firstLine) &&
+          /(?:&&|;)\s*(?:python3?|"\$PYROMIND_SDK_PYTHON"|\$PYROMIND_SDK_PYTHON)\s+(?:-B\s+)?-m\s+pyromind_common\.platform\.dataset_scan(?:\s|$)/.test(firstLine)) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Command not started. Remove cd /workspace. Run dataset_scan directly from the conversation directory with absolute input paths. No files were written." }],
+          details: { cwd, execution_mode: "sdk_local", sdk_requested: false, route_reason: "explicit", resultCategory: "failure", error_code: "dataset_scan_cwd" },
+        };
+      }
       if (selected === "local" && options.interpreterProvider && localSdkInvocation(params.command)) {
         return {
           isError: true,

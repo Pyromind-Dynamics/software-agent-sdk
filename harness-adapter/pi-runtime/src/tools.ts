@@ -406,7 +406,9 @@ function createSandboxLaneTools(
       " When checking a model processor or multimodal token lengths, use the separate " +
       "PYROMIND_TRAIN_PROCESSOR_PYTHON interpreter when available. " +
       "PYROMIND_SDK_PYTHON is for platform operations and data pipelines. " +
-      "All modes run Bash. In sdk_local use python -m pyromind_common.platform.dataset_scan TRAIN " +
+      "All modes start in the conversation directory. Stay there for dataset_scan. " +
+      "Never cd /workspace or use /workspace/public_data. Use absolute input paths. " +
+      "In sdk_local use python -m pyromind_common.platform.dataset_scan TRAIN " +
       "--validation VAL --media-root ROOT --media-field images --prompt-field prompt for image splits. " +
       "Before --select-images, check both manifests with dataset_scan ROOT --preview. " +
       "For matching paired tasks with a uniform nonempty training system_prompt and absent validation system_prompt, " +
