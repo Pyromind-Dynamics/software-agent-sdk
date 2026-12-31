@@ -48,14 +48,22 @@ class Describe(BaseModel):
     query: Search | None = Field(
         default=None, description="Search names, fields or error text. Use * to browse."
     )
-    source: bool = False
+    source: bool = Field(
+        default=False,
+        description=(
+            "Source for symbols or one exact query match. Keyword searches "
+            "return candidates first. Do not combine source with wildcard '*'."
+        ),
+    )
     offset: int = Field(
         default=0, ge=0, le=100000, description="Resume with the returned next_offset."
     )
 
     @model_validator(mode="after")
     def inputs(self) -> Self:
-        if bool(self.symbols) == bool(self.query) or (self.query and self.source):
+        if bool(self.symbols) == bool(self.query) or (
+            self.query and self.query.strip() == "*" and self.source
+        ):
             raise ValueError("Use query to search or symbols for details and source")
         return self
 
@@ -298,7 +306,46 @@ def describe(request: Describe) -> dict[str, Any]:
             if summary := row.get("summary"):
                 hit["summary"] = summary
             entries.append((key, row["source"], hit))
-        return {**metadata, **_search_page(request.query, request.offset, entries)}
+        page = _search_page(request.query, request.offset, entries)
+        query = request.query.strip()
+        if query in {"training_method", "rule_rl", "rubric_rl", "set_iteration_plan"}:
+            page["plan_hint"] = (
+                "training_method is a top-level plan tool argument, not a Studio "
+                "node. For a follow-up round use set_iteration_plan with plan, "
+                "entry_task_id and training_method. rule_rl is for a confirmed "
+                "deterministic rule. rubric_rl requires an approved Reward."
+            )
+        if request.source:
+            exact = [
+                hit
+                for hit in page["matches"]
+                if hit["definition"] == query or hit["definition"].endswith("." + query)
+            ]
+            if (
+                len(exact) == 1
+                and not request.offset
+                and (exact[0]["definition"] == query or page["next_offset"] is None)
+            ):
+                hit = exact[0]
+                code = index[hit["definition"]]["source"]
+                # Preserve the search page and keep the preview inline in Pi.
+                limit = 5300 - len(json.dumps(page, ensure_ascii=False).encode())
+                end = min(len(code), max(0, limit))
+                while (
+                    end
+                    and len(json.dumps(code[:end], ensure_ascii=False).encode()) > limit
+                ):
+                    end //= 2
+                if end:
+                    hit["source"] = code[:end]
+                if len(code) > end:
+                    hit["source_next_offset"] = end
+            page["source_hint"] = (
+                "Source is included only for a unique exact match. Use symbols "
+                "with one returned definition, source=true and source_next_offset "
+                "as offset to continue. Query offset pages search results only."
+            )
+        return {**metadata, **page}
     result: dict[str, Any] = {}
     for symbol in request.symbols:
         matches = {

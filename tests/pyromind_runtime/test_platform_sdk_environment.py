@@ -2813,6 +2813,13 @@ async def test_discover_sdk_entries_without_import_or_credentials(
     monkeypatch.setenv("PYROMIND_SDK_QUERY", "0")
     assert "related_lookup" not in await lookup(query="exclude_modules")
     assert scope.await_count == 8
+    source = await lookup(query=target, source=True)
+    assert any("source" in hit for hit in source["matches"])
+    words = await lookup(query="iteration", source=True)
+    assert "symbols" in words["source_hint"]
+    hint = await lookup(query="rule_rl", source=True)
+    assert "set_iteration_plan" in hint["plan_hint"]
+    assert "related_lookup" not in hint
     invalid = await adapter._runner_request(
         session,
         "tool.execute",

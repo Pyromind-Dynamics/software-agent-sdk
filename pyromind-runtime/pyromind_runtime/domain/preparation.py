@@ -549,7 +549,8 @@ class SetPreparationPlan(ContractModel):
         default=None,
         description=(
             "Method of the current Train round only. For SFT followed by RL, "
-            "set sft now and put future RL in plan.next_steps. Use rubric_rl only "
+            "set sft now and put future RL in plan.next_steps. For an existing "
+            "confirmed deterministic rule set rule_rl. Use rubric_rl only "
             "for a current RL round with an approved Reward."
         ),
     )

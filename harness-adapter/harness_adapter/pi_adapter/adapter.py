@@ -7983,6 +7983,7 @@ class PiAdapter:
                 index_hit = data.pop("index_hit")
                 if (
                     data.get("total") == 0
+                    and not data.get("plan_hint")
                     and request.query
                     and re.fullmatch(sdk_reads.NAME_PATTERN, request.query)
                     and self._sdk_read_enabled(session, "sdk_query")
