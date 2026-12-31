@@ -605,3 +605,50 @@ def test_parallel_checks_prioritize_first_bad_row_before_later_parse_error(tmp_p
         _verifier()["verify_existing_splits"](
             {"train": source}, tmp_path, decode_images=True
         )
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_decode_and_digest_cover_every_byte(tmp_path, monkeypatch, large):
+    import hashlib
+
+    from PIL import Image
+
+    path = tmp_path / "sample.png"
+    Image.new("RGB", (3, 3)).save(path)
+    if large:
+        with path.open("ab") as out:
+            out.write(bytes(4 * 1024 * 1024))
+    expected = hashlib.sha256(path.read_bytes()).hexdigest()
+    decode = runpy.run_path(str(VERIFIER))["decoded_image_sha"]
+    original = Image.open
+    sources = []
+
+    def traced(source, *args, **kwargs):
+        sources.append(source)
+        return original(source, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", traced)
+    assert decode(path) == expected
+    assert len(sources) == 1
+    if large:
+        assert sources[0] == path
+    else:
+        assert sources[0].getvalue() == path.read_bytes()
+
+
+def test_decode_rejects_image_changed_after_read(tmp_path, monkeypatch):
+    from PIL import Image
+
+    path = tmp_path / "sample.png"
+    Image.new("RGB", (3, 3)).save(path)
+    decode = runpy.run_path(str(VERIFIER))["decoded_image_sha"]
+    original = Image.open
+
+    def swap(*args, **kwargs):
+        image = original(*args, **kwargs)
+        path.write_bytes(b"replaced")
+        return image
+
+    monkeypatch.setattr(Image, "open", swap)
+    with pytest.raises(ValueError, match="changed during verification"):
+        decode(path)

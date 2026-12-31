@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import io
 import json
 import sys
 from collections import deque
@@ -506,9 +507,31 @@ def source_ids(
 def decoded_image_sha(path: Path) -> str:
     if Image is None:
         raise ModuleNotFoundError("Pillow is required to decode training images")
-    with Image.open(path) as image:
+    # Training storage is often remote. Decode and hash the same bytes in
+    # one read for small images. Keep the streaming path for larger files.
+    # media_path has already checked the mount and rejected symlinks.
+    before = path.stat()
+    if not before.st_size:
+        raise ValueError(f"Empty image: {path}")
+    if before.st_size > 4 * 1024 * 1024:
+        with Image.open(path) as image:
+            image.load()
+        return file_sha(path)
+    with path.open("rb") as stream:
+        raw = stream.read(before.st_size + 1)
+    if len(raw) != before.st_size:
+        raise ValueError(f"Image changed during verification: {path}")
+    with Image.open(io.BytesIO(raw)) as image:
         image.load()
-    return file_sha(path)
+    after = regular_file(path).stat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+    ):
+        raise ValueError(f"Image changed during verification: {path}")
+    return hashlib.sha256(raw).hexdigest()
 
 
 class DeferredImages:
@@ -1209,7 +1232,7 @@ def verify_existing_splits(
             lock = in_flight.setdefault(key, Lock())
         with lock:
             if key not in media_fingerprints:
-                if path.stat().st_size == 0:
+                if not decode_images and path.stat().st_size == 0:
                     raise ValueError(f"Empty image: {path}")
                 sha = decoded_image_sha(path) if decode_images else file_sha(path)
                 with registry:
