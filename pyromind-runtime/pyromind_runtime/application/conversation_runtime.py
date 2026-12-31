@@ -5624,6 +5624,7 @@ class ConversationRuntime:
                     return {
                         "approved": False,
                         "task_prompt": project.baseline.request.task_prompt,
+                        **_init_label_source(project.baseline.report_reference_field),
                     }
                 return {"approved": False}
             return {
@@ -5632,6 +5633,7 @@ class ConversationRuntime:
                 "predictions_path": project.baseline.output_dir.rstrip("/")
                 + "/predictions.jsonl",
                 "predictions_sha256": project.baseline.predictions_sha256,
+                **_init_label_source(project.baseline.report_reference_field),
             }
         if operation in {"get_node_info", "checkpoint_status"}:
             if operation == "checkpoint_status" and not store.permits_tool(
@@ -5910,6 +5912,7 @@ class ConversationRuntime:
                         {
                             "baseline_run_id": baseline.run_id,
                             "baseline_status": baseline.status,
+                            **_init_label_source(baseline.report_reference_field),
                             **_baseline_timing(
                                 snapshot.external_tasks, baseline.task_id, cluster
                             ),
@@ -22171,6 +22174,21 @@ def _has_active_subagents(snapshot: ConversationSnapshot) -> bool:
         and item.status == "running"
         for item in snapshot.timeline
     )
+
+
+def _init_label_source(field: str | None) -> JsonObject:
+    """Carry prediction-only Init label semantics into later training turns."""
+    if not field:
+        return {}
+    return {
+        "report_reference_field": field,
+        "init_label_source": (
+            "Init rows can contain reference=null. Read row['sample']"
+            "[report_reference_field] or join the fixed validation file by ID. "
+            "Verify unique IDs, full coverage and non-null labels before scoring. "
+            "Preserve absolute /workspace/ media paths without prefixing again."
+        ),
+    }
 
 
 def _baseline_timing(

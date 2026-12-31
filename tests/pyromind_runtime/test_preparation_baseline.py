@@ -16,6 +16,7 @@ from pyromind_runtime.application.baseline_reports import build_baseline_documen
 from pyromind_runtime.application.conversation_runtime import (
     ConversationRuntime,
     _baseline_timing,
+    _init_label_source,
 )
 from pyromind_runtime.application.plan_execution import plan_executions
 from pyromind_runtime.application.plan_task_update import (
@@ -2456,3 +2457,13 @@ def test_baseline_timing_is_scoped_and_includes_platform_wait():
         {"updated_at": "2026-12-31T16:00:00Z"},
     ):
         assert not _baseline_timing((task.model_copy(update=changes),), "4887", "same")
+
+
+def test_prediction_only_label_source_is_explicit_without_exposing_labels():
+    assert not _init_label_source(None)
+    source = _init_label_source("answer")
+    assert source["report_reference_field"] == "answer"
+    note = source["init_label_source"]
+    assert isinstance(note, str)
+    assert "reference=null" in note and "row['sample']" in note
+    assert "by ID" in note and "absolute /workspace/" in note

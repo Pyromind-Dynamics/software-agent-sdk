@@ -3,6 +3,9 @@
 续接 `rl_after_sft` 时，用登记的 `selected_step`、`selected_model` 和评测 Run 确认起点，沿用原训练划分和固定验证集。独立测试集保持隔离。
 已确认的完整确定性奖励可用 `rule_rl`。使用冻结包时，`get_project_reward` 返回当前生效版本。新建或修订包见[逐例复核](reward-review.md)和[版本切换](reward-freeze.md)。
 
+对已有确定性函数的 `rule_rl`，先核验真实预测、已确认的奖励逻辑和训练接口。若无需新建或切换冻结包，直接保存待审计划，保留平台要求的校验与 UI 确认。不要仅为复用同一函数新建 `rubric_rl` 复核卡。
+预测型 Init 的 `reference` 键可能存在且值为 null。按 `sdk_query(context).report_reference_field` 从 `row["sample"]` 取真实标签，或按唯一 ID 对齐验证清单。核实覆盖率和标签非空。图片绝对路径直接用，避免拼出 `/workspace/workspace/`。
+
 在同一 Project 内按实际需求规划下一轮。已验证的带标注 JSONL
 可由 Train 直接读取时，使用 Train → Eval，将 source_batch 绑定到训练文件资源，
 training_data.splits.train 指向同一文件。固定验证集独立绑定，不能作为训练批次。
