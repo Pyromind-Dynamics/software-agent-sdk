@@ -615,6 +615,15 @@ function preparePlanArguments(args: unknown, iteration: boolean): unknown {
   // intact for schema validation and never infer an entry point or permission.
   const outer = { ...decoded };
   const plan = isRecord(decoded.plan) ? { ...decoded.plan } : {};
+  // Some clients serialize the method inside the plan object. Lift only an
+  // explicit, unambiguous value before validation. Never infer it from prose,
+  // a task ID, or a previous round. Keep approvals and permissions untouched.
+  const nestedMethod = Object.hasOwn(plan, "training_method");
+  if (nestedMethod) {
+    if ("training_method" in outer) return decoded;
+    outer.training_method = plan.training_method;
+    delete plan.training_method;
+  }
   for (const key of [
     "goal", "constraints", "resources", "stages", "stage_executions", "tasks",
     "edges", "conclusions", "hypotheses", "open_questions", "next_steps", "blockers", "status",
@@ -624,7 +633,7 @@ function preparePlanArguments(args: unknown, iteration: boolean): unknown {
     plan[key] = outer[key];
     delete outer[key];
   }
-  if (!Array.isArray(plan.tasks)) return decoded;
+  if (!Array.isArray(plan.tasks)) return nestedMethod ? { ...outer, plan } : decoded;
   // stage_executions holds optional display links, not task dependencies.
   // Previous-stage receipts stay on the old plan when the stage is absent.
   if (iteration && Array.isArray(plan.stages) && plan.stages.length &&

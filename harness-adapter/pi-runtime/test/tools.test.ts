@@ -767,6 +767,28 @@ test("planning GPU snapshots preserve an explicit wait before submission", async
   assert.equal(request.mock.callCount(), 3);
 });
 
+test("normalize an explicit nested training method without inferring routing or approvals", () => {
+  for (const name of ["set_preparation_plan", "set_iteration_plan", "plan_validate"]) {
+    const prepare = businessTool({} as JsonlRpcPeer,
+      {name, description: "", inputSchema: {}}).prepareArguments!;
+    const fields = {entry_task_id: "train_sft", route_evidence: "SFT after baseline"};
+    const plan = {tasks: [{id: "train_sft"}]};
+    const nested = {...plan, training_method: "sft"};
+    const expected = {...fields, plan, training_method: "sft"};
+    assert.deepEqual(prepare({...fields, plan: nested}), expected);
+    assert.deepEqual(prepare({...fields, plan: JSON.stringify(nested)}), expected);
+    assert.deepEqual(prepare({...fields, plan}), {...fields, plan});
+    const conflict = {...fields, plan: nested, training_method: "rule_rl"};
+    assert.deepEqual(prepare(conflict), conflict);
+    const repair = {...fields, repair_id: "ref"};
+    assert.deepEqual(prepare({...repair, plan: {training_method: "rule_rl"}}),
+      {...repair, plan: {}, training_method: "rule_rl"});
+    const invalid = {plan: {training_method: "grpo", start_execution: true}};
+    assert.deepEqual(prepare(invalid), {training_method: "grpo", plan: {start_execution: true}});
+    assert.equal(nested.training_method, "sft");
+  }
+});
+
 test("iteration drops stale display links without rewriting receipts or dependencies", () => {
   const prepare = (name: string) => businessTool({} as JsonlRpcPeer,
     { name, description: "", inputSchema: {} }).prepareArguments!;
