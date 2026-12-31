@@ -83,6 +83,7 @@ export class PiAgentRuntime {
   private deferAutomaticTurns = false;
   private activeRunId: string | undefined;
   private trainingDispatch?: string;
+  private trainingReturnId?: string;
   private reportDispatch?: { runId: string; version: string; published: boolean };
   private latestUserCommandId: string | undefined;
   private readonly cancelledRuns = new Set<string>();
@@ -230,11 +231,27 @@ export class PiAgentRuntime {
       session.agent.finishTurn = async (turn, signal) => {
         const decision = await finishTurn?.(turn, signal) ?? undefined;
         const runId = this.activeRunId;
-        if (decision?.action === "end" || !runId || runId !== this.trainingDispatch ||
-            signal?.aborted || this.userIntervention || this.latestUserCommandId ||
-            !turn.toolResults.length || !turn.toolResults.every(result =>
-              result.toolName === "record_plan_task" && !result.isError &&
-              isObject(result.details) && result.details.await_training_callback === true)) return decision;
+        if (!runId || runId !== this.trainingDispatch ||
+            signal?.aborted || this.userIntervention || this.latestUserCommandId) return decision;
+        const results = turn.toolResults;
+        const transfer = relay?.pending;
+        const back = results.at(-1);
+        // The model can record progress and return control in one tool batch.
+        // Preserve the transfer for Main, but do not start another inference
+        // just to re-read a receipt or probe a directory before the callback.
+        const paired = results.length === 2 && transfer?.to === "main" && transfer.runId === runId &&
+          back?.toolName === "handoff_to_main" && !back.isError && isObject(back.details) &&
+          back.details.handoff_id === transfer.id && turn.message.content.some(block =>
+            block.type === "toolCall" && block.id === back.toolCallId && !block.arguments.question);
+        const records = paired ? results.slice(0, -1) : results;
+        if (!records.length || !records.every(result =>
+          result.toolName === "record_plan_task" && !result.isError &&
+          isObject(result.details) && result.details.await_training_callback === true)) return decision;
+        if (paired) {
+          this.trainingReturnId = transfer.id;
+          return decision;
+        }
+        if (decision?.action === "end") return decision;
         // Only a scheduler turn can yield here. A normal user submission still
         // needs its final reply, and a concurrent user message takes precedence.
         if (await this.canSettleTurn(runId) && this.activeRunId === runId &&
@@ -488,7 +505,15 @@ export class PiAgentRuntime {
       this.outcome.reset();
       const transfer = relay.pending;
       if (transfer) {
-        const triggerTurn = !this.interruptions.length;
+        const trainingPending = transfer.id === this.trainingReturnId && runId === this.trainingDispatch &&
+          !this.interruptions.length && await this.canSettleTurn(runId);
+        // A cancellation, callback or user input can arrive during the host check.
+        if (this.cancelling || this.executionSuspended || this.activeRunId !== runId) return { status: "cancelled" };
+        if (relay.pending !== transfer) continue;
+        const waitForTraining = trainingPending && !this.userIntervention && !this.latestUserCommandId &&
+          !this.pendingCommandIds.length && !this.interruptions.length &&
+          !main.agent.peekQueuedMessages().length && !this.requireSession().agent.peekQueuedMessages().length;
+        const triggerTurn = !this.interruptions.length && !waitForTraining;
         if (!triggerTurn && transfer.to === "platform") {
           relay.cancel();
           continue;
@@ -497,6 +522,7 @@ export class PiAgentRuntime {
         if (triggerTurn) (session === main ? this.mainRecorder : this.recorder)?.begin(runId, trace);
         try {
           await relay.deliver({ triggerTurn });
+          if (waitForTraining && !relay.pending && !this.interruptions.length) return { status: "completed" };
         } catch (error) {
           // Stay in the original run. Delivery may have registered a job or
           // already produced a return handoff before the exception surfaced.
@@ -1182,6 +1208,7 @@ export class PiAgentRuntime {
     const version = message.details.kind === "report_handoff" && message.details.status === "succeeded" &&
       typeof message.details.task_id === "string" && /^report-handoff:(v[0-9]+)$/.exec(message.details.task_id)?.[1];
     this.reportDispatch = version ? { runId: executionRunId, version, published: false } : undefined;
+    this.trainingReturnId = undefined;
     this.trainingDispatch = message.details.stage_kind === "train" &&
       (message.details.kind === "project_start" || message.details.kind === "project_continue")
       ? executionRunId : undefined;

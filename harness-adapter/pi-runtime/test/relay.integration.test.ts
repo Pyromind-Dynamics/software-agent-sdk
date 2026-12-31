@@ -34,14 +34,16 @@ async function pair(t: TestContext, next: (step: number, response: ServerRespons
   const projectRuns = new Set<string>();
   const artifacts = new Map<string, string>();
   t.mock.method(f.peer, "request", async (method: string, params: JsonObject) => {
-    if (focused && method === "preparation.version") return 7;
+    if ((focused || businessTools.record_plan_task) && method === "preparation.version") return 7;
     if (method === "tool.execute") {
       if (params.tool_name === "plan_validate") assert.equal(params.preparation_revision, 7);
       const result = businessTools[String(params.tool_name)](params.arguments as JsonObject);
-      return { is_error: false, content: [{ type: "text", text: result }] };
+      return { is_error: false, content: [{ type: "text", text: result }],
+        ...(params.tool_name === "record_plan_task" && {details: JSON.parse(result)}) };
     }
     if (method === "external_task.waiting") return { task_ids: [...pending] };
-    if (method === "execution.can_settle_turn") return { can_settle: projectRuns.has(String(params.run_id)) };
+    if (method === "execution.can_settle_turn") return { can_settle: projectRuns.has(String(params.run_id)) ||
+      (projectRuns.has("train-start") && String(params.run_id).startsWith("callback:start:succeeded:")) };
     if (method === "input.request") return {
       status: "answered", answers: [{ question_id: "measure", option_id: "recall" }],
     };
@@ -700,3 +702,32 @@ for (const queued of [false, true]) test("Main delegates read-only preflight to 
   await f.settled(2);
   assert.deepEqual(f.sessions.session.getActiveToolNames().sort(), ["artifact_read", "read"]);
 });
+
+for (const mode of ["waiting", "question", "settled", "independent"]) {
+  test("scheduler training progress and return in one batch: " + mode, async t => {
+    const f = await pair(t, (step, response) => {
+      if (step !== 1) return text(response, "[[echomind:reply]]Main checked");
+      response.writeHead(200, {"content-type": "text/event-stream"});
+      frame(response, {role: "assistant", tool_calls: [
+        {index: 0, id: "record", type: "function", function: {name: "record_plan_task", arguments: "{}"}},
+        {index: 1, id: "return", type: "function", function: {name: "handoff_to_main",
+          arguments: JSON.stringify({summary: "Training submitted", ...(mode === "question" && {question: "Confirm?"})})}},
+      ]});
+      frame(response, {}, "tool_calls");
+      response.end("data: [DONE]\n\n");
+    }, {record_plan_task: () => JSON.stringify({await_training_callback: mode !== "independent"})});
+    await f.restart();
+    if (mode !== "settled") f.projectRuns.add("train-start");
+    await f.notify("start", {kind: "project_start", stage_kind: "train"}, "Start approved plan");
+    await f.settled(1);
+    assert.equal((f.events.find(e => e.kind === "run.finished")?.payload.outcome as JsonObject).status, "completed");
+    assert.equal(f.turns.length, mode === "waiting" ? 1 : 2);
+    assert.match(JSON.stringify(f.sessions.main.sessionManager.getBranch()), /Training submitted/);
+    if (mode === "waiting") {
+      await f.notify("train", {kind: "workflow_run", stage_kind: "train"}, "Training done");
+      await f.settled(2);
+      assert.equal(f.turns.length, 2);
+      assert.match(f.turns[1], /Training done/);
+    }
+  });
+}
