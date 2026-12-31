@@ -334,6 +334,13 @@ async def test_train_context_gives_exact_sdk_arguments_without_signed_addresses(
         }
     }
     assert "task_kind='workflow_run'" in plan_evidence_instruction(project)
+    instruction = plan_evidence_instruction(project)
+    assert "PyroMindAPIClient(max_retries=0)" in instruction
+    assert (
+        "submit_validated_workflow(client, validated_workflow_path, "
+        "dsl_path=dsl_path, out_id=out_id)" in instruction
+    )
+    assert "reconcile the receipt before any retry" in instruction
     assert "checkpoint_watch.suggested_directory" in plan_evidence_instruction(project)
     ledger = CheckpointEvaluations(tmp_path)
     runtime.checkpoint_evaluations = ledger
