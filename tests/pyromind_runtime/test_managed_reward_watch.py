@@ -12,7 +12,10 @@ from pyromind_common.platform.evaluation_jobs import (
     CheckpointEvalWatch,
 )
 from pyromind_common.sdk.workspace.models import CommandResult
-from pyromind_runtime.application.checkpoint_ready import register_ready
+from pyromind_runtime.application.checkpoint_ready import (
+    contains_saved_checkpoints,
+    register_ready,
+)
 from pyromind_runtime.application.checkpoint_summary import (
     checkpoint_comparison_error,
     checkpoint_selection_ranking,
@@ -988,3 +991,50 @@ def test_init_peak_retains_offline_evidence_only_for_complete_split(limit, expec
         == expected
     )
     assert verify_baseline(baseline, storage).measured_input_tokens is None
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_watch_skips_only_verified_dataset_ancestors(exists):
+    common = "/.pyromind-agent/project/public_data"
+    target = common + "/training/run"
+    known = common + "/image-splits/hash/validation.jsonl"
+    tree = {
+        "/": {".pyromind-agent"},
+        "/.pyromind-agent": {"project"},
+        "/.pyromind-agent/project": {"public_data"},
+        common: {"training"},
+        common + "/training": {"run"} if exists else {"old"},
+        target: {"checkpoint-2"},
+    }
+    storage = Mock(spec=EvaluationStorage)
+    storage.list.side_effect = tree.__getitem__
+    assert contains_saved_checkpoints(storage, "/workspace" + target) is exists
+    assert storage.list.call_count == (6 if exists else 5)
+    storage.list.reset_mock()
+    assert (
+        contains_saved_checkpoints(storage, "/workspace" + target, verified_file=known)
+        is exists
+    )
+    assert [call.args[0] for call in storage.list.call_args_list] == [
+        common,
+        common + "/training",
+        *([target] if exists else []),
+    ]
+    storage.list.side_effect = PermissionError("denied")
+    with pytest.raises(PermissionError):
+        contains_saved_checkpoints(storage, target, verified_file=known)
+
+
+def test_watch_never_assumes_a_sibling_or_unrelated_directory_exists():
+    storage = Mock(spec=EvaluationStorage)
+    storage.list.return_value = set()
+    assert not contains_saved_checkpoints(
+        storage, "/train/a", verified_file="/train-other/validation.jsonl"
+    )
+    storage.list.assert_called_once_with("/")
+    storage.list.reset_mock()
+    storage.list.return_value = {"checkpoint-19"}
+    assert contains_saved_checkpoints(
+        storage, "/train", verified_file="/train/data/validation.jsonl"
+    )
+    storage.list.assert_called_once_with("/train")

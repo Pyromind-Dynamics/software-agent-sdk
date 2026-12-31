@@ -356,12 +356,19 @@ def suggested_checkpoint_directory(conversation_id: str, training_run: str) -> s
     )
 
 
-def contains_saved_checkpoints(storage: EvaluationStorage, directory: str) -> bool:
+def contains_saved_checkpoints(
+    storage: EvaluationStorage, directory: str, *, verified_file: str | None = None
+) -> bool:
+    # A successful digest read in this same Watch proves every ancestor of
+    # that file. Never skip a divergent component or the checkpoint scan.
+    target = PurePosixPath(to_storage_api_path(directory))
     current = PurePosixPath("/")
-    for part in PurePosixPath(to_storage_api_path(directory)).parts[1:]:
-        if part not in storage.list(str(current)):
+    known = PurePosixPath(verified_file).parent if verified_file else current
+    for part in target.parts[1:]:
+        child = current / part
+        if not known.is_relative_to(child) and part not in storage.list(str(current)):
             return False
-        current /= part
+        current = child
     return bool(checkpoint_steps(storage, directory))
 
 

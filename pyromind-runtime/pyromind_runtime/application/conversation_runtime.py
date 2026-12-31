@@ -6812,11 +6812,14 @@ class ConversationRuntime:
             run is None or not run.platform_task_id
         ) and self._evaluation_storage_factory:
             storage = self._evaluation_storage_factory(context)
-            await asyncio.to_thread(
+            verified_file = await asyncio.to_thread(
                 self._verify_watch_dataset, storage, project, request.sample_data
             )
             if await asyncio.to_thread(
-                contains_saved_checkpoints, storage, request.directory
+                contains_saved_checkpoints,
+                storage,
+                request.directory,
+                verified_file=verified_file,
             ):
                 raise ValueError(
                     "Use a fresh Storage directory without old checkpoints. "
@@ -6952,15 +6955,15 @@ class ConversationRuntime:
     @staticmethod
     def _verify_watch_dataset(
         storage: EvaluationStorage, project: ProjectView, sample_data: str
-    ) -> None:
+    ) -> str | None:
         if project.baseline is None:
-            return
+            return None
         baseline = project.baseline.request
         dataset = evaluation_dataset_path(sample_data)
         if not dataset or to_storage_api_path(dataset) != baseline.dataset_path:
             if project.reward_bundle or project.baseline.evaluation_config_sha256:
                 raise ValueError("Checkpoint Eval must use the fixed baseline dataset")
-            return
+            return None
         path = baseline.dataset_path
         digest = (
             storage.file_sha256(path)
@@ -6969,6 +6972,7 @@ class ConversationRuntime:
         )
         if digest != baseline.dataset_sha256:
             raise ValueError("The fixed baseline evaluation dataset changed")
+        return path
 
     def _managed_watch_directory(
         self,
