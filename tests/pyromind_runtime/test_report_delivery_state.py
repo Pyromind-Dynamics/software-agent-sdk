@@ -374,6 +374,32 @@ async def test_training_report_uses_only_bound_terminal_numeric_evidence(
         trainer_state=dict(global_step=2, max_steps=2, epoch=0.125),
         training_log_summary=dict(reward=dict(count=2, zero=2, mean=0, max=0)),
     )
+    from unittest.mock import Mock
+
+    pending = snap.model_copy(update=dict(timeline=()))
+    ledger = Mock()
+    ledger.trainer_observation.return_value = ck
+    assert (
+        training_report_counters(
+            run, pending, "c", store.verify_task_correlation, ledger, "owner"
+        )
+        == facts()
+    )
+    ledger.trainer_observation.assert_called_once_with(
+        "owner", snap.conversation_id, run.project_id, "c", run.run_id
+    )
+    for wrong in (
+        dict(path="/other/checkpoint-2"),
+        dict(step=3),
+        dict(trainer_state={"global_step": 2, "max_steps": 3}),
+    ):
+        ledger.trainer_observation.return_value = {**ck, **wrong}
+        assert (
+            training_report_counters(
+                run, pending, "c", store.verify_task_correlation, ledger, "owner"
+            )
+            is None
+        )
     assert facts(cluster="other") is None
     for change in [
         dict(plan_attempt=1),

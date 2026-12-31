@@ -449,3 +449,54 @@ def test_full_checkpoint_overlaps_remote_reads_and_still_checks_all_files(
     assert len(case.coordinator.rows()) == int(case_kind == "ready")
     assert (path + "/checkpoint-ready.json" in case.files) == (case_kind == "ready")
     storage.list.assert_called_once_with(path)
+
+
+def test_terminal_watch_reuses_read_without_importing_manifest_metrics(
+    checkpoint_coordinator,
+):
+    case = checkpoint_coordinator
+    path = "/train-round/checkpoint-2"
+    save_checkpoint(case, 2)
+    case.files[path + "/trainer_state.json"] = json.dumps(
+        dict(
+            global_step=2,
+            max_steps=2,
+            epoch=1,
+            secret="ignore",
+            log_history=[
+                {"step": 1, "reward": 0, "loss": 1, "prompt": "ignore"},
+                {"step": 2, "reward": 0, "loss": 3, "grad_norm": -1},
+                {"step": 3, "reward": 1},
+                {"step": True, "loss": -99},
+            ],
+        )
+    ).encode()
+    assert not refresh_watch(
+        case.ledger, case.watch, case.storage, producer=case.producer
+    )
+    keys = [
+        case.watch[k]
+        for k in ("owner", "conversation", "project", "route", "training_run")
+    ]
+    assert case.ledger.trainer_observation(*keys) == {
+        "step": 2,
+        "path": "/workspace" + path,
+        "trainer_state": dict(global_step=2, max_steps=2, epoch=1),
+        "training_log_summary": {
+            "loss": dict(count=2, zero=0, mean=2, max=3),
+            "reward": dict(count=2, zero=2, mean=0, max=0),
+        },
+    }
+    assert (
+        sum(
+            c.args[0].endswith("/trainer_state.json")
+            for c in case.storage.read.call_args_list
+        )
+        == 1
+    )
+    assert b"trainer_state" not in case.files[path + "/checkpoint-ready.json"]
+    for idx in range(len(keys)):
+        assert (
+            case.ledger.trainer_observation(*keys[:idx], "other", *keys[idx + 1 :])
+            is None
+        )

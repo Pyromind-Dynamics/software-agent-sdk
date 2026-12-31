@@ -10521,6 +10521,8 @@ class ConversationRuntime:
                                             delivery_snapshot,
                                             context.x_cluster,
                                             store.verify_task_correlation,
+                                            self.checkpoint_evaluations,
+                                            context.user_id,
                                         )
                                         if (run.stage_snapshot or {}).get("kind")
                                         == "train"

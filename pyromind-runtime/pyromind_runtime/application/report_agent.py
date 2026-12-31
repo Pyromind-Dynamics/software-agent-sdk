@@ -27,6 +27,7 @@ from pyromind_runtime.domain.storage_paths import (
 )
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
 from pyromind_runtime.domain.versions import canonical, check_persistable, fingerprint
+from pyromind_runtime.ports.checkpoint_evaluations import CheckpointEvaluationStore
 from pyromind_runtime.ports.harness import (
     ProjectReportAgent,
     ProjectReportError,
@@ -165,6 +166,8 @@ def training_report_counters(
     snapshot: ConversationSnapshot,
     cluster: str | None,
     verify: Callable[[TaskCorrelation], bool],
+    ledger: CheckpointEvaluationStore | None = None,
+    owner: str | None = None,
 ) -> JsonObject | None:
     """Reuse numeric observations without granting access to sibling files."""
     task_id = run.platform_task_id
@@ -215,7 +218,17 @@ def training_report_counters(
         ),
         None,
     )
-    if (
+    # Report delivery often finishes before the callback's tool runs.
+    # Only fall back if no inventory was supplied, never override a failed one.
+    if not inspection and ledger is not None and owner:
+        observed = ledger.trainer_observation(
+            owner, snapshot.conversation_id, run.project_id, cluster, run.run_id
+        )
+        if not isinstance(observed, dict) or not model.endswith("/final_model"):
+            return None
+        root = model.removesuffix("/final_model")
+        checkpoints = [{**observed, "complete": True}]
+    elif (
         not inspection
         or inspection.status != "completed"
         or not isinstance(inspection.details, dict)

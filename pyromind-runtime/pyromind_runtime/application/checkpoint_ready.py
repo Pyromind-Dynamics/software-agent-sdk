@@ -59,10 +59,66 @@ def read_checkpoint_json(storage: EvaluationStorage, path: str, limit: int) -> d
     return document
 
 
-def _saved_step(storage: EvaluationStorage, directory: str) -> int | None:
+def _saved_step(
+    storage: EvaluationStorage, directory: str, observation: dict | None = None
+) -> int | None:
     trainer = read_checkpoint_json(storage, f"{directory}/trainer_state.json", 16 << 20)
     step = trainer.get("global_step")
-    return step if type(step) is int else None
+    if type(step) is not int:
+        return None
+    if (
+        observation is not None
+        and type(trainer.get("max_steps")) is int
+        and step == trainer["max_steps"] > 0
+    ):
+        observation.update(_terminal_counters(trainer, step))
+    return step
+
+
+def _terminal_counters(trainer: dict, step: int) -> dict:
+    """Keep only numeric facts from the existing bounded readiness read."""
+    fields = ("global_step", "max_steps", "epoch", "train_batch_size", "save_steps")
+    state = {
+        k: v
+        for k in fields
+        if isinstance(v := trainer.get(k), (int, float))
+        and not isinstance(v, bool)
+        and 0 <= v < 1e100
+    }
+    logs: dict[str, dict] = {}
+    history = trainer.get("log_history")
+    if isinstance(history, list):
+        for row in history:
+            if (
+                not isinstance(row, dict)
+                or type(row.get("step")) is not int
+                or not 0 < row["step"] <= step
+            ):
+                continue
+            for key in (
+                "loss",
+                "grad_norm",
+                "reward",
+                "reward_std",
+                "step_time",
+                "train_runtime",
+            ):
+                v = row.get(key)
+                if (
+                    not isinstance(v, (int, float))
+                    or isinstance(v, bool)
+                    or not abs(v) < 1e100
+                    or (v < 0 and key not in ("loss", "reward"))
+                ):
+                    continue
+                acc = logs.setdefault(key, dict(count=0, zero=0, total=0.0, max=v))
+                acc["count"] += 1
+                acc["zero"] += int(v == 0)
+                acc["total"] += v
+                acc["max"] = max(acc["max"], v)
+        for entry in logs.values():
+            entry["mean"] = entry.pop("total") / entry["count"]
+    return {"trainer_state": state, "training_log_summary": logs}
 
 
 @dataclass(frozen=True)
@@ -231,6 +287,7 @@ def _native_checkpoint(
     step: int,
     prepare_adapter: Callable[[str, int], str | None] | None,
     reads: AdapterReads | None = None,
+    observation: dict | None = None,
 ) -> dict | None:
     if reads is not None:
         if reads.step.result() != step:
@@ -241,11 +298,11 @@ def _native_checkpoint(
         # evidence only after the trainer confirms this checkpoint's step.
         with ThreadPoolExecutor(max_workers=1) as pool:
             listing = pool.submit(storage.list, path)
-            if _saved_step(storage, path) != step:
+            if _saved_step(storage, path, observation) != step:
                 return None
             files = listing.result()
     else:
-        if _saved_step(storage, path) != step:
+        if _saved_step(storage, path, observation) != step:
             return None
         files = storage.list(path)
     checkpoint = f"/workspace{path}"
@@ -281,6 +338,7 @@ def register_ready(
     directory: str,
     recovered_model: str | None = None,
     preparation_failure: CheckpointPreparationFailure | None = None,
+    observation: dict | None = None,
 ) -> tuple[str, str]:
     ready = CheckpointReady.model_validate(evidence)
     if (ready.training_run, ready.training_node) != (
@@ -316,6 +374,7 @@ def register_ready(
     return ledger.register(
         preparation_failure,
         recovered_model=recovered_model,
+        terminal_observation=observation or None,
         owner=watch["owner"],
         conversation=watch["conversation"],
         project=watch["project"],
@@ -477,6 +536,8 @@ def refresh_watch(
     ):
         name = f"checkpoint-{step}"
         path = f"{directory}/{name}"
+        # Never import trainer values from a user-provided ready manifest.
+        observation: dict = {}
         try:
             if isinstance(value, EvaluationStorageMissingError):
                 if producer is None:
@@ -489,6 +550,7 @@ def refresh_watch(
                     step,
                     prepare_adapter,
                     probes.get(step),
+                    observation if producer.kind == "full" else None,
                 )
                 if evidence is None:
                     continue
@@ -522,6 +584,7 @@ def refresh_watch(
                 evidence,
                 directory=f"/workspace{path}",
                 recovered_model=(recovered_steps or {}).get(step),
+                observation=observation,
             )
         except EvaluationStorageMissingError:
             continue

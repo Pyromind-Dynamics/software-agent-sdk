@@ -47,6 +47,10 @@ class CheckpointEvaluations:
                 );
                 CREATE INDEX IF NOT EXISTS eval_by_workflow
                     ON eval_attempt(route, workflow_id);
+                CREATE TABLE IF NOT EXISTS eval_trainer_observation (
+                    attempt_id TEXT PRIMARY KEY REFERENCES eval_attempt(id),
+                    counters TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS eval_watch (
                     owner TEXT NOT NULL, conversation TEXT NOT NULL,
                     project TEXT NOT NULL,
@@ -130,6 +134,7 @@ class CheckpointEvaluations:
         attempt: int,
         config: dict,
         recovered_model: str | None = None,
+        terminal_observation: dict | None = None,
     ) -> tuple[str, str]:
         if preparation_failure and (
             kind != "checkpoint" or step is None or attempt != 1
@@ -280,6 +285,12 @@ class CheckpointEvaluations:
                 ),
             )
             if kind == "checkpoint" and step is not None:
+                if terminal_observation and not preparation_failure and attempt == 1:
+                    db.execute(
+                        "INSERT INTO eval_trainer_observation(attempt_id,counters) "
+                        "VALUES (?,?)",
+                        (key, json.dumps(terminal_observation, allow_nan=False)),
+                    )
                 self._progress(
                     db,
                     (owner, conversation, project, route, training_run, node),
@@ -648,6 +659,26 @@ class CheckpointEvaluations:
         )
         if created.rowcount:
             cls._receipt_progress(db, successor, pending)
+
+    def trainer_observation(
+        self, owner: str, conversation: str, project: str, route: str, training_run: str
+    ) -> dict | None:
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                "SELECT a.checkpoint,a.step,o.counters FROM eval_attempt a "
+                "JOIN eval_trainer_observation o ON o.attempt_id=a.id "
+                "WHERE a.owner=? AND a.conversation=? AND a.project=? AND a.route=? "
+                "AND a.training_run=? AND a.kind='checkpoint' AND a.attempt=1 LIMIT 2",
+                (owner, conversation, project, route, training_run),
+            ).fetchall()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        return {
+            **json.loads(row["counters"]),
+            "path": row["checkpoint"],
+            "step": row["step"],
+        }
 
     def attempts(
         self, owner: str, conversation: str, project: str, route: str
