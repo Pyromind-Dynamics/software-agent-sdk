@@ -329,6 +329,10 @@ def stage_analysis_evidence(
     }
 
 
+class UnsupportedAnalysisNumber(ValueError):
+    """A generated narrative mentions a quantity missing from verified evidence."""
+
+
 def validate_stage_analysis(
     response: JsonObject, evidence: JsonObject
 ) -> StageAnalysisResult:
@@ -348,7 +352,9 @@ def validate_stage_analysis(
                 source_numbers.update(quantities.findall(json.dumps(row)))
     for sentence in (result.summary, *result.findings):
         if set(quantities.findall(sentence)) - source_numbers:
-            raise ValueError("Stage analysis contains numbers absent from the evidence")
+            raise UnsupportedAnalysisNumber(
+                "Stage analysis contains numbers absent from the evidence"
+            )
 
     metrics: list[StageAnalysisMetric] = []
     for text in texts:

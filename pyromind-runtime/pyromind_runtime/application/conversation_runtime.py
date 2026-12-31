@@ -338,6 +338,7 @@ from pyromind_runtime.application.sdk_workflow_archive import (
 from pyromind_runtime.application.snapshot_projector import project_stage_activity
 from pyromind_runtime.application.stage_analysis import (
     ROLES,
+    UnsupportedAnalysisNumber,
     existing_stage_analysis,
     ready_stage_analyses,
     save_stage_analysis,
@@ -11253,10 +11254,23 @@ class ConversationRuntime:
                 deadline = loop.time() + 100
                 with self._subagent_activity(store, activity):
                     async with asyncio.timeout_at(deadline):
+                        retry_evidence = evidence
+                        result = None
                         try:
                             response = await adapter.analyze_project_stage(
                                 active.handle, job.role, evidence, context
                             )
+                            step = "validation"
+                            result = validate_stage_analysis(response, evidence)
+                        except UnsupportedAnalysisNumber:
+                            # Regenerate prose once, without relaxing the numeric
+                            # check, replaying a rejected answer or repeating I/O.
+                            if loop.time() + 45 > deadline:
+                                raise
+                            if work:
+                                work.attempt_index = 2
+                                work.retry_reason = "unsupported_number"
+                            retry_evidence = {**evidence, "qualitative_retry": True}
                         except StageAnalysisModelError as exc:
                             delay = max(1.0, (exc.retry_after_ms or 0) / 1000)
                             # This is a read-only summary, before any registration.
@@ -11277,12 +11291,14 @@ class ConversationRuntime:
                                 await asyncio.sleep(delay)
                             if loop.time() + 45 > deadline:
                                 raise
+                        if result is None:
+                            step = "model"
                             response = await adapter.analyze_project_stage(
-                                active.handle, job.role, evidence, context
+                                active.handle, job.role, retry_evidence, context
                             )
+                            step = "validation"
+                            result = validate_stage_analysis(response, evidence)
                 with stage_step("analysis.persist_result") as persisted:
-                    step = "validation"
-                    result = validate_stage_analysis(response, evidence)
                     step = "registration"
                     report = await storage_operation(
                         step,

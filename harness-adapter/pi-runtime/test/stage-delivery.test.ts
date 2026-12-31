@@ -732,3 +732,17 @@ test("training analysis accepts one complete JSON block and rejects partial or m
   end = "length";
   await assert.rejects(call(), (e: unknown) => e instanceof StageAnalysisStreamError && e.failure.reason === "output_limit");
 });
+
+test("stage analysis requests qualitative prose after an unverified quantity", async t => {
+  const { config } = await fixture(t, (body, response) => {
+    assert.match(JSON.stringify(body.messages[0]), /without digits, IDs, filenames/);
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    frame(response, { role: "assistant", content: JSON.stringify({ summary: "Stable", findings: [] }) });
+    frame(response, {}, "stop");
+    response.end("data: [DONE]\n\n");
+  });
+  const result = await analyzeStage({
+    model: config.model, role: "train_analysis", evidence: { qualitative_retry: true },
+  });
+  assert.deepEqual(result, { summary: "Stable", findings: [] });
+});

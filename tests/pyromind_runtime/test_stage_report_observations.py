@@ -665,7 +665,15 @@ def test_checkpoint_summary_fences_replaced_and_expired_workers(tmp_path, monkey
 
 
 @pytest.mark.parametrize(
-    "reason", ["provider", "model_deadline", "invalid_response", "output_limit"]
+    "reason",
+    [
+        "provider",
+        "model_deadline",
+        "invalid_response",
+        "output_limit",
+        "numbers",
+        "repeated_numbers",
+    ],
 )
 async def test_stage_analysis_reuses_evidence_and_retries_only_the_failed_operation(
     tmp_path, monkeypatch, reason
@@ -701,6 +709,14 @@ async def test_stage_analysis_reuses_evidence_and_retries_only_the_failed_operat
             {"summary": "Review completed", "findings": []},
         ]
     )
+    if reason in {"numbers", "repeated_numbers"}:
+        model.side_effect = [
+            {"summary": "Loss was 3.14159", "findings": []},
+            {
+                "summary": "Loss fell" if reason == "numbers" else "Loss was 3.14",
+                "findings": [],
+            },
+        ]
     monkeypatch.setattr(adapter, "analyze_project_stage", model, raising=False)
     evidence = {"reports": [], "artifacts": []}
     prepare = Mock(return_value=evidence)
@@ -746,7 +762,24 @@ async def test_stage_analysis_reuses_evidence_and_retries_only_the_failed_operat
         )
         (completed,) = store.load_snapshot().stage_analyses
         prepare.assert_called_once()
-        if reason in {"provider", "invalid_response"}:
+        if reason in {"numbers", "repeated_numbers"}:
+            assert model.await_count == 2
+            assert model.await_args_list[0].args[2] is evidence
+            assert model.await_args_list[1].args[2] == {
+                **evidence,
+                "qualitative_retry": True,
+            }
+            assert "qualitative_retry" not in evidence
+            if reason == "numbers":
+                assert completed.status == "ready"
+                assert save.call_args.args[1].summary == "Loss fell"
+            else:
+                assert (
+                    completed.status == "failed"
+                    and completed.failure_step == "validation"
+                )
+                save.assert_not_called()
+        elif reason in {"provider", "invalid_response"}:
             assert completed.status == "ready"
             assert model.call_count == save.call_count == 2
             assert all(call.args[2] is evidence for call in model.call_args_list)

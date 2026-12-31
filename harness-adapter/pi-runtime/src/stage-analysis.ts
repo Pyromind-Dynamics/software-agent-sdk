@@ -127,7 +127,9 @@ export async function analyzeStage(request: JsonObject, observation?: StageObser
       " Use the language in the evidence request." +
       " Do not wrap the JSON in Markdown fences. Return findings as an array of strings, one per finding." +
       (comparesCheckpoints ? " Return selected_step as an integer from the completed reports. Only checkpoints are selectable."
-        : " Return just summary and findings. Keep it short. Copy numbers only verbatim from reports or verified_training. Do not convert units or add numbered lists.") +
+        : isRecord(request.evidence) && request.evidence.qualitative_retry === true
+          ? " A previous answer contained unsupported numbers. Return only short qualitative summary and findings without digits, IDs, filenames, numerical claims or numbered lists. Verified metrics are attached separately."
+          : " Return just summary and findings. Keep both qualitative. Leave numbers and IDs to the verified metrics table. Never round values, convert units or add numbered lists.") +
       (replayedInit
         ? " The same verified scoring program has already scored the saved Init predictions. This supersedes any earlier unscored status in the plan. Zero is a measured result. The runtime supplies the Init comparison separately. Discuss candidate ranking and failures only, leaving the baseline out of the narrative. Return up to seven findings."
         : comparesCheckpoints ? " Compare candidates with the supplied baseline when present." : "") +
