@@ -42,3 +42,20 @@ test("role files disable inherited context and connect only host-mediated tools"
     assert.match(extension, /installChildHost\(pi, "search"\)/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test("a closing native inbox must publish terminal status before shutdown succeeds", async () => {
+  const states = new Map([["run", "running"]]);
+  let refreshes = 0;
+  let stops = 0;
+  const host = Object.assign(Object.create(SubagentHost.prototype), {
+    backgroundIds: new Set(["run"]), states, finalizing: new Map(),
+    async refresh() { if (++refreshes === 3) states.set("run", "complete"); },
+    async rpc() { stops++; throw new Error("Runner stop inbox is closed. Retry stop after runner shutdown is observed."); },
+  });
+  await host.stopAll();
+  assert.equal(stops, 1);
+  assert.equal(states.get("run"), "complete");
+  states.set("run", "running");
+  host.rpc = async () => { throw new Error("transport failed"); };
+  await assert.rejects(host.stopAll(), /transport failed/);
+});

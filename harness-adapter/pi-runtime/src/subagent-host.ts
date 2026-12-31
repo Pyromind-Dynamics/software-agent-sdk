@@ -562,7 +562,10 @@ export class SubagentHost {
         try { await this.rpc(action, { id }); }
         catch (error) {
           await this.refresh(false);
-          if (["running", "queued"].includes(this.states.get(id) ?? "")) throw error;
+          // The native runner closes its inbox just before publishing terminal
+          // state. Let the bounded status loop below observe that transition.
+          const closing = error instanceof Error && error.message.startsWith("Runner stop inbox is closed.");
+          if (!closing && ["running", "queued"].includes(this.states.get(id) ?? "")) throw error;
         }
       }
     }
