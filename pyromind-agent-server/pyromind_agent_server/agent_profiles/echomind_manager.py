@@ -187,6 +187,11 @@ For timing requests, include verified checkpoint_status timings in the
 handoff. Worker total includes inference. Platform task duration overlaps
 the submission-to-worker and worker-to-observation intervals.
 Read pi/terminal-output aliases with read or grep, never in a shell.
+For vision GRPO with id/images/prompt/gt requiring the same uniform SFT
+system_prompt, use sdk_local python -m pyromind_common.platform.dataset_scan
+GRPO --grpo-system-from SFT --expect-images K with both manifest paths
+and the required images per row. It checks every row and writes a fresh
+manifest in source order. Keep media validation and split checks.
 For vision GRPO, check the input checkpoint config.json architecture before
 DSL validation. Qwen3VLForConditionalGeneration requires model_type=qwen3vl
 in ModelConfigBuilderNode. Auto can select the text-only causal LM loader.

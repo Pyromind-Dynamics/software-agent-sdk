@@ -825,3 +825,81 @@ def test_preview_reports_optional_layout_without_writing_or_following_links(
     dataset_scan.main()
     assert json.loads(capsys.readouterr().out)["report_layout"] == "occupied"
     assert layout.is_symlink()
+
+
+def test_vision_grpo_copies_uniform_instruction_in_order(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    sft = Path("sft.jsonl")
+    sft.write_text('{"system_prompt":"检查"}\n' * 2)
+    source = Path("rl.jsonl")
+    row = {"id": 3, "images": ["b", "a"], "prompt": "q", "gt": "label", "extra": 1}
+    last = {**row, "id": 1, "system_prompt": "检查"}
+    data = b"".join((json.dumps(x) + "\n").encode() for x in [row, last])
+    source.write_bytes(data)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["scan", str(source), "--grpo-system-from", str(sft), "--expect-images", "2"],
+    )
+    dataset_scan.main()
+    result = json.loads(capsys.readouterr().out)
+    target = Path(result["manifest"])
+    assert source.read_bytes() == data
+    assert [json.loads(x) for x in target.read_text().splitlines()] == [
+        {**row, "system_prompt": "检查"},
+        last,
+    ]
+    assert result["source_sha256"] == hashlib.sha256(data).hexdigest()
+    assert result["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+    assert result["system_prompts_copied"] == 1
+    assert result["rows"] == 2
+    assert dataset_scan.prepare_vision_grpo(source, sft, 2)["manifest"] != str(target)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"system_prompt": "other"},
+        {"system_prompt": None},
+        {"id": "1"},
+        {"images": ["a"]},
+        {"gt": ""},
+        {"prompt": None},
+        {"images": ["a", 5]},
+    ],
+)
+def test_vision_grpo_never_leaves_partial_export(tmp_path, monkeypatch, change):
+    monkeypatch.chdir(tmp_path)
+    sft = Path("sft.jsonl")
+    sft.write_text('{"system_prompt":"check"}\n')
+    source = Path("rl.jsonl")
+    row = {"id": 1, "images": ["a", "b"], "prompt": "q", "gt": "label"}
+    source.write_text(json.dumps(row) + "\n" + json.dumps({**row, "id": 2, **change}))
+    with pytest.raises(ValueError, match="line 2"):
+        dataset_scan.prepare_vision_grpo(source, sft, 2)
+    assert not list(Path("public_data").iterdir())
+
+
+def test_vision_grpo_rejects_conflicting_sft_or_mixed_modes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sft = Path("sft.jsonl")
+    sft.write_text('{"system_prompt":"one"}\n{"system_prompt":"two"}\n')
+    source = Path("rl.jsonl")
+    source.touch()
+    with pytest.raises(ValueError, match="uniform"):
+        dataset_scan.prepare_vision_grpo(source, sft, 2)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "scan",
+            str(source),
+            "--grpo-system-from",
+            str(sft),
+            "--expect-images",
+            "2",
+            "--validation",
+            "val.jsonl",
+        ],
+    )
+    with pytest.raises(SystemExit):
+        dataset_scan.main()
+    assert not Path("public_data").exists()

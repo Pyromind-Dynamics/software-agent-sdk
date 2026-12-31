@@ -867,6 +867,93 @@ def prepare_image_splits(
     return result
 
 
+def prepare_vision_grpo(source: Path, sft: Path, image_count: int) -> dict:
+    """Apply the approved uniform instruction without changing the GRPO split."""
+    if image_count < 1 or not source.is_file() or not sft.is_file():
+        raise ValueError("Expected two manifests and a positive image count")
+    before = _stamp(source), _stamp(sft)
+    system = None
+    with sft.open("rb") as stream:
+        for i, raw in enumerate(stream, 1):
+            row = json.loads(raw)
+            value = row.get("system_prompt") if isinstance(row, dict) else None
+            if (
+                not isinstance(value, str)
+                or not value.strip()
+                or (system is not None and value != system)
+            ):
+                raise ValueError(f"SFT line {i}: expected one uniform system_prompt")
+            system = value
+    if not system:
+        raise ValueError("Empty SFT manifest")
+    parent = Path.cwd() / "public_data"
+    if parent.resolve() != parent:
+        raise ValueError("Expected a conversation-local output directory")
+    parent.mkdir(exist_ok=True)
+    target = parent / f"grpo-{uuid4().hex}.jsonl"
+    src_hash, out_hash = hashlib.sha256(), hashlib.sha256()
+    ids: set[str] = set()
+    copied = 0
+    with (
+        source.open("rb") as stream,
+        tempfile.NamedTemporaryFile(dir=parent, delete=False) as output,
+    ):
+        temp = Path(output.name)
+        try:
+            for i, raw in enumerate(stream, 1):
+                src_hash.update(raw)
+                row = json.loads(raw)
+                if not isinstance(row, dict):
+                    raise ValueError(f"GRPO line {i}: expected an object")
+                key = row.get("id")
+                images = row.get("images")
+                if (
+                    type(key) not in (str, int)
+                    or not str(key).strip()
+                    or str(key) in ids
+                    or not isinstance(images, list)
+                    or len(images) != image_count
+                    or not all(isinstance(x, str) and x.strip() for x in images)
+                    or not all(
+                        isinstance(row.get(k), str) and row[k].strip()
+                        for k in ("gt", "prompt")
+                    )
+                ):
+                    raise ValueError(
+                        f"GRPO line {i}: expected unique id, {image_count} image "
+                        "paths, text prompt and gt"
+                    )
+                if row.get("system_prompt", system) != system:
+                    raise ValueError(f"GRPO line {i}: conflicting system_prompt")
+                copied += "system_prompt" not in row
+                ids.add(str(key))
+                encoded = (
+                    json.dumps(
+                        {**row, "system_prompt": system},
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    )
+                    + "\n"
+                ).encode()
+                out_hash.update(encoded)
+                output.write(encoded)
+            output.close()
+            if not ids or before != (_stamp(source), _stamp(sft)):
+                raise ValueError("Empty GRPO manifest or source changed")
+            os.replace(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+    return {
+        "manifest": str(target),
+        "rows": len(ids),
+        "source_sha256": src_hash.hexdigest(),
+        "sha256": out_hash.hexdigest(),
+        "system_prompts_copied": copied,
+        "images_per_row": image_count,
+        "scope": "Manifest only. Media and split checks remain separate.",
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -878,6 +965,14 @@ def main() -> None:
         action="store_true",
         help="Preview training and validation JSONL in the dataset and its subfolders",
     )
+    parser.add_argument(
+        "--grpo-system-from",
+        type=Path,
+        metavar="SFT",
+        help="Copy one uniform SFT system_prompt to a fresh vision GRPO manifest "
+        "with id/images/prompt/gt. Requires --expect-images K. Never filters rows.",
+    )
+    parser.add_argument("--expect-images", type=int)
     parser.add_argument("--media-field")
     parser.add_argument("--media-root", type=Path)
     parser.add_argument("--limit", type=int)
@@ -916,6 +1011,25 @@ def main() -> None:
     parser.add_argument("--reference-field")
     parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
+    if args.grpo_system_from is not None or args.expect_images is not None:
+        if (
+            args.grpo_system_from is None
+            or not args.expect_images
+            or any(
+                value is not None and value is not False
+                for key, value in vars(args).items()
+                if key not in {"source", "grpo_system_from", "expect_images"}
+            )
+        ):
+            parser.error("Use GRPO --grpo-system-from SFT --expect-images K alone")
+        print(
+            json.dumps(
+                prepare_vision_grpo(
+                    args.source, args.grpo_system_from, args.expect_images
+                )
+            )
+        )
+        return
     validations = args.validation or []
     if args.validation_path is not None:
         validations.append(args.validation_path)
