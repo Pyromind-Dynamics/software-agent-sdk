@@ -6,7 +6,10 @@ import pytest
 from pyromind_runtime.application.task_monitor import TaskMonitor
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.snapshot import ExternalTaskState
-from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.domain.task_correlation import (
+    ProjectTaskReference,
+    TaskCorrelation,
+)
 from pyromind_runtime.domain.workflow_execution import WorkflowExecutionRequest
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.infrastructure.sqlite_task_monitor_store import (
@@ -95,6 +98,54 @@ def test_prediction_init_keeps_normal_intervals_outside_scope(
             Mock(), Mock(), Mock(), first_delay=delay, interval=interval
         )
         assert custom._poll_interval(prediction_init, 240) == (interval or 180)
+
+
+async def test_project_monitor_limits_extra_reads_and_resumes_once(
+    tmp_path, standalone_eval
+):
+    ref = standalone_eval.correlation.model_copy(
+        update={
+            "task_kind": "workflow_run",
+            "execution": ProjectTaskReference(
+                project_id="project", task_id="train", attempt=1, plan_sequence=3
+            ),
+        }
+    )
+    task = standalone_eval.model_copy(
+        update={"kind": "workflow_run", "correlation": ref}
+    )
+    now = 0
+    host = Mock()
+    host.task_monitor_context.return_value = RequestContext("owner")
+    host.task_monitor_state.return_value = task
+    host.deliver_external_task_status = AsyncMock()
+    host.resume_monitored_task = AsyncMock()
+    query = AsyncMock(
+        side_effect=[TaskStatus("running")] * 8 + [TaskStatus("succeeded")]
+    )
+    store = SQLiteTaskMonitorStore(tmp_path / "project.db")
+    monitor = TaskMonitor(store, Mock(query=query), host, clock=lambda: now)
+    monitor.register("chat", task)
+    for due in (60, 240, 300, 360, 420, 480, 540, 600, 780):
+        now = due - 1
+        assert await monitor.check_due() == 0
+        now = due
+        assert await monitor.check_due() == 1
+    host.deliver_external_task_status.assert_awaited_once()
+    host.resume_monitored_task.assert_awaited_once_with("chat")
+    assert store.claim(1000, 10) is None
+    assert monitor._poll_interval(task, 240, conversation_id="other") == 180
+    for change in (
+        {"signature": None},
+        {"origin_run_id": "other"},
+        {"cluster": "other"},
+        {"execution": None},
+        {"execution": ref.execution.model_copy(update={"attempt": 2})},
+    ):
+        other = task.model_copy(update={"correlation": ref.model_copy(update=change)})
+        assert monitor._poll_interval(other, 240, conversation_id="chat") == 180
+    custom = TaskMonitor(store, Mock(), host, interval=180)
+    assert custom._poll_interval(task, 240, conversation_id="chat") == 180
 
 
 @pytest.mark.parametrize("checks", [(20,), (20, 60, 240)])

@@ -43,6 +43,8 @@ _DEFAULT_FIRST_DELAY = 60
 _EARLY_EVAL_DELAY = 20
 _DEFAULT_INTERVAL = 180
 _INIT_WINDOW = 6 * 60
+_PROJECT_WINDOW_START = 4 * 60
+_PROJECT_WINDOW_END = 10 * 60
 
 
 class TaskMonitor:
@@ -114,25 +116,50 @@ class TaskMonitor:
         except (ValueError, OSError, OverflowError):
             return None
 
-    def _poll_interval(self, task: ExternalTaskState, now: float) -> float:
-        # Prediction Init uses a standalone SDK workflow. Its receipt, not the
-        # monitor, resumes planning. Only speed up read-only status checks.
+    def _poll_interval(
+        self, task: ExternalTaskState, now: float, *, conversation_id: str = ""
+    ) -> float:
+        # Only change successful read cadence. Delivery still verifies ownership.
         if (
-            self._default_interval
-            and self.first_delay == _DEFAULT_FIRST_DELAY
-            and task.kind == "workflow_run"
-            and task.status in {"running", "pending"}
+            not self._default_interval
+            or self.first_delay != _DEFAULT_FIRST_DELAY
+            or task.kind != "workflow_run"
+            or task.status not in {"running", "pending"}
+            or task.graph_run_id is not None
+            or task.attempt is not None
+            or not task.x_cluster
+            or not task.run_id
+        ):
+            return self.interval
+        submitted = self._submitted(task)
+        if submitted is None:
+            return self.interval
+        age = now - submitted
+        ref = task.correlation
+        if (
+            0 <= age < _INIT_WINDOW
             and not task.resume_auto_run
-            and task.graph_run_id is None
-            and task.attempt is None
-            and task.correlation is None
-            and task.x_cluster
-            and task.run_id
+            and ref is None
             and re.fullmatch(r"agent-evaluation-[0-9a-f]{8}", task.workflow_name or "")
         ):
-            submitted = self._submitted(task)
-            if submitted is not None and 0 <= now - submitted < _INIT_WINDOW:
-                return self.first_delay
+            return self.first_delay
+        # Short Project jobs may finish between the 4, 7 and 10 minute reads.
+        # Keep long jobs on the normal cadence outside that bounded window.
+        if (
+            _PROJECT_WINDOW_START <= age < _PROJECT_WINDOW_END
+            and task.status == "running"
+            and task.resume_auto_run
+            and ref
+            and ref.type == "main"
+            and ref.signature
+            and ref.task_kind == task.kind
+            and ref.execution is not None
+            and ref.execution.attempt == 1
+            and ref.conversation_id == conversation_id
+            and ref.cluster == task.x_cluster
+            and ref.origin_run_id == task.run_id
+        ):
+            return self.first_delay
         return self.interval
 
     def register(
@@ -295,7 +322,9 @@ class TaskMonitor:
                 )
             else:
                 now = self.clock()
-                due = now + self._poll_interval(task, now)
+                due = now + self._poll_interval(
+                    task, now, conversation_id=claimed.conversation_id
+                )
                 # An extra read must not push the regular first check out by
                 # a full interval. This includes a successful retry. Failed
                 # requests are still scheduled by the normal backoff path.
