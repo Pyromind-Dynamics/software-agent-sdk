@@ -994,6 +994,41 @@ def test_platform_predictions_match_the_bound_storage_sample_ids(
         client.evaluations.update_job.assert_not_called()
 
 
+def test_selected_model_test_passes_original_checkpoint_to_the_scorer(
+    environment, tmp_path
+):
+    from pyromind_common.platform.evaluation_dataset_loader import (
+        echomind_read_runner_config,
+    )
+
+    request, storage, create, client = environment
+    bound = request.model_copy(
+        update={"kind": "test", "model_path": "/workspace/merged"}
+    )
+    create(bound).submit(client, "pass")
+    params = client.evaluations.create_job.call_args.args[0].extra_params
+    config = {"run_id": 8, "extra_params": params}
+    path_config = tmp_path / "config.json"
+    path_config.write_text(json.dumps({**config, "sample_data": bound.sample_data}))
+    runner = echomind_read_runner_config(path_config)
+    assert runner["checkpoint_path"] == bound.checkpoint
+    assert runner["checkpoint_step"] == bound.step
+    assert runner["model_path"] == "/workspace/merged"
+    path = "/evaluations/output/runs/8/.runner/config.json"
+    for field, value in (
+        ("checkpoint_path", "/workspace/other"),
+        ("checkpoint_step", 99),
+    ):
+        changed = {**config, "extra_params": {**params, field: value}}
+        storage[path] = json.dumps(changed).encode()
+        with pytest.raises(ValueError, match="different checkpoint"):
+            verified_run_identity(storage, 8, bound)
+    # Existing test runs predating the path field can still be verified.
+    params.pop("checkpoint_path")
+    storage[path] = json.dumps(config).encode()
+    assert verified_run_identity(storage, 8, bound)["run_id"] == 8
+
+
 def test_local_test_context_retry_preserves_inputs_and_checks_runner(environment):
     request, storage, create, client = environment
     original = request.model_dump()

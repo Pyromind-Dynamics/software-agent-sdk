@@ -921,7 +921,10 @@ def verified_run_identity(
         raise ValueError("Platform Eval runner uses a different max_model_len")
     if (
         request.frozen_reward
-        or (request.kind == "checkpoint" and "checkpoint_step" in options)
+        or (
+            request.kind in {"checkpoint", "test"}
+            and ("checkpoint_step" in options or "checkpoint_path" in options)
+        )
     ) and (
         options.get("checkpoint_step") != request.step
         or (request.frozen_reward or "checkpoint_path" in options)
@@ -1809,7 +1812,13 @@ class CheckpointEvaluation:
                 "model": self.request.model,
                 "openai_endpoint": self.request.openai_endpoint,
             }
-        if self.request.kind == "checkpoint" or self.request.frozen_reward is not None:
+        # A selected-model test reuses the approved checkpoint scorer. Its
+        # output identity needs both the original checkpoint and serving copy.
+        if (
+            self.request.kind == "checkpoint"
+            or self.request.frozen_reward is not None
+            or (self.request.kind == "test" and self.request.step is not None)
+        ):
             params["checkpoint_path"] = self.request.checkpoint
         capacity = checkpoint_context_length(
             self.request,
