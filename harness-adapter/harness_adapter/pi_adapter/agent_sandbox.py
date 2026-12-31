@@ -17,6 +17,7 @@ from pathlib import Path
 from time import monotonic, time
 from typing import Any
 
+import httpx
 from filelock import AsyncFileLock
 from pydantic import ValidationError
 from pyromind_sdk.client.base import PyroMindAPIError, trace_id_from_exception
@@ -420,6 +421,7 @@ class AgentSandboxExecutionManager:
         self._roots = resource_roots
         self._client_factory = client_factory
         self._bindings: dict[str, _Binding] = {}
+        self._portal_outage: tuple[str, str, str, float] | None = None
         self._capacity_failures: dict[str, tuple[str, str, str, float, str]] = {}
         self._prewarms: dict[str, asyncio.Task[None]] = {}
         self._idle_seconds = max(
@@ -801,8 +803,36 @@ class AgentSandboxExecutionManager:
             return cached
         started = monotonic()
         await self._detach(key)
+        # Calls queued behind a failed Portal connection share the same
+        # session lock. Avoid repeating its full timeout for every tool.
+        # Only the latest failure is retained, never credentials or exceptions.
+        outage = self._portal_outage
+        if (
+            outage
+            and outage[:3] == (key, run_id, fingerprint)
+            and not refresh
+            and replace_id is None
+            and started < outage[3]
+        ):
+            raise AgentSandboxUnavailable(
+                "Portal connection unavailable. Tool did not start. "
+                "Wait for connectivity before another sandbox call."
+            )
         with _preparing(key, "lookup", record.get("sandbox_id")):
-            client = await asyncio.to_thread(self._client_factory, context)
+            try:
+                client = await asyncio.to_thread(self._client_factory, context)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                if isinstance(run_id, str) and run_id:
+                    self._portal_outage = (key, run_id, fingerprint, monotonic() + 15)
+                raise _preparation_failure(
+                    exc,
+                    key,
+                    "portal_connect",
+                    record.get("sandbox_id"),
+                    message="Tool did not start. Wait for Portal recovery.",
+                ) from None
+        if outage and outage[0] == key and self._portal_outage is outage:
+            self._portal_outage = None
         current, previous, record = await self._select_sandbox(
             context, files, client, record, replace_id
         )

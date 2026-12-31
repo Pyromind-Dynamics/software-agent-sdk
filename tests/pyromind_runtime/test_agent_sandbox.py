@@ -1139,3 +1139,29 @@ def test_prechecked_sdk_archive_does_not_repeat_uncertain_activation(tmp_path):
         agent_sandbox._prepare_sdk(workspace, "cn-east-1", agent_sandbox._sdk_version())
     assert workspace.checked_command.call_count == 2
     workspace.write_file.assert_not_called()
+
+
+@pytest.mark.parametrize("recovery", ["new_turn", "elapsed", "refresh"])
+async def test_portal_connect_failure_does_not_queue_more_client_timeouts(
+    platform, monkeypatch, recovery
+):
+    import httpx
+
+    manager, factory, client, session = platform
+    context, files = session()
+    files.save_inflight({"run_id": "active"})
+    factory.side_effect = [httpx.ConnectError("sensitive details"), client]
+    with pytest.raises(AgentSandboxUnavailable, match="portal_connect") as failure:
+        await manager.ensure(context, files)
+    assert "sensitive" not in str(failure.value)
+    with pytest.raises(AgentSandboxUnavailable, match="Tool did not start"):
+        await manager.ensure(context, files)
+    factory.assert_called_once()
+    client.create.assert_not_called()
+    if recovery == "new_turn":
+        files.save_inflight({"run_id": "next"})
+    elif recovery == "elapsed":
+        later = agent_sandbox.monotonic() + 16
+        monkeypatch.setattr(agent_sandbox, "monotonic", lambda: later)
+    await manager.ensure(context, files, refresh=recovery == "refresh")
+    client.create.assert_called_once()
