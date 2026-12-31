@@ -3154,3 +3154,42 @@ def studio_reward(completions, *, cases):
     assert [
         json.loads(line)["overall_score"] for line in result.read_text().splitlines()
     ] == [1, 1, 1]
+
+
+@pytest.mark.parametrize("bug", ["none", "sort", "first", "block", "length", "flat"])
+def test_rule_reward_self_check_uses_paired_oracle(bug):
+    check = runpy.run_path(str(SKILL_ROOT / "scripts/check_rule_reward.py"))[
+        "check_rule_reward"
+    ]
+
+    class Rule:
+        @staticmethod
+        def score_case(case, text):
+            return {"overall_score": float(case["gt"] == text)}
+
+        def studio_reward(self, completions, cases):
+            scores = []
+            for completion, case in zip(completions, cases, strict=True):
+                text = (
+                    completion
+                    if isinstance(completion, str)
+                    else completion[0]["content"]
+                )
+                if isinstance(text, list):
+                    text = "" if bug == "block" else text[0]["text"]
+                scores.append(
+                    self.score_case(cases[0] if bug == "first" else case, text)[
+                        "overall_score"
+                    ]
+                )
+            if bug == "sort":
+                return sorted(scores, reverse=True)
+            return scores[:-1] if bug == "length" else scores
+
+    labels = [{"gt": "a"}, {"gt": "b"}, {"gt": "b"}, {"gt": "c"}]
+    texts = ["a", "b", "a", "b"]  # shifted scores [0,1,0,0], not a reversal
+    if bug == "none":
+        check(Rule(), texts, labels)
+    else:
+        with pytest.raises(ValueError):
+            check(Rule(), [""] * len(labels) if bug == "flat" else texts, labels)
