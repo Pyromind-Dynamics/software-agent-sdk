@@ -9,12 +9,13 @@ import os
 import re
 import tempfile
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
 from itertools import islice
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from PIL import Image, UnidentifiedImageError, __version__ as pillow_version
@@ -396,6 +397,41 @@ def _image_details(path: Path) -> tuple[bytes, tuple[int, int]]:
     return digest, size_px
 
 
+def _audit_rows(
+    source: Path, stream: Iterable[bytes], field: str, root: Path
+) -> Iterator[tuple[int, bytes, dict, list[Path]]]:
+    """Overlap remote stat calls, keeping manifest order and the first error."""
+
+    def parse(record: tuple[int, bytes]) -> tuple[int, bytes, dict, list[Path]]:
+        line, raw = record
+        try:
+            row = json.loads(raw)
+        except ValueError as error:
+            raise ValueError(
+                f"{source.name}: invalid JSON at line {line}. Verify the "
+                "original input and rebuild derived files at a fresh path. "
+                "Do not overwrite or reuse a partial manifest."
+            ) from error
+        try:
+            paths = _images(row, field, root, line)
+        except ValueError as error:
+            raise ValueError(f"{source.name}: {error}") from error
+        return line, raw, row, paths
+
+    records = enumerate(stream, 1)
+    # Thread dispatch costs more than cached local path lookups. Sample in
+    # order without repeating any rows, using a 0.5 ms per-row threshold.
+    started = monotonic()
+    yield from map(parse, islice(records, 8))
+    if monotonic() - started < 0.004:
+        yield from map(parse, records)
+        return
+    # One small, ordered batch at a time. Do not enqueue a whole dataset.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        while batch := list(islice(records, 16)):
+            yield from pool.map(parse, batch)
+
+
 def audit_image_splits(
     train: str | Path,
     validation: str | Path,
@@ -438,20 +474,8 @@ def audit_image_splits(
         entries = []
         digest = hashlib.sha256()
         with source.open("rb") as stream:
-            for line, raw in enumerate(stream, 1):
+            for line, raw, row, paths in _audit_rows(source, stream, field, root):
                 digest.update(raw)
-                try:
-                    row = json.loads(raw)
-                except ValueError as error:
-                    raise ValueError(
-                        f"{source.name}: invalid JSON at line {line}. Verify the "
-                        "original input and rebuild derived files at a fresh path. "
-                        "Do not overwrite or reuse a partial manifest."
-                    ) from error
-                try:
-                    paths = _images(row, field, root, line)
-                except ValueError as error:
-                    raise ValueError(f"{source.name}: {error}") from error
                 for key in prompt_fields:
                     if not isinstance(row.get(key), str):
                         raise ValueError(

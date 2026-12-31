@@ -964,3 +964,36 @@ def test_grpo_optional_media_root_checks_every_file(tmp_path, monkeypatch, capsy
     with pytest.raises(ValueError, match="inside the media root"):
         dataset_scan.main()
     assert list(exported.parent.iterdir()) == [exported]
+
+
+def test_remote_audit_matches_serial_and_reports_first_invalid_row(
+    tmp_path, monkeypatch
+):
+    train, val = tmp_path / "train", tmp_path / "val"
+    for i in range(2):
+        Image.new("RGB", (1, 1), (i, 0, 0)).save(tmp_path / f"{i}.png")
+    rows = [
+        json.dumps({"prompt": str(i), "images": [f"{i % 2}.png", f"{1 - i % 2}.png"]})
+        + "\n"
+        for i in range(45)
+    ]
+    train.write_text("".join(rows))
+    val.write_text("".join(reversed(rows)))
+
+    def audit(seconds):
+        ticks = iter([0, seconds, 1, 1 + seconds])
+        monkeypatch.setattr(dataset_scan, "monotonic", lambda: next(ticks))
+        return dataset_scan.audit_image_splits(
+            train,
+            val,
+            media_root=tmp_path,
+            media_field="images",
+            prompt_fields=("prompt",),
+            check_square_size=True,
+        )
+
+    assert audit(0) == audit(0.1)
+    train.write_text("".join(rows[:12]) + '{"images":[],"prompt":"bad"}\nnot-json\n')
+    for delay in (0, 0.1):
+        with pytest.raises(ValueError, match="train: Line 13"):
+            audit(delay)
