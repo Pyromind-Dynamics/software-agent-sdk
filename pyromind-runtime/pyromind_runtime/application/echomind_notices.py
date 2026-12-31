@@ -2,6 +2,7 @@ import hashlib
 import json
 import math
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import PurePosixPath
 from urllib.parse import urlencode
 
@@ -16,7 +17,11 @@ from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PEN
 from pyromind_runtime.application.project_observations import init_replay_comparison
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
-from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineMessage
+from pyromind_runtime.domain.snapshot import (
+    ConversationSnapshot,
+    ExternalTaskState,
+    TimelineMessage,
+)
 from pyromind_runtime.domain.versions import ArtifactVersion
 
 
@@ -341,6 +346,63 @@ def report_handoff_instruction(
     )
 
 
+def workflow_elapsed_ms(task: ExternalTaskState) -> int | None:
+    try:
+        start = datetime.fromisoformat(task.submitted_at)
+        end = datetime.fromisoformat(task.updated_at)
+        if start.tzinfo is None or end.tzinfo is None or end < start:
+            return None
+    except ValueError:
+        return None
+    return round((end - start).total_seconds() * 1000)
+
+
+def _workflow_timings(
+    snapshot: ConversationSnapshot, project: ProjectView
+) -> list[dict]:
+    """Include only successful runs linked to this project and exact attempt."""
+    bound = {
+        (run.task_id, run.plan_sequence, run.plan_attempt or 1, run.platform_task_id)
+        for run in snapshot.experiment_executions or ()
+        if run.project_id == project.project_id
+        and run.role_id == "main"
+        and run.state == "succeeded"
+        and run.plan_sequence is not None
+        and run.plan_sequence <= project.plan_sequence
+    }
+    timings = []
+    for task in snapshot.external_tasks:
+        link = task.correlation
+        if (
+            task.kind != "workflow_run"
+            or task.status != "succeeded"
+            or not link
+            or not link.execution
+            or link.type != "main"
+            or link.conversation_id != snapshot.conversation_id
+            or not project.cluster
+            or task.x_cluster != project.cluster
+            or link.cluster != project.cluster
+        ):
+            continue
+        ref = link.execution
+        if (
+            ref.project_id != project.project_id
+            or (ref.task_id, ref.plan_sequence, ref.attempt, task.task_id) not in bound
+        ):
+            continue
+        if (elapsed := workflow_elapsed_ms(task)) is not None:
+            timings.append(
+                {
+                    "task_id": ref.task_id,
+                    "plan_sequence": ref.plan_sequence,
+                    "studio_task_id": task.task_id,
+                    "submission_to_observation_ms": elapsed,
+                }
+            )
+    return timings[-12:]
+
+
 def ready_plan_continuation(
     snapshot: ConversationSnapshot,
     project: ProjectView,
@@ -470,6 +532,8 @@ def ready_plan_continuation(
                     if REPORT_HANDOFF_PREFIX + identity in reports
                 ],
             )
+        if timings := _workflow_timings(snapshot, project):
+            evidence["workflow_timings"] = timings
         evidence["route_evidence"] = project.route_evidence
         evidence["hypotheses"] = [
             h.model_dump(mode="json") for h in project.plan.hypotheses
@@ -484,7 +548,13 @@ def ready_plan_continuation(
             "The active experiment has completed. Review the evidence against "
             "the user's objective and earlier hypotheses. Check original results "
             "where needed. Reuse verified metrics and the Init comparison from "
-            "the reports. For additional evidence, read the specific fields and "
+            "the reports. Workflow timings include scheduling, execution and "
+            "detection. Never add overlapping evaluation time or call these GPU "
+            "durations. Report metrics, checks and findings can be absent. "
+            "Inspect keys before reading optional fields. Do not infer generation "
+            "counts by multiplying batch size by group size, or identical weights "
+            "from zero logged gradients. For additional evidence, read specific "
+            "fields and "
             "validate IDs. Match the selected step to its run in the comparison "
             "report before reading predictions. Check row keys first: checkpoint "
             "predictions can contain only id and prediction. Join by id to the "

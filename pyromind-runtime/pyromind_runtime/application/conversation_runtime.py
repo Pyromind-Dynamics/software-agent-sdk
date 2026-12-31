@@ -106,6 +106,7 @@ from pyromind_runtime.application.echomind_notices import (
     report_handoff_instruction,
     visible_chat_event,
     visible_chat_snapshot,
+    workflow_elapsed_ms,
 )
 from pyromind_runtime.application.echomind_observability import (
     CHECKPOINT_ACTIVITY_NAMES,
@@ -22212,16 +22213,12 @@ def _baseline_timing(
     if len(matches) != 1 or matches[0].status != "succeeded":
         return {}
     task = matches[0]
-    try:
-        start = datetime.fromisoformat(task.submitted_at)
-        end = datetime.fromisoformat(task.updated_at)
-        if start.tzinfo is None or end.tzinfo is None or end < start:
-            return {}
-    except ValueError:
+    elapsed = workflow_elapsed_ms(task)
+    if elapsed is None:
         return {}
     return {
         "baseline_timing": {
-            "submission_to_observation_ms": round((end - start).total_seconds() * 1000),
+            "submission_to_observation_ms": elapsed,
             "scope": "Includes scheduling, execution and detection. "
             "Do not add inference or poll task lists for this duration.",
         }

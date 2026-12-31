@@ -649,3 +649,68 @@ async def test_training_continuation_keeps_data_receipts_and_checks_local_eviden
     service = Preparations(case.preparations)
     with pytest.raises(ValueError, match="inside Train"):
         service.set_iteration_plan(case.owner, request, case.policy, state.revision)
+
+
+def test_review_timing_requires_a_matching_workflow_attempt(deferred_plan_case):
+    from pyromind_runtime.domain.snapshot import ExternalTaskState
+
+    case = deferred_plan_case
+    run = case.runs[0].model_copy(update={"platform_task_id": "4888"})
+    snap = case.store.load_snapshot()
+    task = ExternalTaskState.model_validate(
+        {
+            "task_id": "4888",
+            "x_cluster": "test",
+            "kind": "workflow_run",
+            "status": "succeeded",
+            "submitted_at": "2027-01-01T01:00:00+08:00",
+            "updated_at": "2026-12-31T17:01:01Z",
+            "correlation": {
+                "type": "main",
+                "task_kind": "workflow_run",
+                "cluster": "test",
+                "conversation_id": snap.conversation_id,
+                "execution": {
+                    "project_id": run.project_id,
+                    "plan_sequence": run.plan_sequence,
+                    "task_id": run.task_id,
+                    "attempt": 1,
+                },
+            },
+        }
+    )
+    for expected, change in [
+        (True, {}),
+        (False, {"plan_attempt": 2}),
+        (False, {"platform_task_id": "4889"}),
+    ]:
+        result = ready_plan_continuation(
+            snap.model_copy(
+                update={
+                    "external_tasks": (
+                        task,
+                        task.model_copy(update={"x_cluster": "wrong"}),
+                    ),
+                    "experiment_executions": (
+                        run.model_copy(update=change),
+                        case.runs[1],
+                    ),
+                }
+            ),
+            case.project,
+            review=True,
+        )
+        assert result
+        evidence = json.loads(result[1].split("\n", 1)[1])
+        assert evidence.get("workflow_timings", []) == (
+            [
+                {
+                    "task_id": run.task_id,
+                    "studio_task_id": "4888",
+                    "plan_sequence": run.plan_sequence,
+                    "submission_to_observation_ms": 61000,
+                }
+            ]
+            if expected
+            else []
+        )
