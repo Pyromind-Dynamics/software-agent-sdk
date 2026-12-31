@@ -20,6 +20,7 @@ from pyromind_runtime.application.plan_execution import (
 )
 from pyromind_runtime.application.plan_task_update import (
     PlanTaskUpdate,
+    evaluation_plan_rows,
     initial_plan_text,
     update_plan_task,
 )
@@ -65,6 +66,34 @@ def project():
             },
         }
     )
+
+
+def test_eval_preflight_projects_a_previous_ledger_without_reusing_old_results(project):
+    old = json.loads(initial_plan_text(project))
+    old["runtime"].update(
+        plan_sequence=1, tasks={"old": {"business_status": "completed"}}
+    )
+    old["plan"]["tasks"] = [{"id": "old", "stage_id": "tr", "name": "Earlier"}]
+    text = json.dumps(old)
+    with pytest.raises(ValueError, match="not in the approved"):
+        read_plan_tasks(text, project)
+    rows = evaluation_plan_rows(text, project)
+    assert rows == read_plan_tasks(initial_plan_text(project), project)
+    assert evaluation_plan_rows(initial_plan_text(project), project) == rows
+    for patch in (
+        {"project_id": "other"},
+        {"conversation_id": "other"},
+        {"plan_sequence": 3},
+        {"plan_sequence": True},
+        {"tasks": {"train": {"business_status": "completed"}}},
+    ):
+        with pytest.raises(ValueError):
+            evaluation_plan_rows(
+                json.dumps({**old, "runtime": {**old["runtime"], **patch}}), project
+            )
+    del old["runtime"]["conversation_id"]
+    with pytest.raises(ValueError, match="Cannot identify"):
+        evaluation_plan_rows(json.dumps(old), project)
 
 
 @pytest.fixture

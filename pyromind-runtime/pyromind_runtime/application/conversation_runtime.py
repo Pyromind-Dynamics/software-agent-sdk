@@ -239,6 +239,7 @@ from pyromind_runtime.application.plan_execution import (
 )
 from pyromind_runtime.application.plan_task_update import (
     PlanTaskUpdate,
+    evaluation_plan_rows,
     initial_plan_text,
     update_plan_task,
 )
@@ -2352,7 +2353,7 @@ class ConversationRuntime:
                 active.handle, PLAN_PATH, context, max_bytes=PLAN_DOCUMENT_MAX_BYTES
             )
             if text:
-                rows = read_plan_tasks(text, project)
+                rows = evaluation_plan_rows(text, project)
                 rows = await self._plan_rows_for_execution(
                     project, store, rows, context
                 )

@@ -17,6 +17,7 @@ from pyromind_runtime.application.plan_execution import (
     merge_runtime_task,
     platform_output_directories,
     platform_results_ready,
+    read_plan_tasks,
     validate_plan_size,
     validate_plan_write,
     validate_train_blocks,
@@ -120,6 +121,33 @@ def _serialize_ledger(document: dict) -> str:
     if len(text.encode()) > PLAN_DOCUMENT_MAX_BYTES:
         return json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n"
     return text
+
+
+def evaluation_plan_rows(text: str, project: ProjectView) -> list:
+    """An Eval-only revision may submit before the first record_plan_task."""
+    document = json.loads(text)
+    header = document.get("runtime") if isinstance(document, dict) else None
+    if isinstance(header, dict) and "plan_sequence" in header:
+        sequence = header["plan_sequence"]
+        if (
+            type(sequence) is not int
+            or not 0 < sequence <= project.plan_sequence
+            or header.get("project_id", project.project_id) != project.project_id
+            or header.get("conversation_id", project.conversation_id)
+            != project.conversation_id
+        ):
+            raise ValueError(
+                "Workflow ledger belongs to a different Project or revision"
+            )
+        if sequence < project.plan_sequence:
+            # Apply exactly the task writer's ownership and collision checks
+            # in memory. Only a later confirmed task update may write the file.
+            projected = _ledger(text, project)
+            if projected["runtime"].get("plan_sequence") != project.plan_sequence:
+                raise ValueError("Cannot identify the previous workflow ledger")
+            text = _serialize_ledger(projected)
+            validate_plan_write(text, project)
+    return read_plan_tasks(text, project)
 
 
 def initial_plan_text(project: ProjectView) -> str:
