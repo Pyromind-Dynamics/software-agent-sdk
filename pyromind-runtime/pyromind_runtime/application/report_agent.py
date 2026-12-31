@@ -227,6 +227,8 @@ async def prepare_report_outputs(
         if output != primary and output.name not in bound_outputs
     ]
     accepted: dict[str, str] = {}
+    submission_pending = False
+    write_started = False
     inspected_paths: set[str] = set()
     last_error: InvalidPlanDelivery | None = None
     evidence_storage_failure: EvaluationStorageUnavailableError | None = None
@@ -278,6 +280,7 @@ async def prepare_report_outputs(
         return path
 
     def execute(method: str, args: JsonObject, metrics: JsonObject) -> JsonObject:
+        nonlocal write_started
         if method in {"list_evidence", "read_evidence"}:
             workspace_path = scope_path(args.get("path"))
             path = to_storage_api_path(workspace_path)
@@ -414,12 +417,13 @@ async def prepare_report_outputs(
         if is_current is not None and not is_current():
             return {"error": "delivery_superseded"}
         count_storage_request(metrics)
+        write_started = True
         storage.write(to_storage_api_path(report_path), payload)
         accepted.update(mapped)
         return {"accepted": True}
 
     async def tool(method: str, args: JsonObject) -> JsonObject:
-        nonlocal last_error, evidence_storage_failure, superseded
+        nonlocal last_error, evidence_storage_failure, superseded, submission_pending
         if method not in {"list_evidence", "read_evidence", "submit_report"}:
             return {"error": "Unknown report tool"}
         metrics: JsonObject = {"storage_request_count": 0, "cache_hit": False}
@@ -436,6 +440,10 @@ async def prepare_report_outputs(
         ):
             superseded = True
             return measured({"error": "delivery_superseded"})
+        if method == "submit_report":
+            if submission_pending and not accepted:
+                return measured({"error": "report_submission_unconfirmed"})
+            submission_pending = True
         on_tool(method)
         try:
             result = await asyncio.to_thread(execute, method, args, metrics)
@@ -527,6 +535,11 @@ async def prepare_report_outputs(
             # Transport exceptions can carry a signed download URL.
             return measured({"error": "storage_unavailable"})
         finally:
+            # A cancelled to_thread call can still reach storage after return.
+            if method == "submit_report" and not write_started:
+                caller = asyncio.current_task()
+                if caller and not caller.cancelling():
+                    submission_pending = False
             on_tool(None)
 
     role = ROLES[str((run.stage_snapshot or {}).get("kind"))]
@@ -767,7 +780,20 @@ async def prepare_report_outputs(
                 done, _ = await asyncio.wait({delivery}, timeout=3)
                 if not done and not await asyncio.to_thread(is_current):
                     return None
-            await delivery
+            try:
+                await delivery
+            except TimeoutError as exc:
+                # The runner may expire during cleanup after a successful write.
+                # A thread handling a submission may also still be running.
+                if not accepted:
+                    if last_error and not submission_pending:
+                        raise last_error from exc
+                    code = (
+                        "report_submission_unconfirmed"
+                        if submission_pending
+                        else "runner_deadline"
+                    )
+                    raise InvalidPlanDelivery(code) from exc
         finally:
             if not delivery.done():
                 delivery.cancel()
@@ -777,6 +803,8 @@ async def prepare_report_outputs(
     if superseded:
         return None
     if not accepted:
+        if submission_pending:
+            raise InvalidPlanDelivery("report_submission_unconfirmed")
         if (
             evidence_storage_failure is not None
             and not inspected_paths

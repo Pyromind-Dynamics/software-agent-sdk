@@ -10532,6 +10532,9 @@ class ConversationRuntime:
                     except InvalidPlanDelivery as exc:
                         error_code = exc.code
                         error_field = exc.field
+                        if error_code == "runner_deadline":
+                            retry_reason = error_code
+                            continue
                         break
                     except (EvaluationStorageMissingError, FileNotFoundError):
                         error_code = "missing_output"

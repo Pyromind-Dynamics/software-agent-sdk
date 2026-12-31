@@ -195,8 +195,9 @@ async def test_new_bound_outputs_retry_once_without_looping_on_unchanged_evidenc
     assert register.await_count == 2
 
 
+@pytest.mark.parametrize("timeout_after_write", [False, True, "unknown"])
 async def test_missing_predictions_feedback_can_be_corrected_with_existing_evidence(
-    report_delivery_setup, tmp_path
+    report_delivery_setup, tmp_path, timeout_after_write
 ):
     _, _, active, task, run, _ = report_delivery_setup
     snapshots = FileArtifactSnapshots(tmp_path / "evidence")
@@ -212,6 +213,8 @@ async def test_missing_predictions_feedback_can_be_corrected_with_existing_evide
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(payload)
         written.append(target)
+        if timeout_after_write == "unknown":
+            raise TimeoutError
 
     storage = Mock(
         spec=EvaluationStorage,
@@ -237,11 +240,19 @@ async def test_missing_predictions_feedback_can_be_corrected_with_existing_evide
         assert feedback["unresolved_output_names"] == ["predictions"]
         assert "submit_report again with outputs mapping" in feedback["expected"]
         assert not written
-        assert await tool(
-            "submit_report", {"report": body, "outputs": {"predictions": source}}
-        ) == {"accepted": True}
+        args = {"report": body, "outputs": {"predictions": source}}
+        result = await tool("submit_report", args)
+        if timeout_after_write == "unknown":
+            assert result["error"] == "storage_unavailable"
+            assert (await tool("submit_report", args))[
+                "error"
+            ] == "report_submission_unconfirmed"
+            raise TimeoutError
+        assert result == {"accepted": True}
+        if timeout_after_write:
+            raise TimeoutError
 
-    outputs = await prepare_report_outputs(
+    delivery = prepare_report_outputs(
         Mock(spec=ProjectReportAgent, prepare_project_report=prepare),
         active.handle,
         active.context,
@@ -252,6 +263,17 @@ async def test_missing_predictions_feedback_can_be_corrected_with_existing_evide
         (),
         lambda _: None,
     )
+    if timeout_after_write == "unknown":
+        from pyromind_runtime.application.plan_artifact_delivery import (
+            InvalidPlanDelivery,
+        )
+
+        with pytest.raises(InvalidPlanDelivery) as error:
+            await delivery
+        assert error.value.code == "report_submission_unconfirmed"
+        assert len(written) == 1
+        return
+    outputs = await delivery
     assert outputs is not None and outputs["predictions"] == source
     assert len(written) == 1
     assert json.loads(written[0].read_bytes())["source"] == {"platform_task_id": "2095"}

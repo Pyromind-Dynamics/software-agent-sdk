@@ -20,6 +20,8 @@ from pyromind_runtime.ports.storage import EvaluationStorage
     ("terminal_code", "submission", "expected_code", "expected_field"),
     [
         (None, "none", "delivery_incomplete", None),
+        ("timeout", "none", "runner_deadline", None),
+        ("timeout", "invalid", "invalid_report", "schema_version"),
         ("delivery_incomplete", "none", "delivery_incomplete", None),
         ("model_error", "none", "model_error", None),
         ("model_aborted", "none", "model_aborted", None),
@@ -59,6 +61,8 @@ async def test_report_failure_preserves_the_actual_terminal_or_validation_error(
         if submission != "none":
             result = await tool("submit_report", {"report": {}})
             assert "error" in result
+        if terminal_code == "timeout":
+            raise TimeoutError
         if terminal_code:
             raise ProjectReportError(terminal_code)
 
