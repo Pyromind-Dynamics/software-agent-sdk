@@ -228,6 +228,8 @@ def test_sft_followup_requires_explicit_placeholder_and_final_selection(
         review=True,
     )
     assert dialogue and dialogue[0].startswith("iteration-review:")
+    assert "hashing weight files unless" in dialogue[1]
+    assert "Do not infer unique prompt coverage" in dialogue[1]
     for notice in (instruction, dialogue[1]):
         assert "top-level training_method" in notice
         assert "training_method=rule_rl" in notice and "rubric_rl" in notice
