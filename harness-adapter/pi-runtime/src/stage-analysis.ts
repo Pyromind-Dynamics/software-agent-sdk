@@ -42,6 +42,7 @@ Artifacts
   dataset_analysis: "Summarize the train and validation splits, their reported counts and distributions, and any missing checks.",
   train_analysis: "Summarize the training outcome, checkpoint evidence, and any missing checks. " +
     "Use verified_training for bound platform completion and observed checkpoints, even when a model-only delivery has no metrics. " +
+    "Report submission_to_observation_ms when available as workflow wall time including platform waits. Never infer optimizer time from it or step count from file names. " +
     "Describe counts as a snapshot at Train analysis time. Distinguish observed_checkpoints from observed_ready_checkpoints and observed_preparing_checkpoints. " +
     "Only name steps in ready_steps as ready. Zero observations do not prove that no checkpoints were saved. " +
     "A ready checkpoint can enter evaluation. Distinguish the training output from the selected model. Leave ranking and current progress to Eval.",

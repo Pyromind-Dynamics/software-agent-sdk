@@ -433,12 +433,17 @@ def test_training_analysis_binds_completion_and_only_ready_steps_to_this_run():
         {
             "platform_task_id": "4099",
             "platform_status": "succeeded",
+            "submission_to_observation_ms": 3_600_000,
             "observed_checkpoints": 2,
             "observed_preparing_checkpoints": 1,
             "observed_ready_checkpoints": 1,
             "ready_steps": [132],
         }
     ]
+    for invalid in ("invalid", "2026-12-26T01:00:00", "2026-12-25T23:00:00Z"):
+        bad = task.model_copy(update={"updated_at": invalid})
+        (fact,) = verified_training_facts(job, (run,), (bad,), events, "here")
+        assert "submission_to_observation_ms" not in fact
     many = [{**ready, "step": i} for i in range(160)]
     (bounded,) = verified_training_facts(job, (run,), (task,), many, "here")
     assert (

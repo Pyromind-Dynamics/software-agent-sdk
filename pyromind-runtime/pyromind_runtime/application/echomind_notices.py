@@ -2,7 +2,6 @@ import hashlib
 import json
 import math
 from collections.abc import Iterator
-from datetime import datetime
 from pathlib import PurePosixPath
 from urllib.parse import urlencode
 
@@ -19,7 +18,6 @@ from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.snapshot import (
     ConversationSnapshot,
-    ExternalTaskState,
     TimelineMessage,
 )
 from pyromind_runtime.domain.versions import ArtifactVersion
@@ -346,17 +344,6 @@ def report_handoff_instruction(
     )
 
 
-def workflow_elapsed_ms(task: ExternalTaskState) -> int | None:
-    try:
-        start = datetime.fromisoformat(task.submitted_at)
-        end = datetime.fromisoformat(task.updated_at)
-        if start.tzinfo is None or end.tzinfo is None or end < start:
-            return None
-    except ValueError:
-        return None
-    return round((end - start).total_seconds() * 1000)
-
-
 def _workflow_timings(
     snapshot: ConversationSnapshot, project: ProjectView
 ) -> list[dict]:
@@ -391,7 +378,7 @@ def _workflow_timings(
             or (ref.task_id, ref.plan_sequence, ref.attempt, task.task_id) not in bound
         ):
             continue
-        if (elapsed := workflow_elapsed_ms(task)) is not None:
+        if (elapsed := task.submission_to_observation_ms()) is not None:
             timings.append(
                 {
                     "task_id": ref.task_id,

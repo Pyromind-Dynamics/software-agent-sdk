@@ -220,7 +220,7 @@ def verified_training_facts(
     if job.role != "train_analysis" or not cluster:
         return []
     successful = {
-        item.task_id
+        item.task_id: item
         for item in tasks
         if item.kind == "workflow_run"
         and item.x_cluster == cluster
@@ -235,6 +235,7 @@ def verified_training_facts(
             or run.stage_id != job.stage_id
             or run.role_id != "main"
             or run.state != "succeeded"
+            or not run.platform_task_id
             or run.platform_task_id not in successful
         ):
             continue
@@ -255,9 +256,15 @@ def verified_training_facts(
                 ready.add(step)
             elif row.get("status") in {"waiting", "running"}:
                 preparing.add(step)
+        elapsed = successful[run.platform_task_id].submission_to_observation_ms()
         facts.append(
             {
                 "platform_task_id": run.platform_task_id,
+                **(
+                    {"submission_to_observation_ms": elapsed}
+                    if elapsed is not None
+                    else {}
+                ),
                 "platform_status": "succeeded",
                 "observed_checkpoints": len(ready | preparing),
                 "observed_ready_checkpoints": len(ready),

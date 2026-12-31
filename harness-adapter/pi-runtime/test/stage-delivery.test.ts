@@ -636,6 +636,7 @@ for (const nested of [false, true]) test(
 test("train analysis separates observed, preparing and ready checkpoints before Eval selection", async t => {
   const { config } = await fixture(t, (_body, response) => text(response, ""));
   const { instruction } = await stageModel({ model: config.model, role: "train_analysis" });
+  assert.match(instruction, /submission_to_observation_ms.*platform waits/);
   assert.match(instruction, /snapshot at Train analysis time/);
   assert.match(instruction, /observed_checkpoints.+observed_ready_checkpoints.+observed_preparing_checkpoints/);
   assert.match(instruction, /Only name steps in ready_steps as ready/);

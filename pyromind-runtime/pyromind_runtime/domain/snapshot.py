@@ -304,6 +304,16 @@ class ExternalTaskState(ContractModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    def submission_to_observation_ms(self) -> int | None:
+        try:
+            start = datetime.fromisoformat(self.submitted_at)
+            end = datetime.fromisoformat(self.updated_at)
+            if start.tzinfo is None or end.tzinfo is None or end < start:
+                return None
+        except ValueError:
+            return None
+        return round((end - start).total_seconds() * 1000)
+
     def workflow_completion_text(self) -> str | None:
         labels = {
             "succeeded": "已完成",
