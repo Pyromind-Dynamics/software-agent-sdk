@@ -38,8 +38,7 @@ Frozen Reward 同样由 Watch 自动绑定。所有 checkpoint 在同一 Eval �
 仅当计划明确包含独立测试时，选模完成后再用 `run_checkpoint_eval` 评测选中模型。
 仅已批准的历史 Frozen Reward 计划可沿用原有的 [Studio 选模任务](../../frozen-reward-evaluation/SKILL.md)。
 工作流准备好且属于用户已授权的任务范围时，校验后直接提交；无需等待 Runtime 将任务标为就绪。
-已启动的 Project 任务修复后将新 attempt 写入账本，在同一轮继续提交。下一次终端调用会同步最新账本；
-不要编写“未调度到当前轮”或“新 attempt 上下文尚未就绪就退出”的判断。
+尚未创建作业或已核实未受理时，用 `record_plan_task` 将原 attempt 恢复为 `in_progress`，复用相容的 Watch。已受理的作业先跟踪原 ID，确认失败后重试才递增 attempt。下一次终端调用会同步账本。
 
 提交前保存脚本、配置和已知产物目录。返回真实 task_id 后保存回执并简报进度，
 终态回调后核验结果并继续原目标。Prepare Init 只核验 `prepare-init.json` 和对应产物，只有已启动的 Project 任务更新执行账本。
@@ -50,8 +49,8 @@ Frozen Reward 同样由 Watch 自动绑定。所有 checkpoint 在同一 Eval �
 
 ## GRPO 独立读取检查
 
-仅在计划要求且授权覆盖独立运行真实样本时执行。仅获调试授权的任务沿用 [debug-workflow](../../debug-workflow/SKILL.md) 的 `test_mode=True`、`workflow_debug` 和 DebugBudget。测试模式可能成功但读取 0 行，不要反复换文件重试或自动升级成真实执行。
+按需在授权和预算内运行。检查结果只覆盖实测路径，只有同样影响正式图的问题才阻止训练。仅获调试授权时沿用 [debug-workflow](../../debug-workflow/SKILL.md) 的 `test_mode=True`、`workflow_debug` 和 DebugBudget。
 
 1. 另存小图，只连接已审数据读取器、Dataset、冻结 Reward 配置与 `ModelValidateGRPODataloaderNode`，不含训练节点。沿用原训练集，按授权设置小的正数 `limit`（如 2），`rollout_size` 对齐计划的 `num_generations`。检查不同标签的样本，保留独立预览路径。先对齐已审 `training_data.collator_entry`。未声明自定义入口时保留 Vision 的 DatasetExtra 节点并省略显式 `grpo_collator_entry`，不要把默认字符串写成覆盖值。
 2. 对该独立文件调用 `validate_workflow_dsl(dsl_path=reader_path, test_mode=False)`。仅使用本次校验回执和当前会话签名地址，按 workflow-execution 的 SDK 流程提交一次。调用 `submit_validated_workflow(client, validated_workflow_path, dsl_path=reader_path, out_id=json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["workflow_run"])`。不传调试预算，不占用 Train 的 project_task_out_id、attempt 或 Watch。等待终态，先核验已有任务再考虑重试。
-3. 在当前签名工作流终态回调中调用 `sdk_query(operation="inspect_workflow_task", task_id=studio_task_id)`。优先核对 `nodes[].grpo_reader.metrics` 的 `total_rows`、`validated_rows`、`rollout_size`，不另取整份任务或日志。0 行表示未验证真实样本，缺失字段表示未知。`source="inferred_ports"` 只供排查，不能作为校验通过的依据。另用已有校验回执与工作流核实读取节点身份。实际行数须覆盖约定样本，Vision 还要检查 `grpo_collator_loaded`、`grpo_collator_invoked` 均为真。结合预览确认图片顺序、答案隔离、各模拟 rollout 与标注的对应关系。证据不足时停止推进并排查，不自动重投。模拟结果不能证明真实训练效果。正式训练单独校验并绑定计划与 Watch。
+3. 终态回调用 `sdk_query(operation="inspect_workflow_task", task_id=studio_task_id)`，对照校验回执核实节点和 `nodes[].grpo_reader.metrics` 的 `total_rows`、`validated_rows`、`rollout_size`。读取 0 行、字段缺失或 `source="inferred_ports"` 均无法证明样本校验通过，不自动重投。Vision 另核对 `grpo_collator_loaded`、`grpo_collator_invoked` 和图片顺序。预览只核对答案隔离与模拟 rollout 的标注对应关系。正式训练单独校验并绑定 Watch。

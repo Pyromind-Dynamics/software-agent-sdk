@@ -282,11 +282,17 @@ class TrainingDataSpec(BaseModel):
         ]
 
 
-def verify_training_data(spec: TrainingDataSpec, mount: str) -> dict:
+def verify_training_data(
+    spec: TrainingDataSpec,
+    mount: str,
+    *,
+    reviewed_fields: dict[str, str] | None = None,
+) -> dict:
     return runpy.run_path(str(VERIFIER))["verify_existing_splits"](
         spec.mounted_splits(mount),
         Path(mount),
         train_fields=spec.train_fields,
+        reviewed_fields=reviewed_fields,
         split_unit=spec.split_unit,
         decode_images=True,
         group_fields=spec.group_fields,

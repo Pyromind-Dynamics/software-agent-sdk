@@ -2,6 +2,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { isRecord } from "./protocol.js";
 
 // An inbound relay has its own task boundary, including a delta synchronized
 // immediately before a platform callback. The two logs remain independent.
@@ -97,6 +98,7 @@ const optional: Record<string, string> = {
 // This is a view over the current capability ceiling. A search cannot register
 // tools, perform RPCs, or expose a definition from a different task or phase.
 export class ExecutionCatalog {
+  private eligible = new Set<string>();
   private available = new Set<string>();
   private loaded = new Set<string>();
 
@@ -107,28 +109,42 @@ export class ExecutionCatalog {
 
   reset(available: string[]) {
     const eligible = this.preload ? [...available].sort() : available;
+    this.eligible = new Set(eligible);
     this.available = new Set(eligible.filter(name => Object.hasOwn(optional, name) &&
-      !(this.preload && (name === "get_available_gpu" || name === "get_project_reward"))));
+      !(this.preload && ["get_available_gpu", "get_project_reward", "sdk_describe"].includes(name))));
     this.loaded.clear();
     return eligible.filter(name => name === "tool_search" ? this.available.size > 0 : !this.available.has(name));
   }
 
   hidden(name: string) { return this.available.has(name) && !this.loaded.has(name); }
 
+  private activeMatches(pi: ExtensionAPI, terms: string[]) {
+    const active = pi.getActiveTools().filter(name => name !== "tool_search" && this.eligible.has(name));
+    const exact = active.filter(name => terms.includes(name));
+    if (exact.length) return exact;
+    const schemas = new Map(pi.getAllTools().map(tool => [tool.name, tool.parameters]));
+    return active.filter(name => {
+      const parameters = schemas.get(name);
+      const fields = isRecord(parameters) && isRecord(parameters.properties) ? parameters.properties : {};
+      const operations = isRecord(fields.operation) && Array.isArray(fields.operation.enum) ? fields.operation.enum : [];
+      return [name, optional[name], ...Object.keys(fields), ...operations].some(value =>
+        typeof value === "string" && terms.some(term => value.toLowerCase().includes(term)));
+    });
+  }
+
   install(pi: ExtensionAPI) {
     pi.registerTool({
       name: "tool_search", label: "Find project tools",
-      description: "Load optional project tools by name or keyword for this task. Use * to list available names. Call tools separately after loading.",
+      description: "Find active tools by name, operation or parameter. Load optional project tools by name or keyword. Use * to list optional names. Call tools separately.",
       parameters: Type.Object({ query: Type.String({ minLength: 1, maxLength: 240 }) }),
       execute: async (_id, { query }) => {
         const stats = this.metrics.searches;
         const names = [...this.available];
         const q = query.trim().toLowerCase();
-        const terms = q.split(/[\s,，]+/).filter(Boolean);
+        const terms = q.split(/[\s,，、/]+/).filter(Boolean);
         const found = names.includes(q) ? [q] : names.filter(name =>
           terms.some(t => (name + " " + optional[name]).toLowerCase().includes(t)));
-        // A primary tool can already be callable but absent from the optional catalog.
-        const active = pi.getActiveTools().filter(name => name !== "tool_search" && terms.includes(name));
+        const active = q === "*" || names.includes(q) ? [] : this.activeMatches(pi, terms);
         const matches = q === "*" ? [] : [...new Set([...found.slice(0, 4), ...active.slice(0, 4)])];
         const add = matches.filter(name => this.available.has(name) && !this.loaded.has(name));
         if (add.length) {

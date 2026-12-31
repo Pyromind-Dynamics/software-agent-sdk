@@ -390,6 +390,14 @@ def test_echomind_loads_domain_guidance_on_demand(model):
     from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 
     profile = ECHOMIND_PRODUCT_PROFILE.for_model(model)
+    relay = profile.session_relay
+    assert relay is not None
+    assert "research-methodology" in relay.skill_allowlist
+    main = " ".join(relay.system_prompt.split())
+    assert (
+        "read research-methodology at its listed location in the first tool batch"
+        in main
+    )
     assert "Use read to inspect images directly" in profile.instructions
     for prompt, skills in (
         (profile.instructions, profile.skill_allowlist),
@@ -404,6 +412,7 @@ def test_echomind_loads_domain_guidance_on_demand(model):
         for name in (
             "model-evaluation-preparation",
             "inference-evaluation",
+            "research-methodology",
         ):
             assert name in skills
             assert name not in prompt
@@ -871,6 +880,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "label-studio",
         "inference-evaluation",
         "avi-baseline-evaluation",
+        "research-methodology",
         "frozen-reward-evaluation",
         "generate-workflow-dsl",
         "training-resource-config",
@@ -937,6 +947,7 @@ def test_frozen_bundle_includes_preparation_and_role_skill_assets():
     }
     assert ".agents/skills/model-evaluation-preparation/workflow-nodes.json" in targets
     assert ".agents/skills/avi-baseline-evaluation/SKILL.md" in targets
+    assert ".agents/skills/research-methodology/SKILL.md" in targets
 
 
 def test_execution_capabilities_are_profile_owned_and_cannot_be_model_supplied():
@@ -993,6 +1004,9 @@ def test_shared_execution_rules_do_not_dispatch_on_agent_or_role_names():
     for filename in (
         "application/conversation_runtime.py",
         "application/experiments.py",
+        "application/plan_execution.py",
+        "application/plan_task_update.py",
+        "application/project_memory.py",
         "application/snapshot_projector.py",
         "infrastructure/sql_preparation.py",
         "infrastructure/file_product_store.py",
@@ -1016,6 +1030,27 @@ def test_shared_execution_rules_do_not_dispatch_on_agent_or_role_names():
                 if isinstance(value, ast.Constant) and isinstance(value.value, str)
             }
             assert not (discriminants and literals & names), (path, node.lineno)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "pyromind-runtime/pyromind_runtime/application/preparation.py",
+        "pyromind-common/pyromind_common/platform/workflows.py",
+        "pyromind-common/pyromind_common/platform/training_data.py",
+    ],
+)
+def test_training_input_checks_are_independent_of_agent_identity(source):
+    # Input roles (dataset, model) describe the data. Agent selection belongs
+    # to the profile and must not be consulted to validate a training graph.
+    identity = {"profile", "profile_id", "scenario", "agent", "agent_id", "role_id"}
+    for node in ast.walk(ast.parse((ROOT / source).read_text())):
+        if isinstance(node, (ast.If, ast.IfExp, ast.Compare)):
+            test = node if isinstance(node, ast.Compare) else node.test
+            for value in ast.walk(test):
+                if isinstance(value, (ast.Name, ast.Attribute)):
+                    key = value.id if isinstance(value, ast.Name) else value.attr
+                    assert key not in identity, (source, value.lineno)
 
 
 def test_preparation_exposes_only_review_state_and_catalog():

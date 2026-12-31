@@ -26,7 +26,14 @@ from pyromind_common.platform.inspection import inspect_workflow_task
 from pyromind_common.platform.training_data import VERIFIER
 
 
-Name = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_.]{0,149}$")]
+NAME_PATTERN = r"^[A-Za-z_][A-Za-z0-9_.]{0,149}$"
+Name = Annotated[str, Field(pattern=NAME_PATTERN)]
+Search = Annotated[str, Field(max_length=128, pattern=r"\S")]
+_ORIGINAL_CLIENTS = (
+    "pyromind_sdk.client.studio.",
+    "pyromind_sdk.client.evaluation.",
+    "pyromind_sdk.client.models.",
+)
 
 
 def enabled(feature: str, conversation: str) -> bool:
@@ -36,9 +43,20 @@ def enabled(feature: str, conversation: str) -> bool:
 
 class Describe(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
-    symbols: list[Name] = Field(min_length=1, max_length=12)
+    symbols: list[Name] = Field(default_factory=list, max_length=12)
+    query: Search | None = Field(
+        default=None, description="Search names, fields or error text. Use * to browse."
+    )
     source: bool = False
-    offset: int = Field(default=0, ge=0, le=100000)
+    offset: int = Field(
+        default=0, ge=0, le=100000, description="Resume with the returned next_offset."
+    )
+
+    @model_validator(mode="after")
+    def inputs(self) -> Self:
+        if bool(self.symbols) == bool(self.query) or (self.query and self.source):
+            raise ValueError("Use query to search or symbols for details and source")
+        return self
 
 
 class Query(BaseModel):
@@ -54,6 +72,14 @@ class Query(BaseModel):
         "inspect_workflow_task",
     ]
     names: list[Name] = Field(default_factory=list, max_length=16)
+    query: Search | None = Field(
+        default=None,
+        description="get_node_info only. Search by node name, category, input "
+        "field or keyword. Use * to browse or names for exact schemas.",
+    )
+    offset: int = Field(
+        default=0, ge=0, le=100000, description="Next offset for a node search only."
+    )
     task_id: str | None = Field(
         default=None,
         pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}$",
@@ -74,8 +100,13 @@ class Query(BaseModel):
             self.out_id
         ):
             raise ValueError("Receipt lookups require the original signed out_id")
-        if (self.operation == "get_node_info") != bool(self.names):
-            raise ValueError("Specify names for get_node_info only")
+        if self.operation == "get_node_info":
+            if bool(self.names) == bool(self.query):
+                raise ValueError("Provide either names or a search query")
+        elif self.names or self.query:
+            raise ValueError("Specify names or query for get_node_info only")
+        if self.offset and not self.query:
+            raise ValueError("Specify offset for a node search only")
         self.names = sorted(set(self.names))
         return self
 
@@ -83,12 +114,10 @@ class Query(BaseModel):
 TOOLS = {
     "sdk_describe": (
         Describe,
-        "Batch offline source lookup for packaged helpers and "
-        "SDK. Pass symbols such as "
-        "pyromind_common.platform.preparation.prepare_pipeline, "
-        "PipelineOptions, StudioClient.get_task. Use "
-        "source=true for code. Use terminal mode=sdk_local for "
-        "dynamic signatures or user files.",
+        "Offline search of the installed platform SDK and bundled helpers. "
+        "Use query (e.g. 'prediction init') to find definitions. Use symbols "
+        "(e.g. ['StudioClient.get_task']) for signatures, fields and optional "
+        "source=true. The static index does not cover every dynamic API.",
     ),
     "sdk_query": (
         Query,
@@ -102,8 +131,9 @@ TOOLS = {
         "only for RL iterations of an active Project (exact task_prompt "
         "before review or approved Reward and prediction "
         "metadata). checkpoint_status reads recorded state. Use attempts[].id "
-        "as attempt_id for run_checkpoint_eval inspect. get_node_info requires "
-        "names. For uncertain submissions only, list_tasks_by_out_id/list_jobs "
+        "as attempt_id for run_checkpoint_eval inspect. get_node_info accepts "
+        "query for discovery or names for schemas. For uncertain submissions "
+        "only, list_tasks_by_out_id/list_jobs "
         "require the original signed out_id. For managed echomind-eval-* keys use "
         "checkpoint_status. A missing receipt or failed query "
         "never authorizes resubmission.",
@@ -119,15 +149,30 @@ def _sdk_files(digest: str) -> dict[str, bytes]:
         return {
             name: archive.read(name)
             for name in archive.namelist()
-            if name
-            in {
-                "pyromind_sdk/client/studio.py",
-                "pyromind_sdk/client/evaluation.py",
-                "pyromind_sdk/client/models.py",
-                "pyromind_sdk/client/__init__.py",
-                "pyromind_sdk/__init__.py",
-            }
+            if name in {"pyromind_sdk/__init__.py", "pyromind_sdk/client/__init__.py"}
+            or re.fullmatch(r"pyromind_sdk/client/[a-zA-Z]\w*\.py", name)
         }
+
+
+def _validation_errors(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    """Only literal errors from direct argument guards, without executing the SDK."""
+    messages: list[str] = []
+    for stmt in node.body:
+        if not isinstance(stmt, ast.If) or len(stmt.body) != 1:
+            continue
+        guard = stmt.body[0]
+        if not isinstance(guard, ast.Raise) or not isinstance(guard.exc, ast.Call):
+            continue
+        call = guard.exc
+        if (
+            isinstance(call.func, ast.Name)
+            and call.func.id == "ValueError"
+            and call.args
+            and isinstance(call.args[0], ast.Constant)
+            and isinstance(call.args[0].value, str)
+        ):
+            messages.append(call.args[0].value[:240])
+    return messages[:3]
 
 
 @lru_cache(maxsize=2)
@@ -149,6 +194,8 @@ def _definitions(sources: tuple[tuple[str, bytes], ...]) -> dict[str, dict[str, 
                 "line": node.lineno,
                 "source": "\n".join(lines[node.lineno - 1 : node.end_lineno]),
             }
+            if doc := ast.get_docstring(node):
+                row["summary"] = doc.splitlines()[0][:160]
             if isinstance(node, ast.ClassDef):
                 row["fields"] = [
                     item.target.id
@@ -161,6 +208,8 @@ def _definitions(sources: tuple[tuple[str, bytes], ...]) -> dict[str, dict[str, 
                         record(key, item)
             else:
                 row["signature"] = f"{node.name}({ast.unparse(node.args)})"
+                if errors := _validation_errors(node):
+                    row["validation_errors"] = errors
             index[key] = row
 
         for item in ast.parse(raw).body:
@@ -174,6 +223,34 @@ def _definitions(sources: tuple[tuple[str, bytes], ...]) -> dict[str, dict[str, 
         if target in index:
             index[key] = index[target]
     return index
+
+
+def _search_page(
+    query: str, offset: int, entries: list[tuple[str, str, dict[str, Any]]]
+) -> dict[str, Any]:
+    terms = [] if query.strip() == "*" else query.casefold().split()
+    ranked: list[tuple[int, str, dict[str, Any]]] = []
+    for name, context, entry in entries:
+        text = (name + " " + context).casefold()
+        if all(term in text for term in terms):
+            leaf = name.rsplit(".", 1)[-1].casefold()
+            rank = sum(term not in leaf for term in terms)
+            ranked.append((rank, name, entry))
+    ranked.sort(key=lambda hit: (hit[0], hit[1]))
+    # Leave room for metadata in Pi's 6 KiB inline result.
+    budget = 5000
+    matches: list[dict[str, Any]] = []
+    for _, _, entry in ranked[offset : offset + 12]:
+        budget -= len(json.dumps(entry, ensure_ascii=False).encode()) + 2
+        if budget < 0 and matches:
+            break
+        matches.append(entry)
+    end = offset + len(matches)
+    return {
+        "matches": matches,
+        "total": len(ranked),
+        "next_offset": end if end < len(ranked) else None,
+    }
 
 
 def describe(request: Describe) -> dict[str, Any]:
@@ -191,6 +268,21 @@ def describe(request: Describe) -> dict[str, Any]:
         digest.update(name.encode() + b"\0" + source + b"\0")
     hits = _definitions.cache_info().hits
     index = _definitions(tuple(sources.items()))
+    metadata = {
+        "sdk_version": PLATFORM_SDK_VERSION,
+        "index_hit": _definitions.cache_info().hits > hits,
+        "source_sha256": digest.hexdigest(),
+    }
+    if request.query:
+        entries = []
+        for key, row in index.items():
+            if key != row["definition"] or "._" in key:
+                continue
+            hit = {"definition": key}
+            if summary := row.get("summary"):
+                hit["summary"] = summary
+            entries.append((key, row["source"], hit))
+        return {**metadata, **_search_page(request.query, request.offset, entries)}
     result: dict[str, Any] = {}
     for symbol in request.symbols:
         matches = {
@@ -198,14 +290,35 @@ def describe(request: Describe) -> dict[str, Any]:
             for key, row in index.items()
             if key == symbol or key.endswith("." + symbol)
         }
-        if len(matches) != 1:
+        if len(matches) > 1:
+            # Bare names like get_task predate the async clients in this index.
+            original = {
+                key: value
+                for key, value in matches.items()
+                if not key.startswith("pyromind_sdk.client.")
+                or key.startswith(_ORIGINAL_CLIENTS)
+            }
+            if len(original) == 1:
+                matches = original
+        if len(matches) > 1:
+            result[symbol] = {"status": "ambiguous", "candidates": sorted(matches)[:6]}
+            continue
+        if not matches:
+            members = sorted(
+                key
+                for key in index
+                if key.startswith(symbol + ".")
+                and "." not in key[len(symbol) + 1 :]
+                and "._" not in key
+            )
             result[symbol] = {
-                "candidates": sorted(matches)[:6]
+                "status": "module" if members else "not_indexed",
+                "candidates": members[:6]
                 or difflib.get_close_matches(
                     symbol.split(".")[-1],
                     sorted({key.split(".")[-1] for key in index}),
                     n=5,
-                )
+                ),
             }
             continue
         entry = dict(next(iter(matches.values())))
@@ -217,12 +330,7 @@ def describe(request: Describe) -> dict[str, Any]:
                 next_offset=end if end < len(text) else None,
             )
         result[symbol] = entry
-    return {
-        "sdk_version": PLATFORM_SDK_VERSION,
-        "index_hit": _definitions.cache_info().hits > hits,
-        "source_sha256": digest.hexdigest(),
-        "symbols": result,
-    }
+    return {**metadata, "symbols": result}
 
 
 def read_failure(
@@ -288,10 +396,46 @@ def _receipt_result(items: list) -> dict[str, Any]:
     }
 
 
+def _search_nodes(nodes: dict[str, Any], query: str, offset: int) -> dict[str, Any]:
+    entries = []
+    for name, info in nodes.items():
+        if not isinstance(info, dict) or not re.fullmatch(NAME_PATTERN, name):
+            continue
+        hit = {"name": name}
+        for field in ("display_name", "category"):
+            if isinstance(value := info.get(field), str):
+                hit[field] = value[:120]
+        description = info.get("description")
+        context = " ".join(hit.values())
+        inputs = info.get("input")
+        if isinstance(inputs, dict):
+            for section in ("required", "optional"):
+                fields = inputs.get(section)
+                if isinstance(fields, dict):
+                    context += " " + " ".join(fields)
+        if isinstance(description, str):
+            context += " " + description
+        entries.append((name, context, hit))
+    return _search_page(query, offset, entries)
+
+
 def read_platform(client: PyroMindAPIClient, request: Query) -> dict[str, Any]:
     if request.operation == "get_node_info":
+        if request.query:
+            return _search_nodes(
+                client.studio.get_node_info(), request.query, request.offset
+            )
         nodes = client.studio.get_node_info(",".join(request.names))
-        return {"nodes": {k: nodes[k] for k in request.names if k in nodes}}
+        lookup: dict[str, Any] = {
+            "nodes": {k: nodes[k] for k in request.names if k in nodes}
+        }
+        if missing := [k for k in request.names if k not in nodes]:
+            lookup["missing_names"] = missing
+            lookup["next_action"] = (
+                "Search get_node_info with query instead of names. "
+                "Use the returned name, not display_name, for the schema."
+            )
+        return lookup
     if request.task_id:
         if request.operation == "get_task":
             task = client.studio.get_task(request.task_id)

@@ -7,11 +7,13 @@ import { PiAgentRuntime } from "../src/agent-runtime.js";
 import type { JsonObject } from "../src/protocol.js";
 import { eventually, fixture, frame, text } from "./fixtures/no-spin.js";
 
-function commands(response: ServerResponse, ...values: string[]): void {
+function commands(response: ServerResponse, ...values: (string | JsonObject)[]): void {
   response.writeHead(200, { "content-type": "text/event-stream" });
   frame(response, { role: "assistant", tool_calls: values.map((command, index) => ({
     index, id: `terminal-${index}`, type: "function",
-    function: { name: "terminal", arguments: JSON.stringify({ command }) },
+    function: typeof command === "string"
+      ? { name: "terminal", arguments: JSON.stringify({ command }) }
+      : { name: "record_plan_task", arguments: JSON.stringify(command) },
   })) });
   frame(response, {}, "tool_calls");
   response.end("data: [DONE]\n\n");
@@ -22,8 +24,14 @@ async function setup(t: TestContext, respond: (count: number, response: ServerRe
   t.mock.method(process, "exit", () => undefined);
   let count = 0;
   const f = await fixture(t, (_body, response) => respond(++count, response));
-  const state = { pending: false, owner: "main", queries: [] as string[], executed: [] as string[] };
+  const state = { pending: false, owner: "main", queries: [] as string[], executed: [] as string[],
+    updates: [] as JsonObject[] };
   t.mock.method(f.peer, "request", async (method: string, params: JsonObject) => {
+    if (method === "tool.execute") {
+      assert.equal(params.tool_name, "record_plan_task");
+      state.updates.push(params.arguments as JsonObject);
+      return { is_error: false, content: [{ type: "text", text: "Recorded." }], details: params.arguments };
+    }
     assert.equal(method, "external_task.waiting");
     const runId = String(params.run_id);
     state.queries.push(runId);
@@ -37,6 +45,10 @@ async function setup(t: TestContext, respond: (count: number, response: ServerRe
   });
   await runtime.handle("start", {
     ...f.config, await_external_tasks: enabled, tool_allowlist: ["terminal"],
+    ...(dialogue === "project" && {
+      tool_allowlist: ["terminal", "record_plan_task"],
+      tools: [{ name: "record_plan_task", description: "Record progress.", input_schema: { type: "object" } }],
+    }),
     queue_user_messages: dialogue === "project", project_dialogue: dialogue === "project",
     preparation_dialogue: dialogue === "preparation",
   });
@@ -77,6 +89,31 @@ test("native wait ends after SDK submission, blocks a same-batch sleep, and call
   assert.equal(f.requests.length, 3);
   assert.deepEqual(f.state.executed, ["submit-sdk", "inspect-result"]);
 });
+
+for (const mode of ["progress", "other", "completed", "queued"] as const) {
+  test(`pending submission permits only progress on the open plan attempt: ${mode}`, { timeout: 15_000 }, async t => {
+    const opened = { task_id: "train", attempt: 1, plan_sequence: 3, business_status: "in_progress" };
+    const update = { ...opened, decision: "Independent check submitted.", evidence_paths: ["public_data/probe.json"],
+      ...(mode === "other" && { task_id: "eval" }), ...(mode === "completed" && { business_status: "completed" }) };
+    const f = await setup(t, async (count, response) => {
+      if (count === 1) return commands(response, opened);
+      if (count > 2) return text(response, "Callback handled.");
+      // Acceptance arrives while the next tool batch is being generated.
+      if (mode === "queued") {
+        await f.runtime.handle("notify", {
+          run_id: "terminal", content: "Already succeeded.", details: { task_id: "task-1", run_id: "main" },
+        });
+      } else f.state.pending = true;
+      commands(response, update, "resubmit");
+    }, true, "project");
+    await f.run("main");
+    if (mode === "queued") await eventually(() => f.events.filter(e => e.kind === "run.finished").length === 2);
+    assert.deepEqual(f.state.updates, mode === "progress" ? [opened, update] : [opened]);
+    assert.deepEqual(f.state.executed, []);
+    if (mode === "queued") assert.match(JSON.stringify(f.requests[2]), /Already succeeded/);
+    else assert.equal(f.requests.length, 2);
+  });
+}
 
 test("Prepare can reconcile an uncertain Init but cannot poll once registered", { timeout: 15_000 }, async t => {
   const f = await setup(t, (count, response) => {

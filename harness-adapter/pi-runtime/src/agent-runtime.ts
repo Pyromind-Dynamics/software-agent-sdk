@@ -9,7 +9,7 @@ import { setImmediate } from "node:timers";
 import type { UserMessage } from "@earendil-works/pi-ai";
 import type { AgentSession, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { isReportReply, PiEventNormalizer } from "./pi-events.js";
+import { isReportReply, PiEventNormalizer, toolBlockReasons } from "./pi-events.js";
 import { SessionRelay } from "./session-relay.js";
 import { PiOutcomeNormalizer } from "./pi-outcome.js";
 import { REPETITION_ERROR } from "./no-spin-extension.js";
@@ -223,7 +223,7 @@ export class PiAgentRuntime {
     this.subagents = subagents;
     const preparation = params.preparation_dialogue === true;
     const projectDialogue = params.project_dialogue === true;
-    if (this.waitForExternalTasks) this.installExternalTaskWaitBoundary(session);
+    if (this.waitForExternalTasks) this.installExternalTaskWaitBoundary(session, projectDialogue);
     if (projectDialogue) {
       const finishTurn = session.agent.finishTurn;
       session.agent.finishTurn = async (turn, signal) => {
@@ -428,7 +428,7 @@ export class PiAgentRuntime {
     session.agent.beforeToolCall = async (call, signal) => {
       const decision = await before?.(call, signal);
       if (!decision?.block && this.interruptions.length) {
-        return { block: true, terminate: true, reason: "A user update superseded this call." };
+        return { block: true, terminate: true, reason: toolBlockReasons.superseded_by_user };
       }
       return decision;
     };
@@ -545,7 +545,7 @@ export class PiAgentRuntime {
     }
   }
 
-  private installExternalTaskWaitBoundary(session: AgentSession): void {
+  private installExternalTaskWaitBoundary(session: AgentSession, projectDialogue = false): void {
     const finishTurn = session.agent.finishTurn;
     session.agent.finishTurn = async (turn, signal) => {
       const decision = await finishTurn?.(turn, signal) ?? undefined;
@@ -569,12 +569,15 @@ export class PiAgentRuntime {
       // A native block is always an error. This read checks the same boundary
       // at execution and can return a waiting receipt without polling Studio.
       if (call.toolCall.name === "studio_task_status") return decision;
-      if (!await this.waitingForExternalTask(signal)) return decision;
+      const pending = await this.externalTaskWait(signal);
+      if (!pending) return decision;
+      if (projectDialogue && !pending.queued && pending.taskIds.length === 1 &&
+          call.toolCall.name === "record_plan_task" && continuesPlanProgress(session, call.args)) return decision;
       return {
         ...decision,
         block: true,
         terminate: true,
-        reason: "A submitted platform task is pending. Its terminal callback will resume this task.",
+        reason: toolBlockReasons.external_task_pending,
       };
     };
   }
@@ -1411,6 +1414,22 @@ export class PiAgentRuntime {
 
 function conversationBusyError(): Error & { code: string } {
   return Object.assign(new Error("Pi agent is already running"), { code: "conversation_busy" });
+}
+
+function continuesPlanProgress(session: AgentSession, args: unknown): boolean {
+  if (!isObject(args) || args.business_status !== "in_progress" || args.next_action != null ||
+      args.verified_outputs != null || args.platform_task_id != null) return false;
+  // The submission can span a compaction. Only a successful host receipt
+  // identifies an open ledger row, never an ID mentioned in assistant text.
+  for (const entry of session.sessionManager.getBranch().reverse()) {
+    if (entry.type !== "message" || entry.message.role !== "toolResult" ||
+        entry.message.toolName !== "record_plan_task" || entry.message.isError) continue;
+    const prior = entry.message.details;
+    return isObject(prior) && prior.business_status === "in_progress" && !prior.platform_task_id &&
+      prior.task_id === args.task_id && prior.plan_sequence === args.plan_sequence &&
+      prior.attempt === (args.attempt ?? 1);
+  }
+  return false;
 }
 
 function isObject(value: unknown): value is JsonObject {

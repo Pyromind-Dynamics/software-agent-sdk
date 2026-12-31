@@ -143,6 +143,11 @@ def _requires_training_method(
     )
 
 
+def _requires_training_data(method: object, *, revising: bool) -> bool:
+    # A voluntary split binding belongs only to the task declaring it.
+    return method == "sft" or (method == "rubric_rl" and revising)
+
+
 def plan_issues(
     arguments: JsonObject,
     policy: PreparationPolicy,
@@ -241,14 +246,10 @@ def plan_issues(
                         "Set top-level entry_task_id. Tasks with bound inputs: "
                         + ", ".join(candidates[:5])
                     )
-    require_data = (
-        method == "sft"
-        or any(t.training_data for t in plan.tasks)
-        or (
-            method == "rubric_rl"
-            and model is SetIterationPlan
-            and arguments.get("revise_current_round") is True
-        )
+    require_data = _requires_training_data(
+        method,
+        revising=model is SetIterationPlan
+        and arguments.get("revise_current_round") is True,
     )
     for i, task in enumerate(plan.tasks):
         prefix = f"plan.tasks[{i}]"
@@ -286,7 +287,7 @@ def plan_issues(
             and any(kind.id == task.kind for kind in node.tasks)
             and stage.enabled
             and not stage.placeholder
-            and require_data
+            and (require_data or task.training_data is not None)
         ):
             if not task.training_data:
                 issue(
@@ -873,64 +874,62 @@ class Preparations:
             for task in (current.plan.tasks if current.plan else ())
             if task.training_data and task.id in current.training_data_checks
         }
-        if (
-            training_method == "sft"
-            or any(t.training_data for t in plan.tasks)
-            or (
-                training_method == "rubric_rl"
-                and isinstance(request, SetIterationPlan)
-                and request.revise_current_round
-            )
-        ):
-            for planned in plan.tasks:
-                stage = next(
-                    stage for stage in plan.stages if stage.id == planned.stage_id
+        require_data = _requires_training_data(
+            training_method,
+            revising=isinstance(request, SetIterationPlan)
+            and request.revise_current_round,
+        )
+        train_stages = {
+            s.id
+            for s in plan.stages
+            if s.kind == "train" and s.enabled and not s.placeholder
+        }
+        for planned in plan.tasks:
+            spec = planned.training_data
+            if planned.stage_id not in train_stages or (
+                spec is None and not require_data
+            ):
+                continue
+            if spec is None:
+                raise ValueError(
+                    f"{'SFT' if training_method == 'sft' else 'Train'} task "
+                    f"{planned.id} requires training_data: "
+                    "files and reader fields"
                 )
-                if stage.kind != "train" or not stage.enabled or stage.placeholder:
-                    continue
-                spec = planned.training_data
-                if spec is None:
-                    raise ValueError(
-                        f"{'SFT' if training_method == 'sft' else 'Train'} task "
-                        f"{planned.id} requires training_data: "
-                        "files and reader fields"
-                    )
-                if training_method == "rubric_rl":
-                    validate_frozen_validation(plan, planned)
-                if training_dataset_inputs(plan, planned, reviewing=True):
-                    continue
-                if training_verifier is None:
-                    raise ValueError(
-                        "Training data reader unavailable in this workspace. "
-                        "The files have not been checked. Keep the plan pending."
-                    )
-                try:
-                    key = spec.model_dump_json()
-                    if key not in checked:
-                        version = hashlib.sha256(VERIFIER.read_bytes()).hexdigest()
-                        cached = None
-                        if (
-                            isinstance(request, SetIterationPlan)
-                            and not request.new_init
-                            and key in previous
-                        ):
-                            cached = reuse_training_check(
-                                previous[key],
-                                spec,
-                                training_digest,
-                                version,
-                            )
-                        result = (
-                            cached if cached is not None else training_verifier(spec)
+            if training_method == "rubric_rl":
+                validate_frozen_validation(plan, planned)
+            if training_dataset_inputs(plan, planned, reviewing=True):
+                continue
+            if training_verifier is None:
+                raise ValueError(
+                    "Training data reader unavailable in this workspace. "
+                    "The files have not been checked. Keep the plan pending."
+                )
+            try:
+                key = spec.model_dump_json()
+                if key not in checked:
+                    version = hashlib.sha256(VERIFIER.read_bytes()).hexdigest()
+                    cached = None
+                    if (
+                        isinstance(request, SetIterationPlan)
+                        and not request.new_init
+                        and key in previous
+                    ):
+                        cached = reuse_training_check(
+                            previous[key],
+                            spec,
+                            training_digest,
+                            version,
                         )
-                        checked[key] = (
-                            {**result, "verifier_sha256": version}
-                            if "media_sha256" in result
-                            else result
-                        )
-                    training_checks[planned.id] = checked[key]
-                except EvaluationStorageUnavailableError as exc:
-                    raise ValueError(str(exc)) from exc
+                    result = cached if cached is not None else training_verifier(spec)
+                    checked[key] = (
+                        {**result, "verifier_sha256": version}
+                        if "media_sha256" in result
+                        else result
+                    )
+                training_checks[planned.id] = checked[key]
+            except EvaluationStorageUnavailableError as exc:
+                raise ValueError(str(exc)) from exc
         if managed_eval:
             validate_checkpoint_plan(
                 plan,

@@ -88,6 +88,7 @@ _PREPARATION_SKILLS = (
     "label-studio",
     "training-resource-config",
     "avi-baseline-evaluation",
+    "research-methodology",
     "inference-evaluation",
     "workflow-execution",
 )
@@ -136,7 +137,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=110,
+    configuration_version=112,
     replace_default_prompt=True,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,

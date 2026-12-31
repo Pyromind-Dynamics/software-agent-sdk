@@ -18,9 +18,9 @@ import { privatePiDirectory } from "./workspace-policy.js";
 export type OutputWorkspace = string | { workspaceRoot: string; workspaceOnly: boolean };
 const DIRECTORY = "pi/terminal-output";
 const OUTPUT = /^pi\/terminal-output\/(?:pi-bash-[0-9a-f]{16}\.log|business-tool-[0-9a-f]{64}\.txt)$/;
-const MAX_BYTES = 6 * 1024;
+export const TOOL_PREVIEW_BYTES = 6 * 1024;
 const MAX_LINES = 80;
-const HALF = { maxBytes: MAX_BYTES / 2, maxLines: MAX_LINES / 2 };
+const HALF = { maxBytes: TOOL_PREVIEW_BYTES / 2, maxLines: MAX_LINES / 2 };
 
 async function outputDirectory(workspace: OutputWorkspace) {
   const { workspaceRoot, workspaceOnly } = typeof workspace === "string"
@@ -37,7 +37,7 @@ async function readPage(file: string, offset: number, limit: number, signal?: Ab
   const emit = (line: string) => {
     if (++row < offset) return true;
     const size = Buffer.byteLength(line);
-    if (count >= limit || bytes + size > MAX_BYTES) {
+    if (count >= limit || bytes + size > TOOL_PREVIEW_BYTES) {
       text += "\n[Use read offset=" + row + " to continue. Long lines are split into chunks.]";
       return false;
     }
@@ -213,7 +213,7 @@ export function outputPreview(
       const details = isRecord(event.details) ? event.details : {};
       const native = event.toolName === "terminal" && typeof details.fullOutputPath === "string"
         ? details.fullOutputPath : undefined;
-      const size = truncateHead(text, { maxBytes: MAX_BYTES, maxLines: MAX_LINES });
+      const size = truncateHead(text, { maxBytes: TOOL_PREVIEW_BYTES, maxLines: MAX_LINES });
       if (!native && !size.truncated) return;
       const previous = isRecord(details.output_truncation) ? details.output_truncation : undefined;
       const stats = native && isRecord(details.truncation) ? details.truncation : {};
@@ -251,7 +251,7 @@ export function outputPreview(
     pi.on("context", event => ({
       messages: event.messages.map(message => {
         if (message.role !== "toolResult") return message;
-        return { ...message, content: message.content.map(block => {
+        const content = message.content.map(block => {
           if (block.type !== "text") return block;
           let text = block.text;
           if (message.isError && text.startsWith("Validation failed for tool ")) {
@@ -260,7 +260,20 @@ export function outputPreview(
           }
           if (aliases) text = modelReference(text, aliases);
           return text === block.text ? block : { ...block, text };
-        }) };
+        });
+        const details = message.details;
+        if (message.toolName === "terminal" && isRecord(details) && details.exitCode === 0 &&
+            details.resultCategory === "warning") {
+          const code = details.warning_code;
+          if (code === "python_traceback" || code === "python_syntax_error" || code === "path_not_found") {
+            const text = "[Terminal warning " + code + "] Shell exit code 0. Output contains an error. " +
+              "An earlier step may have failed. Verify the result before relying on it or repeating a submission.";
+            if (!content.some(block => block.type === "text" && block.text === text)) {
+              content.push({ type: "text", text });
+            }
+          }
+        }
+        return { ...message, content };
       }),
     }));
   };

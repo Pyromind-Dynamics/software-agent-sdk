@@ -1164,6 +1164,7 @@ def verify_existing_splits(
     answer_field: str = "gt",
     *,
     train_fields: dict[str, str] | None = None,
+    reviewed_fields: dict[str, str] | None = None,
     split_unit: str = "record",
     decode_images: bool = False,
     group_fields: tuple[str, ...] = (),
@@ -1261,6 +1262,23 @@ def verify_existing_splits(
                     check_train_column_types(row.get(name), (name,), column_types)
                 fields, aliases = future.result() if future is not None else read(row)
                 identity = record_identity(aliases, row, fields)
+                if reviewed_fields is not None and reviewed_fields != fields:
+                    reviewed = read_training_row(
+                        row,
+                        path.parent,
+                        mount,
+                        image_sha,
+                        reviewed_fields,
+                        message_media=message_media,
+                    )
+                    if identity != record_identity(
+                        reviewed, row, reviewed_fields
+                    ) or supervised_answer(row, fields) != supervised_answer(
+                        row, reviewed_fields
+                    ):
+                        raise ValueError(
+                            "Reader changes the reviewed model input or supervision"
+                        )
                 if allow_train_oversampling and split == "train":
                     # Earlier messages are part of record_identity. Compare only
                     # the same supervised target as the Dataset export verifier.

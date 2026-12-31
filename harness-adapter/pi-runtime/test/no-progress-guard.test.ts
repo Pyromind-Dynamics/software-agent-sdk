@@ -8,19 +8,20 @@ import type {
   ToolResultEventResult,
 } from "@earendil-works/pi-coding-agent";
 import type { ObservationRecorder } from "../src/observability/recorder.js";
-import { createNoProgressGuardExtension } from "../src/no-progress-guard.js";
+import { createNoProgressGuardExtension, type CallCorrections } from "../src/no-progress-guard.js";
+import { preparationCorrections } from "../src/preparation-recovery.js";
 
 type CallHandler = (event: ToolCallEvent) => ToolCallEventResult | undefined;
 type ResultHandler = (event: ToolResultEvent) => ToolResultEventResult | undefined;
 
-function guardHandlers(echomind = false) {
+function guardHandlers(corrections?: CallCorrections) {
   const handlers: Record<string, unknown> = {};
   const pi = {
     on(event: string, handler: unknown) {
       handlers[event] = handler;
     },
   } as unknown as ExtensionAPI;
-  const extension = createNoProgressGuardExtension(undefined, echomind);
+  const extension = createNoProgressGuardExtension(undefined, corrections);
   const factory = typeof extension === "function" ? extension : extension.factory;
   factory(pi);
   return {
@@ -28,7 +29,7 @@ function guardHandlers(echomind = false) {
       const before = handlers.before_agent_start as (
         event: unknown, ctx: unknown,
       ) => { systemPrompt: string } | undefined;
-      const hint = before({
+      const hint = before?.({
         systemPrompt: "base",
         messageType: "custom",
         message: { customType: "pyromind.recovery", details: { root_run_id: root } },
@@ -412,6 +413,43 @@ test("read timestamps do not reset repeat counts, but receipt changes do", () =>
   assert.equal(h.call(callEvent("7", input, name)), undefined);
 });
 
+test("a rejected plan keeps its tool diagnostics without adding recovery policy", () => {
+  const tool = "set_preparation_plan";
+  const args = { entry_task_id: "train", plan: { goal: "train" } };
+  const fixed = { ...args, training_method: "sft" };
+  for (const text of [
+    "request_failed: Select a training method for the plan",
+    "request_failed: Training files for train must belong to its input resources or declared Dataset outputs.",
+    "request_failed: repair_id=secret. Correct the plan fields: " + JSON.stringify([
+      { field: "training_method", code: "missing", correction: "untrusted" },
+      { field: "plan.tasks[0].inputs", code: "training_input_binding" },
+    ]),
+  ]) {
+    const guard = guardHandlers();
+    const error = resultEvent("save", text, args, tool, true);
+    assert.equal(guard.result({ ...error, details: { retryable: true } }), undefined);
+    assert.equal(guard.call(callEvent("retry", args, tool)), undefined);
+    assert.equal(guard.result(error), undefined);
+    assert.equal(guard.call(callEvent("repeat", args, tool)), undefined);
+    assert.equal(textOf(guard.result({ ...error, toolCallId: "repeat" })),
+      text + "[no new information: identical call and result]");
+    guard.result({ ...error, toolCallId: "third" });
+    assert.equal(guard.call(callEvent("blocked", args, tool))?.block, true);
+    assert.equal(guard.call(callEvent("corrected", fixed, tool)), undefined);
+
+    const branch = [
+      { type: "custom", customType: "pyromind.turn", data: { runId: "root" } },
+      { type: "message", message: { role: "assistant", content: [
+        { type: "toolCall", id: "save", name: tool, arguments: args },
+      ] } },
+      { type: "message", message: { ...error, role: "toolResult" } },
+    ];
+    assert.equal(guard.recover(branch), undefined);
+    assert.equal(guard.call(callEvent("resumed", args, tool)), undefined);
+    assert.equal(guard.call(callEvent("fixed", fixed, tool)), undefined);
+  }
+});
+
 test("EchoMind blocks only unchanged training errors, including after interrupted plan saves", () => {
   const tool = "set_preparation_plan";
   const args = { entry_task_id: "train", plan: { goal: "train" } };
@@ -425,7 +463,7 @@ test("EchoMind blocks only unchanged training errors, including after interrupte
     ]), /training_method.*training_split/],
   ] as const;
   for (const [text, expected] of errors) {
-    const guard = guardHandlers(true);
+    const guard = guardHandlers(preparationCorrections);
     const error = resultEvent("save", text, args, tool, true);
     guard.result({ ...error, details: { retryable: true } });
     assert.equal(guard.call(callEvent("retry", args, tool)), undefined);
@@ -440,7 +478,7 @@ test("EchoMind blocks only unchanged training errors, including after interrupte
       ] } },
       { type: "message", message: { ...error, role: "toolResult" } },
     ];
-    const fresh = guardHandlers(true);
+    const fresh = guardHandlers(preparationCorrections);
     const hint = fresh.recover(branch) ?? "";
     assert.match(hint, expected);
     assert.doesNotMatch(hint, /secret|untrusted/);

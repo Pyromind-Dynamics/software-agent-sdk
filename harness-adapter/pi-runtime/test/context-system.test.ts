@@ -65,6 +65,7 @@ test("search identifies active primary tools without granting them to later task
   let changes = 0;
   catalog.install({
     registerTool: (tool: any) => { lookup = tool; },
+    getAllTools: () => active.map(name => ({ name })),
     getActiveTools: () => active,
     setActiveTools: (tools: string[]) => { changes++; active = tools; },
   } as any);
@@ -82,6 +83,37 @@ test("search identifies active primary tools without granting them to later task
   assert.deepEqual(await find("run_checkpoint_eval"), { searchable: ["get_storage_url"] });
   assert.deepEqual(await find("*"), { searchable: ["get_storage_url"] });
   assert.deepEqual(metrics.searches, { calls: 5, loaded: 2, misses: 1 });
+});
+
+test("search discovers only active names and visible SDK operations and parameters", async () => {
+  const metrics = new ContextMetrics(100000);
+  const catalog = new ExecutionCatalog(metrics, true);
+  const grants = ["tool_search", "sdk_query", "sdk_describe", "run_checkpoint_eval", "get_storage_url"];
+  const active = catalog.reset(grants);
+  assert.deepEqual(active, ["run_checkpoint_eval", "sdk_describe", "sdk_query", "tool_search"]);
+  assert(!new ExecutionCatalog(metrics, false).reset(grants).includes("sdk_describe"));
+  let lookup: any;
+  catalog.install({
+    registerTool: (tool: any) => { lookup = tool; },
+    getActiveTools: () => active,
+    getAllTools: () => [
+      { name: "sdk_query", description: "get_task", parameters: { properties: {
+        operation: { enum: ["get_node_info", "checkpoint_status"] }, out_id: { type: "string" },
+      } } },
+      { name: "run_checkpoint_eval", parameters: { properties: { operation: { enum: ["watch"] } } } },
+      { name: "ungranted", parameters: { properties: { operation: { enum: ["watch", "get_task"] } } } },
+    ],
+    setActiveTools: () => assert.fail("discovering an active tool must not change grants"),
+  } as any);
+  const find = async (query: string) => (await lookup.execute("id", { query })).details;
+  assert.deepEqual(await find("checkpoint/watch"), { available_now: ["run_checkpoint_eval", "sdk_query"] });
+  assert.deepEqual(await find("watch"), { available_now: ["run_checkpoint_eval"] });
+  assert.deepEqual(await find("GET_NODE_INFO"), { available_now: ["sdk_query"] });
+  assert.deepEqual(await find("接口参数"), { available_now: ["sdk_describe"] });
+  assert.deepEqual(await find("out_id"), { available_now: ["sdk_query"] });
+  assert.deepEqual(await find("get_task"), { searchable: ["get_storage_url"] });
+  assert.deepEqual(await find("*"), { searchable: ["get_storage_url"] });
+  assert.equal(metrics.searches.loaded, 0);
 });
 
 test("isolated analysis rejects unknown citations, excludes protected rows and uses no tools", async t => {
@@ -102,6 +134,8 @@ test("isolated analysis rejects unknown citations, excludes protected rows and u
       JSON.stringify({ findings: [{ text: "unsupported", sources: [2] }], limitations: "" }) }] }) };
   }) as any, metrics);
   const args = { analysis: { kind: "distribution", question: "Which classes?" }, files: [] };
+  await assert.rejects(tool.execute("schema", { ...args, mode: "schema" }), /without analysis/);
+  assert.equal(calls, 0);
   const answer = await tool.execute("x", args);
   assert.equal(answer.details.status, "unavailable");
   assert.deepEqual(answer.details.skipped, [2, 3]);
@@ -145,13 +179,15 @@ test("one session searches, isolates evidence, refreshes state, folds and reuses
     if (step === 2) return call("training_analysis", {});
     if (step === 3) return call("inspect_inputs", { files: [{ path: "public_data/failures.jsonl" }],
       analysis: { kind: "failures", question: "Find a failure mode" } });
+    if (step === 14) return call("inspect_inputs", { mode: "schema", files: [{ path: "public_data/input.jsonl" }] });
     if (step <= 14) return call("read", { path: "public_data/part" + step });
     return text(response, "Done.");
   });
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, "pi/terminal-output"), { recursive: true });
   await writeFile(join(root, "public_data/failures.jsonl"), "CHILD_RAW_DATA example A");
-  for (let i = 4; i <= 14; i++) await writeFile(join(root, "public_data/part" + i), "content " + i + " ".repeat(i === 4 ? 8800 : 450) + "END" + i);
+  await writeFile(join(root, "public_data/input.jsonl"), '{"prediction":"SCHEMA_RAW_DATA"}');
+  for (let i = 4; i < 14; i++) await writeFile(join(root, "public_data/part" + i), "content " + i + " ".repeat(i === 4 ? 8800 : 450) + "END" + i);
   const views: string[] = [];
   t.mock.method(peer, "request", async (method: string, args: any) => {
     if (method === "preparation.version") return 6;
@@ -177,6 +213,9 @@ test("one session searches, isolates evidence, refreshes state, folds and reuses
   assert(!names(mains[0]).includes("training_analysis"));
   assert(names(mains[1]).includes("training_analysis"));
   assert.equal(child.length, 1);
+  assert(!captured.includes("public_data/input.jsonl"));
+  assert.match(JSON.stringify(mains.at(-1).messages), /prediction/);
+  assert.doesNotMatch(JSON.stringify([mains, child]), /SCHEMA_RAW_DATA/);
   assert(!captured.includes("public_data/failures.jsonl"));
   assert(captured.includes("public_data/part4"));
   assert.match(JSON.stringify(child), /CHILD_RAW_DATA/);

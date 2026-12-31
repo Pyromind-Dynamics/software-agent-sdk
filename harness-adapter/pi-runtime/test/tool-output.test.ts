@@ -102,6 +102,32 @@ test("native terminal spill retains the beginning, the failure and the actual co
   assert.equal(await readFile(join(workspace, reference(visible)), "utf8"), text);
 });
 
+test("a hidden traceback reaches the model without altering the shell receipt or full log", async t => {
+  const { workspace, hooks } = await setup(t);
+  const text = "before\n".repeat(9000) +
+    'Traceback (most recent call last):\n  File "stage.py", line 8\nValueError: invalid mapping\n' +
+    "after\n".repeat(11000) + '{"task_id":"accepted"}\n';
+  const tool = createTerminalTool(".", { operations: {
+    async exec(_cmd, _cwd, options) {
+      options.onData(Buffer.from(text));
+      return { exitCode: 0 };
+    },
+  } });
+  const raw = await tool.execute("cmd", { command: "python3 stage.py; python3 inspect.py" });
+  const source = raw.details.fullOutputPath!;
+  t.after(() => rm(source, { force: true }));
+  const preview = await hooks.tool_result({ toolName: "terminal", ...raw });
+  const message = { role: "toolResult", toolName: "terminal", isError: false, details: raw.details, ...preview };
+  const rendered = hooks.context({ messages: [message] }).messages[0];
+  assert.equal(message.content.length, 1);
+  assert.doesNotMatch(message.content[0].text, /invalid mapping|python_traceback/);
+  assert.match(rendered.content[0].text, /"task_id":"accepted"/);
+  assert.match(rendered.content[1].text, /python_traceback/);
+  assert.match(rendered.content[1].text, /exit code 0/);
+  assert.equal(hooks.context({ messages: [rendered] }).messages[0].content.length, 2);
+  assert.equal(await readFile(join(workspace, reference(message.content[0].text)), "utf8"), text);
+});
+
 test("custom replies preserve images, redact credentials and avoid duplicate spills", async t => {
   const { workspace, hooks, preview } = await setup(t);
   const image = { type: "image", mimeType: "image/png", data: "image" };

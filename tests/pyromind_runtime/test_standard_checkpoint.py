@@ -5,10 +5,11 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from harness_adapter.pi_adapter import checkpoint_preflight, focused_reads
 from pyromind_common.platform.evaluation_dataset_loader import (
     echomind_checkpoint_options,
 )
@@ -499,6 +500,146 @@ def test_gt_preflight_and_worker_use_same_protocol(tmp_path, protocol):
     assert len(messages) == 6
 
 
+@pytest.fixture
+def joined_scorer(tmp_path, protocol):
+    scorer = tmp_path / "score.py"
+    scorer.write_text(
+        """import json, sys
+assert sys.argv[1::2] == ["--manifest", "--gold", "--predictions"]
+manifest, gold, outputs = sys.argv[2::2]
+assert manifest == gold != outputs
+matches = 0
+rows = zip(open(manifest), open(gold), open(outputs), strict=True)
+for i, (meta, truth, output) in enumerate(rows):
+    row, prediction = json.loads(meta), json.loads(output)
+    answer = json.loads(json.loads(truth)["messages"][-1]["content"])
+    assert row["id"] == prediction["id"] == str(i)
+    assert row["label"] == answer["result"] and row["category"] == answer["reason"]
+    matches += json.loads(prediction["output"]) == answer
+print(json.dumps({"matches": matches}))
+"""
+    )
+    protocol["scorers"]["/workspace/score.py"] = hashlib.sha256(
+        scorer.read_bytes()
+    ).hexdigest()
+    adapter = r"""def load_references(samples):
+    return {s["id"]: json.dumps(json.loads(s["answer"]), ensure_ascii=False)
+            for s in samples}
+
+
+def score_predictions(samples, references, predictions):
+    targets, outputs = [], []
+    for sample in samples:
+        key = sample["id"]
+        truth = json.loads(references[key])
+        targets.append({
+            "id": key, "label": truth["result"], "category": truth["reason"],
+            "messages": [{"role": "assistant", "content": references[key]}],
+        })
+        outputs.append({"id": key, "output": predictions[key]})
+    result = run_scorer("/workspace/score.py", targets, outputs, [
+        "--manifest", "targets", "--gold", "targets", "--predictions", "predictions"
+    ])
+    return {"metrics": json.loads(result), "ranking_order": ["matches"],
+            "per_sample": {key: {} for key in references}}
+"""
+    samples = [
+        {"id": str(i), "prompt": "detect", "answer": '{"result":"ok","reason":"正常"}'}
+        for i in range(6)
+    ]
+    data = "\n".join(json.dumps(row) for row in samples).encode()
+    (tmp_path / "valid.jsonl").write_bytes(data)
+    protocol["dataset_sha256"] = hashlib.sha256(data).hexdigest()
+    return samples, adapter
+
+
+def test_joined_manifest_and_gold_use_one_file_and_separate_predictions(
+    tmp_path, protocol, joined_scorer
+):
+    samples, adapter = joined_scorer
+    scorer = tmp_path / "score.py"
+    source = standard_checkpoint_script(protocol, adapter)
+    proof = probe(tmp_path, source)
+    assert proof["probe_count"] == 3 and proof["cli_count"] == 1
+    worker: dict = {"__name__": "synthetic"}
+    exec(source, worker)
+    load, score = worker["task_adapter"](tmp_path, protocol, set())
+    references = load(samples)
+    predictions = {s["id"]: s["answer"] for s in samples}
+    assert score(samples, references, predictions)["metrics"] == {"matches": 6}
+    for change in (
+        'targets[0]["label"] = "wrong"',
+        "outputs.pop()",
+        "targets.reverse()",
+    ):
+        broken = adapter.replace("    result =", f"    {change}\n    result =")
+        error = probe(tmp_path, standard_checkpoint_script(protocol, broken))["error"]
+        assert "Scorer CLI failed" in error
+    scorer.write_text("raise AssertionError()")
+    assert "approved program" in probe(tmp_path, source)["error"]
+
+
+@pytest.mark.parametrize("change", ["none", "criteria", "draft", "unverified"])
+async def test_reprobe_unsubmitted_cli_draft_with_current_worker(
+    tmp_path, protocol, joined_scorer, monkeypatch, change
+):
+    preflight = checkpoint_preflight
+    _, source = joined_scorer
+    watch = {"training_run": "t", "config": {"sample_data": "valid", "rubric": "gt"}}
+    criteria = {"baseline": {"num_samples": protocol["expected_sample_count"]}}
+    key = preflight.preflight_key(watch, 2)
+    context = preflight.digest(json.dumps([key, criteria], sort_keys=True))
+    error = "No complete adapter returned. Implement both required functions."
+    failure = preflight.validation_failure(
+        source, preflight.LEGACY_CLI_ERROR, context, {}
+    )
+    previous = tmp_path / f"{key}.json"
+    previous.write_text(
+        json.dumps(
+            {
+                "context": context,
+                "phase": "failed",
+                "reason": "script_validation_failed",
+                "failure_category": "script_preflight",
+                "failures": {failure["failure_fingerprint"]: failure["error"]},
+                "error": error,
+                "rejected_adapter": source
+                if change != "draft"
+                else source.replace("matches", "other"),
+            }
+        )
+    )
+    old_bytes = previous.read_bytes()
+    if change == "criteria":
+        criteria["baseline"]["max_tokens"] = 512
+    monkeypatch.setattr(preflight, "prepare_protocol", lambda *_: (protocol, {}))
+    probe_worker = Mock(side_effect=lambda _, script, count: probe(tmp_path, script))
+    monkeypatch.setattr(preflight, "probe_scorer", probe_worker)
+    generate = AsyncMock(return_value={"phase": "waiting_submission"})
+    result = await preflight.prepare_checkpoint(
+        tmp_path,
+        watch,
+        criteria,
+        3,
+        Mock(),
+        AsyncMock(),
+        generate,
+        previous_failure=error,
+        allow_worker_reuse=change != "unverified",
+    )
+    assert previous.read_bytes() == old_bytes
+    if change == "none":
+        generate.assert_not_awaited()
+        probe_worker.assert_called_once()
+        assert result["phase"] == "preflight_ready"
+        assert result["reused_attempt"] == 2 and result["cli_count"] == 1
+        assert result["script_sha256"] == preflight.digest(result["script"])
+    else:
+        generate.assert_awaited_once()
+        probe_worker.assert_not_called()
+        assert "reused_attempt" not in result
+
+
 @pytest.mark.parametrize(
     ("replacement", "error"),
     [
@@ -507,6 +648,14 @@ def test_gt_preflight_and_worker_use_same_protocol(tmp_path, protocol):
             "Scorer CLI failed",
         ),
         ("outputs).replace('accuracy','other')", "non-numeric ranking metric"),
+        ("outputs, ['targets', 'targets', 'predictions'])", "targets=2, predictions=1"),
+        ("outputs, ['targets', 'predictions', 'predictions'])", "predictions=2"),
+        ("outputs, ['--manifest', 'targets', '--gold', 'targets'])", "predictions=0"),
+        (
+            "outputs, '--manifest targets --other targets "
+            "--predictions predictions'.split())",
+            "targets=2, predictions=1",
+        ),
     ],
 )
 def test_cli_and_metric_fail_before_inference(tmp_path, protocol, replacement, error):
@@ -1062,6 +1211,63 @@ async def test_preflight_persists_repair_limit_and_never_retries_invalid_inputs(
     assert calls == [0, 1, 2, 3]
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        None,
+        "ValueError: Specify targets and predictions exactly once in CLI arguments",
+        "ValueError: Expected one targets and one predictions argument or "
+        "--manifest targets --gold targets --predictions predictions, "
+        "got targets=2, predictions=0",
+    ],
+)
+async def test_generation_stops_preserve_the_last_probe_failure(
+    tmp_path, protocol, monkeypatch, error
+):
+    watch = {"training_run": "t", "config": {"sample_data": "valid", "rubric": "gt"}}
+    monkeypatch.setattr(
+        checkpoint_preflight, "prepare_protocol", lambda *_: (protocol, {})
+    )
+    monkeypatch.setattr(
+        checkpoint_preflight,
+        "probe_scorer",
+        Mock(side_effect=InvalidEvaluationScript(error)),
+    )
+
+    async def generate(evidence, validate) -> dict:
+        if error and not evidence.get("repair_round"):
+            return await validate("submit_checkpoint", {"script_content": TASK})
+        if error:
+            assert evidence["previous_script"] == TASK
+            assert evidence["previous_failure"] == error
+        return {
+            "phase": "failed",
+            "reason": "script_validation_failed",
+            "generation_issue": "model_stopped",
+            "error": "untrusted generation detail",
+        }
+
+    args = (tmp_path, watch, {"baseline": {}}, 1, Mock(), AsyncMock(), generate)
+    result = await checkpoint_preflight.prepare_checkpoint(*args)
+    assert result == await checkpoint_preflight.prepare_checkpoint(*args)
+    assert result["phase"] == "failed"
+    assert result["validation_failures"] == 4
+    assert result["generation_stops"] == (3 if error else 4)
+    if error:
+        assert result["error"] == error
+    else:
+        assert "STOP" in result["error"]
+    summary = focused_reads.failure_summary({"status": "failed", "receipt": result})
+    assert summary["generation_stops"] == result["generation_stops"]
+    assert summary["validation_issue"] == (
+        "scorer_cli_arguments" if error else "incomplete_adapter"
+    )
+    if error and "got targets=" in error:
+        assert summary["targets_count"] == 2 and summary["predictions_count"] == 0
+    assert "untrusted generation detail" not in json.dumps(result)
+    assert "rejected_adapter" not in summary and "error" not in summary
+
+
 @pytest.mark.parametrize("failure", ["disconnect", "stop", "resume_candidate"])
 async def test_first_rejection_is_durable_even_without_a_runner_receipt(
     tmp_path, protocol, monkeypatch, failure
@@ -1111,6 +1317,8 @@ async def test_first_rejection_is_durable_even_without_a_runner_receipt(
             result = await preflight.prepare_checkpoint(*params, on_repair=repair)
     assert result["phase"] == "preflight_ready" and result["validation_failures"] == 1
     assert calls == [0, 1]
+    if failure == "stop":
+        assert result["generation_stops"] == 1 and "error" not in result
     repair.assert_awaited_once_with(1)
 
 

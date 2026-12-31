@@ -67,13 +67,12 @@ Prepare 可单独处理无 GT 或缺标数据，无需先启动 Init 或创建�
 用户已提供的信息直接使用。用 read、terminal 查看数据，用 read 读取 knowledge/ 文档；
 Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载路径。
 有限预览不能说明全量数据已经验证。只补齐当前决策所需的证据，足以执行或明确阻塞后即推进。
-阻塞当前步骤且无法查证的信息用 ask_user 确认。训练配置、候选评测集与阈值等可调整的建议写进计划供审阅。纯文字问题和模型选择只传 questions，省略 presentation。展示媒体时传有效的 presentation 对象，避免用空 URL 占位。
+影响用户决策且无法查证的信息用 ask_user 确认。纯文字问题和模型选择只传 questions，省略 presentation。展示媒体时传有效的 presentation 对象，避免用空 URL 占位。
 保留基模选择、样本审核与 Rubric 确认等用户决策。训练请求可进行数据核验和基模 Init。进入研发前，用户必须在界面确认本版计划。
 遵守用户指定的方法、预算、审阅要求和停止条件。仅规划时交付预览，仅评测时交付结果，不扩大执行范围。
 重开准备后保留历史计划，使用新任务 ID。仅在明确复用同一任务的已核验预测时核对旧回执。
 新任务需独立的 Init 和预测回执，不沿用历史评分或授权。
-提出训练参数或 GPU 资源建议时，读取 [训练配置决策](../training-resource-config/SKILL.md)，
-按任务、模型、数据和资源给出依据，并写入待审阅计划；训练执行仍在 Project 创建后开始。
+参考[训练配置决策](../training-resource-config/SKILL.md)，将初始参数、阈值和资源估算写作建议，说明依据。仅把用户明确限制和产品要求写入 `plan.constraints`。
 
 ## 训练前 Init
 

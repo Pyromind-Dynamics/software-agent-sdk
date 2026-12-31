@@ -47,6 +47,9 @@ from pyromind_runtime.ports.storage import (
 Submit = Callable[[str, JsonObject], Awaitable[JsonObject]]
 Generate = Callable[[JsonObject, Submit], Awaitable[JsonObject]]
 MAX_PREFLIGHT_REPAIRS = 3
+LEGACY_CLI_ERROR = (
+    "ValueError: Specify targets and predictions exactly once in CLI arguments"
+)
 GENERATION_ISSUES = (
     "model_idle",
     "model_disconnected",
@@ -203,6 +206,33 @@ def read_preflight(
     return previous
 
 
+def _retry_adapter(previous: dict, error: str, can_recheck: bool) -> str | None:
+    source = previous.get("rejected_adapter")
+    if not isinstance(source, str) or not source or len(source.encode()) > 128_000:
+        return None
+    failures = previous.get("failures", {})
+    if not isinstance(failures, dict):
+        return None
+    if LEGACY_CLI_ERROR not in failures.values():
+        return source
+
+    # A legacy STOP could mask a CLI rejection. Match the exact unsubmitted draft.
+    if (
+        not can_recheck
+        or previous.get("phase") != "failed"
+        or previous.get("failure_category") != "script_preflight"
+        or previous.get("reason") != "script_validation_failed"
+        or previous.get("error") != error
+    ):
+        return None
+    failure = validation_failure(
+        source, LEGACY_CLI_ERROR, previous["context"], failures
+    )
+    if failures.get(failure["failure_fingerprint"]) != LEGACY_CLI_ERROR:
+        return None
+    return source
+
+
 def _previous_worker(
     root: Path, watch: dict, criteria: dict, attempt: int, binding: dict
 ) -> dict | None:
@@ -346,15 +376,16 @@ async def prepare_checkpoint(
             if prepared is None:
                 return persist({"phase": "unsupported"})
             binding, evidence = prepared
-            # Only a version mismatch with no platform side effects can reuse
-            # an earlier worker. Re-read inputs and probe the exact bytes on CPU.
-            if (
+            can_recheck = (
                 attempt > 1
                 and allow_worker_reuse
-                and previous_failure == PREFLIGHT_VERSION_MISMATCH
                 and not state.get("candidate")
                 and not state.get("repair_round")
                 and not state.get("reuse_rejected")
+            )
+            if (
+                can_recheck
+                and previous_failure == PREFLIGHT_VERSION_MISMATCH
                 and (
                     old := _previous_worker(root, watch, criteria, attempt - 1, binding)
                 )
@@ -417,6 +448,7 @@ async def prepare_checkpoint(
                 repair = int(state.get("repair_round", 0))
                 count = int(state.get("validation_failures", 0)) + 1
                 state.pop("candidate", None)
+                state.pop("reused_attempt", None)
                 state.pop("generation_pending", None)
                 state.pop("retry_at", None)
                 state.pop("reason", None)
@@ -515,9 +547,9 @@ async def prepare_checkpoint(
                 and not state.get("repair_round")
             ):
                 old = read_preflight(root, watch, attempt - 1, criteria)
-                rejected = old.get("rejected_adapter")
-                if isinstance(rejected, str) and len(rejected) < 128000:
-                    source = rejected
+                source = _retry_adapter(old, previous_failure, can_recheck)
+                if source:
+                    persist({"candidate": source, "reused_attempt": attempt - 1})
             if source:
                 await validate("submit_checkpoint", {"script_content": source})
                 if state.get("phase") in {"preflight_ready", "failed"}:
@@ -558,9 +590,18 @@ async def prepare_checkpoint(
                     result.get("phase") == "failed"
                     and result.get("reason") == "script_validation_failed"
                 ):
-                    reject(
-                        str(result.get("error") or "Evaluation preflight failed")[:800]
-                    )
+                    error = str(result.get("error") or "Evaluation preflight failed")
+                    if (
+                        result.get("generation_issue") == "model_stopped"
+                        or error == "STOP"
+                        or error.startswith("No complete adapter returned.")
+                    ):
+                        state["generation_stops"] = state.get("generation_stops", 0) + 1
+                        error = state.get("last_validation_error") or (
+                            "No complete adapter returned. Scorer generation "
+                            "stopped (STOP)."
+                        )
+                    reject(error[:800])
                     if state["phase"] == "failed":
                         return state
                     continue

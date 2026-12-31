@@ -14,7 +14,7 @@ from pyromind_common.sdk.utils.redact import (
     redact_text_secrets,
     redact_url_credentials_in_text,
 )
-from pyromind_runtime.domain.content import TextContent
+from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.echomind_chat import CHAT_REQUIREMENT_COMMAND_PREFIX
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
@@ -197,6 +197,7 @@ ContextView = Literal["decision", "execution"]
 class ResearchState:
     objective: list[str] = field(default_factory=list)
     constraints: list[str] = field(default_factory=list)
+    guidance: list[str] = field(default_factory=list)
     user_limits: list[str] = field(default_factory=list)
     decisions: list[str] = field(default_factory=list)
     hypotheses: list[str] = field(default_factory=list)
@@ -250,9 +251,10 @@ class ResearchState:
             (
                 "Objective · latest, original, earlier requests",
                 self.objective,
-                1050 - reserve,
+                840 - reserve,
             ),
-            ("Constraints & approvals", self.constraints, 980),
+            ("Constraints & approvals", self.constraints, 760),
+            ("Plan guidance · adapt implementation within scope", self.guidance, 680),
         ]
         receipt_budget = 420 if view == "decision" else 1390
         receipts = self._receipt_notes(receipt_budget)
@@ -349,6 +351,21 @@ def _record_attempts(
             )
         )
 
+    # Use acknowledged edits only. A rejected call or an earlier attempt is
+    # not the decision that the next executor should pick up.
+    updates: dict[tuple[str, int], JsonObject] = {}
+    for item in snapshot.timeline:
+        if (
+            isinstance(item, TimelineOperation)
+            and item.name == "record_plan_task"
+            and item.status == "completed"
+            and isinstance(edit := item.details, dict)
+            and edit.get("plan_sequence") == project.plan_sequence
+            and isinstance(task_id := edit.get("task_id"), str)
+            and isinstance(attempt := edit.get("attempt"), int)
+        ):
+            updates[task_id, attempt] = edit
+
     for run in sorted(
         (r for r in runs.values() if r),
         key=_attempt_priority,
@@ -369,8 +386,19 @@ def _record_attempts(
         reason = run.waiting_reason or run.delivery_error or ", ".join(run.blockers)
         if run.train_block:
             reason = f"{run.train_block.status} {run.train_block.reason}"
+        detail = f"{run.task_name} {reason}"
+        edit = updates.get((run.task_id, run.plan_attempt or 1))
+        if (
+            edit
+            and not reason
+            and not run.platform_task_id
+            and run.state == "preparing"
+            and edit.get("business_status") == "in_progress"
+            and isinstance(decision := edit.get("decision"), str)
+        ):
+            detail = f"Decision · {decision}"
         if header:
-            state.receipts.append((header, _excerpt(f"{run.task_name} {reason}", 360)))
+            state.receipts.append((header, _excerpt(detail, 360)))
         if reason:
             state.questions.append(_excerpt(f"{source} {reason}", 200))
         if run.state == "succeeded":
@@ -429,13 +457,12 @@ def build_research_state(
     state.constraints.extend(islice(_choices(snapshot), 3))
     plan = current.plan
     if plan:
-        state.objective.insert(0, _excerpt(f"[{source}] {plan.goal}", 380))
+        state.guidance.append(_excerpt(f"[{source}] {plan.goal}", 280))
         if plan.constraints:
-            state.constraints.insert(
-                0,
+            state.guidance.append(
                 _excerpt(
                     f"[{source}] Plan constraints · " + " / ".join(plan.constraints),
-                    520,
+                    430,
                 ),
             )
         if current.route_evidence:
@@ -526,6 +553,7 @@ def active_plan_status(project: ProjectView) -> str:
     return (
         f"Start confirmation is complete for plan {project.plan_sequence}. "
         "This supersedes earlier waits for this plan to start. "
+        "Adapt suggested steps and parameters within the confirmed scope. "
         "Respect later user changes, stops and separate reviews."
     )
 

@@ -25,7 +25,11 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.echomind_chat import CHAT_PROFILE
 from pyromind_runtime.domain.events import HarnessEvent, ProductEvent, ProductEventType
 from pyromind_runtime.domain.experiment_plans import ExperimentContext
-from pyromind_runtime.domain.preparation import ProjectView, SetPreparationPlan
+from pyromind_runtime.domain.preparation import (
+    PlanExtensionRecord,
+    ProjectView,
+    SetPreparationPlan,
+)
 from pyromind_runtime.domain.snapshot import (
     ConversationSnapshot,
     ExternalTaskState,
@@ -351,6 +355,96 @@ def test_resource_analysis_stage_gate_is_independent_of_task_order(
         assert [task.id for task, _, _ in steps] == ["resource_audit", "baseline"]
         assert steps[0][1] == {"frozen": "/workspace/source.jsonl"}
         assert steps[0][2] is not None
+
+
+def test_pending_consumer_does_not_hold_its_own_producer():
+    plan = plan_request().plan.model_dump(mode="json")
+    source, consumer = plan["tasks"]
+    producer = {**consumer, "id": "prepare", "outputs": [{"name": "features"}]}
+    consumer["inputs"] = [
+        {"name": "data", "task_id": "prepare", "output_name": "features"}
+    ]
+    plan["tasks"] = [source, consumer, producer, {**producer, "id": "another"}]
+    project = ProjectView(
+        project_id="project",
+        conversation_id="session",
+        plan_sequence=1,
+        creation_command_id="create",
+        plan=ExperimentContext.model_validate(plan),
+    )
+    done = local_completion()
+    data = next(plan_executions(project, [done])).model_copy(
+        update={"execution_outputs": done["verified_outputs"]}
+    )
+    snapshot = ConversationSnapshot(
+        conversation_id="session",
+        capabilities=HarnessCapabilities(),
+        experiment_executions=(data,),
+    )
+    expected = (project.plan.tasks[2], {"dataset": "/workspace/prepared.jsonl"})
+    assert next_approved_task(project, [done], "data") == expected
+    assert list(independent_plan_steps(project, snapshot, [done])) == [
+        (*expected, None)
+    ]
+    pending = PlanExtensionRecord(
+        approved=False,
+        request_id="update",
+        extension_version=1,
+        payload_sha256="a" * 64,
+        updated_task_ids=("prepare",),
+        reason="New scope",
+    )
+    awaiting = project.model_copy(update={"plan_extensions": (pending,)})
+    assert next_approved_task(awaiting, [done], "data") is None
+    assert not list(independent_plan_steps(awaiting, snapshot, [done]))
+    for status in ("blocked", "submitted", "in_progress", "failed"):
+        rows = [done, {"id": "prepare", "business_status": status}]
+        assert not list(independent_plan_steps(project, snapshot, rows))
+        assert next_approved_task(project, rows, "data") is None
+
+    ready = {
+        "id": "prepare",
+        "stage_id": "stage",
+        "business_status": "completed",
+        "verified_outputs": {"features": "/workspace/features.jsonl"},
+    }
+    prepared = next(plan_executions(project, [ready])).model_copy(
+        update={"execution_outputs": ready["verified_outputs"]}
+    )
+    snapshot = snapshot.model_copy(update={"experiment_executions": (data, prepared)})
+    expected = (project.plan.tasks[1], {"data": "/workspace/features.jsonl"})
+    assert next_approved_task(project, [done, ready], "prepare") == expected
+    assert list(independent_plan_steps(project, snapshot, [done, ready])) == [
+        (*expected, None)
+    ]
+
+
+def test_only_consumers_of_the_report_wait_for_its_delivery():
+    plan = plan_request().plan.model_dump(mode="json")
+    source, consumer = plan["tasks"]
+    source["outputs"].append({"name": "summary", "kind": "report"})
+    project = ProjectView(
+        project_id="project",
+        conversation_id="session",
+        plan_sequence=1,
+        creation_command_id="create",
+        plan=ExperimentContext.model_validate(plan),
+    )
+    done = local_completion()
+    assert next_approved_task(project, [done], "data", ready_deliveries=set()) == (
+        project.plan.tasks[1],
+        {"dataset": "/workspace/prepared.jsonl"},
+    )
+    consumer["inputs"][0]["output_name"] = "summary"
+    project = project.model_copy(
+        update={"plan": ExperimentContext.model_validate(plan)}
+    )
+    done["verified_outputs"]["summary"] = "/workspace/report.json"
+    assert next_approved_task(project, [done], "data", ready_deliveries=set()) is None
+    assert next_approved_task(project, [done], "data", ready_deliveries={"data"}) == (
+        project.plan.tasks[1],
+        {"dataset": "/workspace/report.json"},
+    )
 
 
 def test_approved_continuation_requires_proven_local_outputs():

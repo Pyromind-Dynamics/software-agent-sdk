@@ -1,6 +1,6 @@
 import type { ObservationRecorder } from "./observability/recorder.js";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
-import type { InlineExtension, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { BeforeAgentStartEvent, ExtensionContext, InlineExtension } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./protocol.js";
 
 const REPEATED_RESULT_NOTICE = "[no new information: identical call and result]";
@@ -77,88 +77,25 @@ function isArgumentError(
   );
 }
 
-const METHOD_HINT = "Include top-level training_method alongside entry_task_id and plan for the current Train round.";
-const BINDING_HINT = "Bind each Train split to an input resource covering its path or a Dataset output with training_split.";
-
-// Only replay fixed advice for deterministic input failures. Never copy a draft
-// token, plan content or an arbitrary tool error into a system prompt.
-function planCorrection(blocks: readonly ObservationBlock[]): string | undefined {
-  const first = blocks[0];
-  if (first?.type !== "text") return;
-  const text = first.text.replace(/^request_failed: /, "");
-  // A second interruption can follow a guard rejection instead of a host call.
-  if (text === METHOD_HINT || text === BINDING_HINT || text === METHOD_HINT + " " + BINDING_HINT) return text;
-  // Older sessions predate structured field diagnostics.
-  if (text === "Select a training method for the plan" || text.startsWith("Set top-level training_method ")) return METHOD_HINT;
-  if (/^Training files for .+ must belong to its input resources /.test(text)) return BINDING_HINT;
-  const marker = "Correct the plan fields: ";
-  const start = text.indexOf(marker);
-  if (start < 0 || (start > 0 && !text.startsWith("repair_id="))) return;
-  let issues: unknown;
-  try {
-    issues = JSON.parse(text.slice(start + marker.length));
-  } catch {
-    return;
-  }
-  if (!Array.isArray(issues)) return;
-  let method = false;
-  let binding = false;
-  for (const issue of issues) {
-    if (!isRecord(issue)) continue;
-    if (issue.field === "training_method" && issue.code === "missing") method = true;
-    if (issue.code === "training_input_binding") binding = true;
-  }
-  return [method && METHOD_HINT, binding && BINDING_HINT].filter(Boolean).join(" ") || undefined;
-}
-
-function interruptedPlan(branch: SessionEntry[], root: string) {
-  let resultId: string | undefined;
-  let correction: string | undefined;
-  let key: string | undefined;
-  for (let i = branch.length - 1; i >= 0; i--) {
-    const entry = branch[i];
-    if (entry.type === "custom" && entry.customType === "pyromind.turn") {
-      return isRecord(entry.data) && entry.data.runId === root && correction && key
-        ? { key, correction } : undefined;
-    }
-    if (entry.type !== "message") continue;
-    const message = entry.message;
-    if (message.role === "user" && !key) return;
-    if (!resultId && message.role === "toolResult" && message.toolName === "set_preparation_plan") {
-      if (!message.isError || (isRecord(message.details) && message.details.retryable === true)) return;
-      correction = planCorrection(message.content);
-      if (!correction) return;
-      resultId = message.toolCallId;
-    }
-    if (resultId && !key && message.role === "assistant") {
-      for (const block of message.content) {
-        if (block.type === "toolCall" && block.id === resultId && block.name === "set_preparation_plan") {
-          key = callKey(block.name, block.arguments);
-        }
-      }
-    }
-  }
+export interface CallCorrections {
+  reason(toolName: string, content: readonly ObservationBlock[]): string | undefined;
+  recover(event: BeforeAgentStartEvent, ctx: ExtensionContext): {
+    toolName: string; input: unknown; correction: string; systemPrompt: string;
+  } | undefined;
 }
 
 export function createNoProgressGuardExtension(
   recorder?: ObservationRecorder,
-  echomind = false,
+  corrections?: CallCorrections,
 ): InlineExtension {
   return (pi) => {
     const outcomes = new Map<string, CallOutcome>();
     const blockedCalls = new Set<string>();
     const invalidCalls = new Map<string, string>();
-    let recovered: ReturnType<typeof interruptedPlan>;
-    if (echomind) pi.on("before_agent_start", (event, ctx) => {
-      recovered = undefined;
-      if (event.messageType !== "custom" || event.message.customType !== "pyromind.recovery") return;
-      const details = event.message.details;
-      if (!isRecord(details) || typeof details.root_run_id !== "string") return;
-      recovered = interruptedPlan(ctx.sessionManager.getBranch(), details.root_run_id);
-      if (recovered) return {
-        systemPrompt: event.systemPrompt + "\nThe last plan was rejected. " + recovered.correction +
-          " If still authorized, resend the full corrected request without the prior repair_id.",
-      };
+    let recovered: ReturnType<CallCorrections["recover"]>;
+    if (corrections) pi.on("before_agent_start", (event, ctx) => {
+      recovered = corrections.recover(event, ctx);
+      if (recovered) return { systemPrompt: recovered.systemPrompt };
     });
     pi.on("agent_start", () => {
       // A callback or user request can introduce new receipts even when the
@@ -166,7 +103,7 @@ export function createNoProgressGuardExtension(
       outcomes.clear();
       blockedCalls.clear();
       invalidCalls.clear();
-      if (recovered) invalidCalls.set(recovered.key, recovered.correction);
+      if (recovered) invalidCalls.set(callKey(recovered.toolName, recovered.input), recovered.correction);
       recovered = undefined;
     });
 
@@ -218,8 +155,7 @@ export function createNoProgressGuardExtension(
       const priorRepeats = prior?.digest === digest && prior.failed === failed ? prior.repeats : 0;
       const retryable = failed && details?.retryable === true;
       const workspaceChanged = !failed && details?.workspace_changed === true;
-      const correction = echomind && failed && !retryable && event.toolName === "set_preparation_plan"
-        ? planCorrection(event.content) : undefined;
+      const correction = failed && !retryable ? corrections?.reason(event.toolName, event.content) : undefined;
       const invalid = !!correction || details?.invalid_arguments === true || isArgumentError(failed, event.content);
       // Identical successful status reads are normal while the platform is busy.
       const skip = retryable || (polling && !failed && !invalid);

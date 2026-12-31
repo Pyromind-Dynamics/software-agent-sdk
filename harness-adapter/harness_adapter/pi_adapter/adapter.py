@@ -3405,11 +3405,18 @@ class PiAdapter:
                 session.session_id, None if failed else session.context
             )
 
-    def _unsubmitted_version_retry(
+    def _can_retry_checkpoint(
         self, session: _PiSession, row: dict, project: str, route: str
     ) -> bool:
-        """Require the original failed binding and absence of both receipt keys."""
-        return can_repair_evaluation(row) and self._local_submission_absent(
+        if row["kind"] != "checkpoint" or not can_repair_evaluation(row):
+            return False
+        receipt = row["receipt"]
+        if receipt.get("failure_category") not in {
+            "script_binding",
+            "script_preflight",
+        }:
+            return True
+        return not has_submission_evidence(receipt) and self._local_submission_absent(
             session, row, project, route, require_missing=True
         )
 
@@ -4245,14 +4252,7 @@ class PiAdapter:
                         "and cluster"
                     )
                 [saved] = matches
-            repairable = saved["kind"] == "checkpoint" and can_repair_evaluation(saved)
-            if (
-                repairable
-                and saved["receipt"].get("failure_category") == "script_binding"
-            ):
-                repairable = self._unsubmitted_version_retry(
-                    session, saved, project, route
-                )
+            repairable = self._can_retry_checkpoint(session, saved, project, route)
             superseded = repairable and self._superseded_attempt(saved, rows)
             if request.operation == "retry":
                 if not repairable:
@@ -4474,15 +4474,20 @@ class PiAdapter:
                         )
                     if recorded.get("script_sha256") or repair_from is not None:
                         continue
-                    binding_failure = (
+                    preflight_failure = (
                         earlier["receipt"].get("failure_category") == "script_binding"
                         and earlier["receipt"].get("error")
                         == PREFLIGHT_VERSION_MISMATCH
+                    ) or (
+                        earlier["receipt"].get("failure_category") == "script_preflight"
+                        and earlier["receipt"].get("reason")
+                        == "script_validation_failed"
+                        and not request.frozen_reward
                     )
                     if (
-                        binding_failure
+                        preflight_failure
                         and not recorded
-                        and not self._unsubmitted_version_retry(
+                        and not self._can_retry_checkpoint(
                             session, earlier, project, route
                         )
                     ):
@@ -4506,7 +4511,7 @@ class PiAdapter:
                         )
                     ):
                         repair_from = earlier["receipt"]
-                        allow_worker_reuse = binding_failure and not recorded
+                        allow_worker_reuse = preflight_failure and not recorded
 
             failed_script_sha256 = (
                 str(repair_from.get("script_sha256") or "")
@@ -4882,10 +4887,15 @@ class PiAdapter:
                             "error",
                             "failure_category",
                             "validation_failures",
+                            "generation_stops",
                             "repair_round",
                         )
                         if k in candidate
                     }
+                    if isinstance(error := pending.get("error"), str):
+                        pending["error"] = redact_failure_text(
+                            session.sdk_secrets.mask_secrets_in_output(error)
+                        )
                     pending["attempt_id"] = attempt_id
                     ledger.record(attempt_id, pending)
                     return pending
@@ -7757,14 +7767,9 @@ class PiAdapter:
                         "training_run": saved["training_run"],
                         "step": saved["step"],
                     }
-            elif (
-                can_repair_evaluation(saved)
-                and not self._superseded_attempt(saved, rows)
-                and (
-                    receipt.get("failure_category") != "script_binding"
-                    or self._unsubmitted_version_retry(session, saved, project, route)
-                )
-            ):
+            elif self._can_retry_checkpoint(
+                session, saved, project, route
+            ) and not self._superseded_attempt(saved, rows):
                 data["retry_request"] = {
                     "operation": "retry",
                     "attempt_id": saved["id"],
@@ -7908,6 +7913,19 @@ class PiAdapter:
             if isinstance(request, sdk_reads.Describe):
                 data = await asyncio.to_thread(sdk_reads.describe, request)
                 index_hit = data.pop("index_hit")
+                if (
+                    data.get("total") == 0
+                    and request.query
+                    and re.fullmatch(sdk_reads.NAME_PATTERN, request.query)
+                    and self._sdk_read_enabled(session, "sdk_query")
+                ):
+                    data["related_lookup"] = {
+                        "tool": "sdk_query",
+                        "arguments": {
+                            "operation": "get_node_info",
+                            "query": request.query,
+                        },
+                    }
                 text = json.dumps(data, ensure_ascii=False)
             elif operation == "iteration_baseline":
                 text = json.dumps(scope, ensure_ascii=False)
@@ -8076,12 +8094,16 @@ class PiAdapter:
                     query and query.out_id and query.out_id.startswith("echomind-eval-")
                 ),
             )
-            if (
-                category == "invalid_arguments"
-                and name == "sdk_query"
-                and arguments.get("operation") in ("context", "checkpoint_status")
-            ):
-                hint = "Pass only operation. Omit names, task_id and out_id."
+            if category == "invalid_arguments":
+                if name == "sdk_describe":
+                    hint = (
+                        "Use query for keyword search or symbols for exact lookups. "
+                        "Use source=true only with symbols."
+                    )
+                elif arguments.get("operation") == "get_node_info":
+                    hint = "Use query for discovery or names for schemas. Choose one."
+                elif arguments.get("operation") in ("context", "checkpoint_status"):
+                    hint = "Pass only operation. Omit names, task_id and out_id."
             elif self._read_cohort(session) == "focused":
                 if category == "managed_eval_reference":
                     hint = "Use checkpoint_status and eval_inspect for Eval."

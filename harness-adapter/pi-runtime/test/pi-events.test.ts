@@ -34,6 +34,30 @@ test("failed tools retain structured error codes, with fallback for legacy or in
   assert.equal(legacy.payload.details, null);
 });
 
+test("tool errors distinguish argument validation, waiting, interruption and host failures", () => {
+  const normalizer = new PiEventNormalizer("s1", "r1");
+  for (const [toolName, text, details, expected] of [
+    ["ask_user", 'Validation failed for tool "ask_user": missing field', {}, "invalid_tool_arguments"],
+    ["read", "PATH_SCOPE_ERROR: outside the workspace", {}, "PATH_SCOPE_ERROR"],
+    ["read", "File not found: knowledge/nodes/unknown.md", {}, "path_not_found"],
+    ["handoff_to_main", "A submitted platform task is pending. Its terminal callback will resume this task.",
+      {}, "external_task_pending"],
+    ["grep", "A user update superseded this call.", {}, "superseded_by_user"],
+    ["plan_validate", "request_failed: validation rejected", {}, "request_failed"],
+    ["custom", "unavailable", { failure_stage: "transport" }, "tool_transport_failed"],
+    ["read", "PATH_SCOPE_ERROR: example", { error_code: "original" }, "original"],
+    ["terminal", 'Validation failed for tool "ask_user": example', {}, "tool_execution_failed"],
+  ] as const) {
+    const [event] = normalizer.translate({
+      type: "tool_execution_end", toolCallId: "call", toolName,
+      result: { content: [{ type: "text", text }], details }, isError: true,
+    } as AgentSessionEvent);
+    assert.equal(event.kind, "tool.failed");
+    assert.equal(event.payload.error_code, expected);
+    assert.deepEqual(event.payload.details, details);
+  }
+});
+
 test("tool completion reports generic arguments without workflow semantics", () => {
   const normalizer = new PiEventNormalizer("s1", "r1");
   normalizer.translate({

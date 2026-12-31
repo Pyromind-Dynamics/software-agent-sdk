@@ -4,9 +4,11 @@ import asyncio
 import hashlib
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
@@ -217,6 +219,12 @@ async def test_relay_survives_approved_project_start(
                 "set_preparation_plan" in tools[1] and "submit_workflow" not in tools[1]
             )
             assert {"handoff_to_main", "record_plan_task"} <= tools[3]
+            skill = (
+                Path(__file__).resolve().parents[2]
+                / ".agents/skills/research-methodology/SKILL.md"
+            )
+            _, header, body = skill.read_text(encoding="utf-8").split("---", 2)
+            description = yaml.safe_load(header)["description"]
             for turn in (0, 4):
                 assert "label_studio_project" not in tools[turn]
                 delegate = next(
@@ -234,6 +242,9 @@ async def test_relay_survives_approved_project_start(
                 messages = requests[turn]["messages"]
                 prompt = messages[0]["content"]
                 assert "dataset-labeling" in prompt
+                assert "<name>research-methodology</name>" in prompt
+                assert description in prompt
+                assert body.strip() not in prompt
                 assert "rubric-elicitation" not in prompt
                 assert "handoff_to_platform" not in prompt
                 assert "system_reminder" not in json.dumps(messages)

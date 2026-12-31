@@ -48,6 +48,7 @@ export function withEvidenceAnalysis(
     } } as TSchema,
     async execute(id, args, signal, update) {
       if (!isRecord(args) || args.analysis === undefined) return inspect.execute(id, args, signal, update);
+      if (args.mode === "schema") throw new Error("Use mode=schema without analysis");
       const job = args.analysis;
       if (!isRecord(job) || typeof job.kind !== "string" || !kinds.includes(job.kind) ||
           typeof job.question !== "string" || !job.question.trim() || job.question.length > 600 ||

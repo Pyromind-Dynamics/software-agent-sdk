@@ -23,6 +23,7 @@ from pyromind_runtime.domain.preparation import (
     PlanExtensionRecord,
     SetIterationPlan,
 )
+from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import TaskRunProgress, TimelineOperation
 from pyromind_runtime.infrastructure.sql_preparation import SQLPreparationStore
 from pyromind_runtime.ports.harness import SessionSpec
@@ -880,8 +881,9 @@ async def test_dataset_revision_rechecks_before_switching(
         assert len(snapshot.experiment_queue or ()) == 1
 
 
-async def test_unsubmitted_sft_revision_rechecks_before_switching(
-    preparation_setup, ready_request, waiting_revision, monkeypatch
+@pytest.mark.parametrize("training_method", ["sft", "rule_rl"])
+async def test_unsubmitted_training_revision_rechecks_before_switching(
+    preparation_setup, ready_request, waiting_revision, monkeypatch, training_method
 ):
     from pyromind_runtime.domain.preparation import PreparationPolicy
     from pyromind_runtime.domain.task_correlation import (
@@ -898,7 +900,7 @@ async def test_unsubmitted_sft_revision_rechecks_before_switching(
         }
     )
     request = ready_request.model_dump(mode="json")
-    request["training_method"] = "sft"
+    request["training_method"] = training_method
     request["plan"]["stages"][0]["kind"] = "train"
     original = "/workspace/single.jsonl"
     request["plan"]["resources"][0]["storage_path"] = original
@@ -985,7 +987,32 @@ async def test_unsubmitted_sft_revision_rechecks_before_switching(
             [other] = plan_executions(project, [{**row, "next_action": invalid}])
             assert not runtime._failed_training_check(project, other)
         runtime._record_execution(product, waiting)
-        status = runtime._iteration_status(product.load_snapshot(), project)
+        product.apply_configuration(
+            SessionPolicy(
+                tool_allowlist=(
+                    "sdk_query",
+                    "terminal",
+                    "set_iteration_plan",
+                    "ask_user",
+                ),
+                command_allowlist=("enqueue_task",),
+            )
+        )
+        scope = await runtime.platform_sdk_read_scope(
+            cid, context, "sdk_query", "context", None
+        )
+        status = scope["iteration"]
+        assert not status["can_revise"]
+        [run] = scope["executions"]
+        assert run["train_block"] == reason
+        assert run["attempt"] == 1 and not run["platform_task_ids"]
+        if training_method == "rule_rl":
+            assert status["next_action"] == "check_training_inputs_and_receipts"
+            assert "training_data_revision_requirements" not in status
+            with pytest.raises(ValueError, match="same task and attempt"):
+                await save()
+            lookup.has_tasks_for_out_ids.assert_not_awaited()
+            return
         assert status["next_action"] == "verify_training_data_revision"
         with pytest.raises(ValueError, match="start_execution"):
             await runtime.preparation_call(

@@ -84,6 +84,7 @@ from pyromind_runtime.domain.task_correlation import (
 from pyromind_runtime.domain.versions import (
     ArtifactVersion,
     RunSource,
+    canonical,
     fingerprint,
 )
 from pyromind_runtime.domain.workflow_execution import (
@@ -1470,6 +1471,39 @@ def verified_finished_training(
     )
 
 
+def _verified_train_config(
+    receipt: WorkflowExecutionRequest,
+    artifacts: tuple[ArtifactVersion, ...],
+    storage: WorkflowStorageReader,
+) -> str | None:
+    # workflow_path can point to a VersionRun after SDK metadata enrichment.
+    version = next(
+        (
+            item
+            for item in artifacts
+            if item.registration_key == f"{receipt.request_id}:config"
+        ),
+        None,
+    )
+    if (
+        version is None
+        or version.kind != "config"
+        or version.logical_key != "workflow-config"
+        or version.state != "ready"
+        or not version.manifest.storage_ref
+        or version.manifest.digest
+        != fingerprint({"config.json": fingerprint(receipt.workflow)})
+    ):
+        return None
+    path = to_storage_api_path(version.manifest.storage_ref)
+    try:
+        if storage.read(path) != canonical(receipt.workflow).encode():
+            return None
+    except (EvaluationStorageMissingError, FileNotFoundError):
+        return None
+    return from_storage_api_path(path)
+
+
 async def verified_sdk_train_outputs(
     store: FileProductStore,
     project: ProjectView,
@@ -1477,8 +1511,10 @@ async def verified_sdk_train_outputs(
     context: RequestContext,
     storage_factory: Callable[[RequestContext], WorkflowStorageReader],
     read_node_output: AcceptedNodeOutputReader,
+    *,
+    config_versions: tuple[ArtifactVersion, ...] = (),
 ) -> dict[str, str] | None:
-    """Resolve the successful SDK Train attempt's declared model outputs."""
+    """Resolve model outputs and the accepted workflow of the same Train attempt."""
     if (
         run.role_id != "main"
         or run.project_id != project.project_id
@@ -1509,7 +1545,15 @@ async def verified_sdk_train_outputs(
     ):
         return None
 
-    def selected() -> tuple[ExternalTaskState, _TrainGraphOutputs] | None:
+    def selected() -> (
+        tuple[
+            ExternalTaskState,
+            _TrainGraphOutputs,
+            WorkflowExecutionRequest,
+            ExperimentExecutionView,
+        ]
+        | None
+    ):
         store.authorize(context.user_id, context.profile_id)
         snapshot = store.load_snapshot()
         if snapshot.conversation_id != project.conversation_id:
@@ -1565,12 +1609,12 @@ async def verified_sdk_train_outputs(
         )
         if receipt is None or (graph := _train_graph_outputs(receipt.workflow)) is None:
             return None
-        return terminal, graph
+        return terminal, graph, receipt, latest
 
     verified = await asyncio.to_thread(selected)
     if verified is None:
         return None
-    terminal, graph = verified
+    terminal, graph, receipt, latest = verified
     if "merged_model" in names and not graph.merge:
         return None
     if final_with_steps and graph.merge:
@@ -1581,7 +1625,21 @@ async def verified_sdk_train_outputs(
         context, x_cluster=terminal.correlation.cluster or context.x_cluster
     )
     storage = storage_factory(context)
-    outputs = {}
+    outputs: dict[str, str] = {}
+    if config_versions:
+        config = await asyncio.to_thread(
+            _verified_train_config, receipt, config_versions, storage
+        )
+        if config:
+            outputs["training_config"] = config
+        if (
+            latest.platform_task_id == terminal.task_id
+            and names <= latest.execution_outputs.keys()
+        ):
+            return {
+                **outputs,
+                **{name: latest.execution_outputs[name] for name in names},
+            }
     port_values = {}
     for name in sorted(names):
         collection = name in CHECKPOINT_COLLECTIONS

@@ -97,7 +97,7 @@ export async function evaluateCheckpoint(request: JsonObject, peer: JsonlRpcPeer
     const text = answer.content.filter(item => item.type === "text").map(item => item.text).join("").trim();
     if (preflight && text === "STOP") {
       return { phase: "failed", reason: "script_validation_failed",
-        error: "No complete adapter returned. Implement both required functions using the supplied schema." };
+        generation_issue: "model_stopped", error: "No complete adapter returned. Scorer generation stopped (STOP)." };
     }
     if (validationFailure && text === "STOP") {
       return { phase: "failed", reason: "script_validation_failed", error: validationFailure.error };

@@ -1,5 +1,6 @@
 from dataclasses import replace
 from functools import partial
+from typing import Literal
 
 import pytest
 
@@ -16,7 +17,11 @@ from pyromind_runtime.domain.experiment_plans import (
     ResearchHypothesis,
 )
 from pyromind_runtime.domain.preparation import ProjectView, SetPreparationPlan
-from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineMessage
+from pyromind_runtime.domain.snapshot import (
+    ConversationSnapshot,
+    TimelineMessage,
+    TimelineOperation,
+)
 from pyromind_runtime.domain.stage_analysis import (
     StageAnalysisJob,
     StageAnalysisMetric,
@@ -357,6 +362,75 @@ def _memory_for_requests(ready_request, view, *requests):
         ),
     )
     return render_project_memory(project, snapshot, None, {}, view)
+
+
+@pytest.mark.parametrize("view", ["decision", "execution"])
+def test_only_current_accepted_decision_survives_recovery(ready_request, view):
+    project = ProjectView(
+        project_id="proj",
+        conversation_id="conv",
+        plan_sequence=2,
+        creation_command_id="approve",
+        plan=ready_request.plan,
+    )
+    run = ExperimentExecutionView(
+        project_id="proj",
+        plan_sequence=2,
+        task_id="first",
+        task_name="Evaluate",
+        stage_id="evaluation",
+        role_id="main",
+        run_id="try2",
+        plan_attempt=2,
+        state="preparing",
+        report_state="not_started",
+    )
+
+    def edit(
+        i, decision, status: Literal["completed", "failed"] = "completed", **fields
+    ):
+        return TimelineOperation(
+            item_id=str(i),
+            started_seq=i,
+            name="record_plan_task",
+            status=status,
+            details={
+                "task_id": "first",
+                "plan_sequence": 2,
+                "attempt": 2,
+                "business_status": "in_progress",
+                "decision": decision,
+                **fields,
+            },
+        )
+
+    snapshot = ConversationSnapshot(
+        conversation_id="conv",
+        capabilities=HarnessCapabilities(),
+        timeline=(
+            edit(1, "obsolete", business_status="blocked"),
+            edit(2, "use smaller batch\nWANDB_API_KEY=private-value"),
+            edit(3, "other attempt", attempt=1),
+            edit(4, "rejected", status="failed"),
+            edit(5, "other plan", plan_sequence=1),
+        ),
+    )
+    memory = render_project_memory(project, snapshot, None, {"first": run}, view)
+    assert "Decision · use smaller batch" in memory
+    assert not any(
+        s in memory
+        for s in (
+            "obsolete",
+            "private-value",
+            "other attempt",
+            "rejected",
+            "other plan",
+        )
+    )
+    assert "Plan constraints" in memory.split("## Plan guidance")[1]
+    submitted = run.model_copy(update={"platform_task_id": "42"})
+    memory = render_project_memory(project, snapshot, None, {"first": submitted}, view)
+    assert "use smaller batch" not in memory
 
 
 @pytest.mark.parametrize("view", ["decision", "execution"])
