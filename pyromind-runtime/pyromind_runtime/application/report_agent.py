@@ -19,11 +19,13 @@ from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import ExperimentTask
+from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineOperation
 from pyromind_runtime.domain.storage_paths import (
     from_storage_api_path,
     resolve_conversation_storage_path,
     to_storage_api_path,
 )
+from pyromind_runtime.domain.task_correlation import TaskCorrelation
 from pyromind_runtime.domain.versions import canonical, check_persistable, fingerprint
 from pyromind_runtime.ports.harness import (
     ProjectReportAgent,
@@ -158,6 +160,133 @@ def _missing_training_classes(fields: JsonObject, task: ExperimentTask) -> bool 
     )
 
 
+def training_report_counters(
+    run: ExperimentExecutionView,
+    snapshot: ConversationSnapshot,
+    cluster: str | None,
+    verify: Callable[[TaskCorrelation], bool],
+) -> JsonObject | None:
+    """Reuse numeric observations without granting access to sibling files."""
+    task_id = run.platform_task_id
+    model = run.execution_outputs.get("final_model")
+    if (
+        not task_id
+        or not cluster
+        or not model
+        or run.role_id != "main"
+        or run.state != "succeeded"
+        or (run.stage_snapshot or {}).get("kind") != "train"
+        or run.platform_task_ids not in ((), (task_id,))
+    ):
+        return None
+    task = next((t for t in snapshot.external_tasks if t.task_id == task_id), None)
+    if (
+        not task
+        or task.kind != "workflow_run"
+        or task.status != "succeeded"
+        or task.x_cluster != cluster
+        or not (ref := task.correlation)
+        or ref.conversation_id != snapshot.conversation_id
+        or ref.cluster != cluster
+        or ref.task_kind != task.kind
+        or ref.type != "main"
+        or not (execution := ref.execution)
+        or execution.project_id != run.project_id
+        or execution.task_id != run.task_id
+        or execution.attempt != run.plan_attempt
+        or execution.plan_sequence != run.plan_sequence
+        or not ref.signature
+        or not verify(ref)
+    ):
+        return None
+    # Only the latest structured inventory for this callback can be used.
+    inspection = next(
+        (
+            item
+            for item in reversed(snapshot.timeline)
+            if isinstance(item, TimelineOperation)
+            and item.name == "training_analysis"
+            and item.task_id == task_id
+            and item.run_id
+            and item.run_id.startswith(f"callback:{task_id}:succeeded:")
+            and isinstance(item.arguments, dict)
+            and item.arguments.get("operation") == "artifacts"
+            and item.arguments.get("task_id") == task_id
+        ),
+        None,
+    )
+    if (
+        not inspection
+        or inspection.status != "completed"
+        or not isinstance(inspection.details, dict)
+        or inspection.details.get("operation") != "artifacts"
+        or not isinstance(result := inspection.details.get("result"), dict)
+        or result.get("task_id") != task_id
+        or not isinstance(nodes := result.get("training_nodes"), list)
+        or len(nodes) != 1
+        or not isinstance(node := nodes[0], dict)
+        or node.get("issues")
+        or not isinstance(root := node.get("output_path"), str)
+        or f"{root}/final_model" != model
+        or not isinstance(checkpoints := node.get("checkpoints"), list)
+    ):
+        return None
+    matches = [
+        (c, state)
+        for c in checkpoints
+        if isinstance(c, dict)
+        and type(step := c.get("step")) is int
+        and step > 0
+        and c.get("path") == f"{root}/checkpoint-{step}"
+        and c.get("complete") is True
+        and not c.get("issues")
+        and isinstance(state := c.get("trainer_state"), dict)
+        and type(state.get("global_step")) is int
+        and type(state.get("max_steps")) is int
+        and state["global_step"] == state["max_steps"] == step
+    ]
+    if len(matches) != 1:
+        return None
+    last, state = matches[0]
+    counters: JsonObject = {
+        k: v
+        for k in ("global_step", "max_steps", "epoch", "train_batch_size", "save_steps")
+        if isinstance(v := state.get(k), (int, float))
+        and not isinstance(v, bool)
+        and 0 <= v < 1e100
+    }
+    logs: JsonObject = {}
+    if isinstance(summary := last.get("training_log_summary"), dict):
+        for key in (
+            "loss",
+            "grad_norm",
+            "reward",
+            "reward_std",
+            "train_runtime",
+            "step_time",
+        ):
+            entry = summary.get(key)
+            if (
+                isinstance(entry, dict)
+                and type(count := entry.get("count")) is int
+                and type(zero := entry.get("zero")) is int
+                and 0 <= zero <= count < 2**63
+                and count > 0
+                and all(
+                    isinstance(value := entry.get(k), (int, float))
+                    and not isinstance(value, bool)
+                    and abs(value) < 1e100
+                    for k in ("mean", "max")
+                )
+            ):
+                logs[key] = {k: entry[k] for k in ("count", "zero", "mean", "max")}
+    return {
+        "platform_task_id": task_id,
+        "trainer_state": counters,
+        "training_log_summary": logs,
+    }
+
+
 async def prepare_report_outputs(
     agent: ProjectReportAgent,
     handle: SessionHandle,
@@ -171,6 +300,7 @@ async def prepare_report_outputs(
     *,
     platform_task_statuses: dict[str, str] | None = None,
     workflow_elapsed_ms: dict[str, int] | None = None,
+    training_counters: JsonObject | None = None,
     failed_output_dirs: tuple[str, ...] = (),
     approved_constraints: tuple[str, ...] = (),
     is_current: Callable[[], bool] | None = None,
@@ -602,6 +732,8 @@ async def prepare_report_outputs(
         and bool(run.report_evidence_key)
         and is_current is not None
     )
+    if train and training_counters:
+        evidence["checkpoint_training_observation"] = training_counters
     if dataset or train:
         miss_reason = "range_read_unsupported"
         prefetch_metrics["prefetch_candidate_count"] = 0

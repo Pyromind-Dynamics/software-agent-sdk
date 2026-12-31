@@ -298,3 +298,105 @@ async def test_missing_predictions_feedback_can_be_corrected_with_existing_evide
     assert len(written) == 1
     assert json.loads(written[0].read_bytes())["source"] == {"platform_task_id": "2095"}
     assert prediction.read_bytes() == original
+
+
+async def test_training_report_uses_only_bound_terminal_numeric_evidence(
+    report_delivery_setup,
+):
+    from pyromind_runtime.application.report_agent import training_report_counters
+    from pyromind_runtime.domain.snapshot import ExternalTaskState, TimelineOperation
+    from pyromind_runtime.domain.task_correlation import (
+        ProjectTaskReference,
+        TaskCorrelation,
+    )
+
+    _, store, _, _, base, _ = report_delivery_setup
+    run = base.model_copy(
+        update=dict(
+            state="succeeded",
+            stage_snapshot={"kind": "train"},
+            execution_outputs={"final_model": "/run/final_model"},
+        )
+    )
+    ref = store.issue_task_correlation(
+        TaskCorrelation(
+            conversation_id="session",
+            task_kind="workflow_run",
+            cluster="c",
+            origin_run_id="origin",
+            execution=ProjectTaskReference(
+                project_id="project", task_id="evaluate", attempt=2, plan_sequence=1
+            ),
+        )
+    )
+    task = ExternalTaskState(
+        task_id="2095",
+        kind="workflow_run",
+        status="succeeded",
+        x_cluster="c",
+        correlation=ref,
+        submitted_at="a",
+        updated_at="b",
+    )
+    ck = dict(
+        path="/run/checkpoint-2",
+        step=2,
+        complete=True,
+        trainer_state=dict(global_step=2, max_steps=2, epoch=0.125, private="ignore"),
+        training_log_summary=dict(
+            reward=dict(count=2, mean=0, max=0, zero=2, private="ignore"),
+            loss=dict(count=1, zero=0, mean="bad", max=0),
+        ),
+    )
+    node: dict = dict(output_path="/run", checkpoints=[ck])
+    op = TimelineOperation(
+        name="training_analysis",
+        item_id="inspection",
+        started_seq=1,
+        task_id="2095",
+        status="completed",
+        run_id="callback:2095:succeeded:receipt",
+        arguments={"operation": "artifacts", "task_id": "2095"},
+        details={
+            "operation": "artifacts",
+            "result": {"task_id": "2095", "training_nodes": [node]},
+        },
+    )
+    snap = store.load_snapshot().model_copy(
+        update=dict(external_tasks=(task,), timeline=(op,))
+    )
+
+    def facts(s=snap, r=run, cluster="c"):
+        return training_report_counters(r, s, cluster, store.verify_task_correlation)
+
+    assert facts() == dict(
+        platform_task_id="2095",
+        trainer_state=dict(global_step=2, max_steps=2, epoch=0.125),
+        training_log_summary=dict(reward=dict(count=2, zero=2, mean=0, max=0)),
+    )
+    assert facts(cluster="other") is None
+    for change in [
+        dict(plan_attempt=1),
+        dict(execution_outputs={"final_model": "/other/final_model"}),
+        dict(plan_sequence=2),
+        dict(state="failed"),
+    ]:
+        assert facts(r=run.model_copy(update=change)) is None
+    assert (
+        facts(
+            snap.model_copy(
+                update=dict(timeline=(op, op.model_copy(update=dict(status="failed"))))
+            )
+        )
+        is None
+    )
+    node["checkpoints"] = [{**ck, "complete": False}]
+    invalid = op.model_copy(
+        update={
+            "details": {
+                "operation": "artifacts",
+                "result": dict(task_id="2095", training_nodes=[node]),
+            }
+        }
+    )
+    assert facts(snap.model_copy(update=dict(timeline=(invalid,)))) is None

@@ -289,7 +289,10 @@ from pyromind_runtime.application.project_observations import (
     project_observations,
     summary_only_attribution,
 )
-from pyromind_runtime.application.report_agent import prepare_report_outputs
+from pyromind_runtime.application.report_agent import (
+    prepare_report_outputs,
+    training_report_counters,
+)
 from pyromind_runtime.application.reusable_workflows import (
     ReusableWorkflows,
     started_run,
@@ -10422,7 +10425,8 @@ class ConversationRuntime:
                             await asyncio.sleep(delay)
                     try:
                         storage = factory(context)
-                        external_tasks = store.load_snapshot().external_tasks
+                        delivery_snapshot = store.load_snapshot()
+                        external_tasks = delivery_snapshot.external_tasks
                         directories = platform_output_directories(run, external_tasks)
                         report = None
                         if (
@@ -10511,6 +10515,16 @@ class ConversationRuntime:
                                         row,
                                         directories,
                                         on_tool,
+                                        training_counters=await asyncio.to_thread(
+                                            training_report_counters,
+                                            run,
+                                            delivery_snapshot,
+                                            context.x_cluster,
+                                            store.verify_task_correlation,
+                                        )
+                                        if (run.stage_snapshot or {}).get("kind")
+                                        == "train"
+                                        else None,
                                         platform_task_statuses={
                                             platform_task.task_id: platform_task.status
                                             for platform_task in external_tasks
