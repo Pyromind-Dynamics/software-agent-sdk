@@ -647,3 +647,14 @@ def test_stage_approved_iteration_score_from_mounted_init(tmp_path, monkeypatch)
         evaluation.stage_iteration_score(approval_id="approved")
     assert len(list(workflow.parent.parent.iterdir())) == 1
     network.assert_not_called()
+
+
+def test_preparation_training_guides_point_to_available_node_contracts():
+    guide = (ROOT / ".agents/skills/training-resource-config/SKILL.md").read_text()
+    plan = (ROOT / PLANNING / "plan.md").read_text()
+    for text in (guide, plan):
+        assert "generate-workflow-dsl/" not in text
+    for node in ("ModelTrainSFTNode", "ModelTrainGRPONode"):
+        contract = f"knowledge/nodes/{node}/{node}.md"
+        assert contract in guide
+        assert (ROOT / contract).is_file()

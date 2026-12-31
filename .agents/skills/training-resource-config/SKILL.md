@@ -12,6 +12,7 @@ description: >-
 不预设 batch 为 1 或 2，不以增大 batch、保持有效批或减少验证次数作为所有任务的目标。
 参数可以增大、减小或沿用，由当前任务的证据决定。
 
+准备阶段只交付参数建议与计划，不加载执行阶段的工作流生成技能。核实训练参数时直接按需读取对应节点契约，例如 `knowledge/nodes/ModelTrainSFTNode/ModelTrainSFTNode.md` 或 `knowledge/nodes/ModelTrainGRPONode/ModelTrainGRPONode.md`。
 生成或修改训练配置前，读取 [参数决策准则](references/decision-rules.md)。
 说明影响效果、成本或交付的设置及取舍，区分估算与实测。
 
@@ -76,11 +77,10 @@ print(schedule)
 
 在承诺固定参数前，按需查 `knowledge/nodes/` 中对应的节点契约或 `sdk_query(get_node_info)`。
 建议值无法指定时可调整或省略。用户固定的参数无法满足时说明差异。
-执行时按[节点映射](../generate-workflow-dsl/references/workflow-contracts.md) 和实时校验核实字段，不通过终端探索平台源码补造契约。
+执行时按已开放的工作流生成技能和实时校验核实字段，不通过终端探索平台源码补造契约。
 
 只要求生成/校验工作流时，交付候选配置和依据即可。已有获准试跑时，
 在预算内覆盖较长样本、完整优化器更新和验证生成，依据峰值显存、吞吐与效果修正配置。
 容量或收益尚不确定时，选择有依据的初始配置并在已授权实验内核验，再依据结果修正。
 实际资源不足或无法验证时说明具体缺口；不扩大资源预算或重启仍在运行的任务。
-Project 执行阶段且该技能已开放时，交给
-[工作流生成](../generate-workflow-dsl/SKILL.md) 写入并校验 DSL；准备阶段只交付参数建议与计划。
+进入 Project 执行阶段且工作流生成技能已开放时，再用该技能写入并校验 DSL。

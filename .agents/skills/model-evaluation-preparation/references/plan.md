@@ -115,6 +115,5 @@ Project 激活后使用 `record_plan_task`，按 `plan_sequence`、`task_id` 和
 WORB 默认由 `PyroMindWandbConfigBuilderNode.wandb_api_key="Auto-fill"` 使用执行账号的 Key，
 准备阶段不要求用户提供 Key，也不把 Key 作为 Init 或计划创建的前置条件。
 用户明确提供其他 W&B/WORB Key 时，可在训练阶段按授权填写 DSL 和节点配置，
-不要求另建 Secret、改配环境变量或重复授权。配置遵循
-[工作流生成](../../generate-workflow-dsl/SKILL.md)，不能把归档脱敏理解为禁止已授权的执行配置。
+不要求另建 Secret、改配环境变量或重复授权。进入执行阶段后按已开放的工作流生成技能配置，不能把归档脱敏理解为禁止已授权的执行配置。
 准备阶段只记录用户指定的使用方式，不将真实 Key 写入计划、数据或报告。
