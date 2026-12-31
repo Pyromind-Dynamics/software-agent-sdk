@@ -65,6 +65,15 @@ _NoticeSeverity = Literal["info", "warning", "error"]
 _InputOutcome = Literal["answered", "cancelled", "interrupted"]
 
 
+def _agent_role(event: ProductEvent) -> Literal["main", "platform"] | None:
+    role = event.payload.get("agent_role")
+    if role == "main":
+        return "main"
+    if role == "platform":
+        return "platform"
+    return None
+
+
 class SnapshotProjectionError(RuntimeError):
     pass
 
@@ -525,6 +534,7 @@ class SnapshotProjector:
         if role not in {"user", "assistant", "system"}:
             role = "system"
         message = TimelineMessage(
+            agent_role=_agent_role(event) if role == "assistant" else None,
             item_id=message_id,
             started_seq=event.seq,
             started_at=event.occurred_at,
@@ -626,13 +636,8 @@ class SnapshotProjector:
         category = self._string(event.payload, "category", default="tool")
         if category not in {"tool", "subagent", "observation"}:
             category = "tool"
-        role = event.payload.get("agent_role")
         operation = TimelineOperation(
-            agent_role="main"
-            if role == "main"
-            else "platform"
-            if role == "platform"
-            else None,
+            agent_role=_agent_role(event),
             parent_operation_id=self._optional_string(
                 event.payload, "parent_operation_id"
             ),

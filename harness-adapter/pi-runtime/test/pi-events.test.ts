@@ -357,3 +357,14 @@ test("a marked project reply streams safe fragments with the final message ident
   assert.equal(finish("[[echomind:reply]]" + answer + "\n<think>internal</think>").payload.project_reply, undefined);
   assert.equal(finish("[[echomind:reply]]公开前缀 `<think>internal</think>").payload.project_reply, undefined);
 });
+
+test("message start identifies the assistant before any tool runs", () => {
+  for (const side of ["main", "platform"] as const) {
+    const normalizer = new PiEventNormalizer("s1", "r1");
+    for (const role of ["user", "assistant"]) {
+      const event = { type: "message_start", message: {role, content: []} } as unknown as AgentSessionEvent;
+      const [start] = normalizer.translate(event, false, false, false, side);
+      assert.equal(start!.payload.agent_role, role === "assistant" ? side : undefined);
+    }
+  }
+});

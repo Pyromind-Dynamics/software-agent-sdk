@@ -56,7 +56,7 @@ export class PiEventNormalizer {
         return [this.make("context_compaction.updated", {
           status: event.errorMessage ? "failed" : event.result ? "completed" : "skipped",
         })];
-      case "message_start": return this.startMessage(event.message);
+      case "message_start": return this.startMessage(event.message, source);
       case "message_update": {
         const update = event.assistantMessageEvent;
         if (publicUpdates && update.type === "toolcall_delta") {
@@ -159,7 +159,7 @@ export class PiEventNormalizer {
     return chunk.slice(0, length);
   }
 
-  private startMessage(message: AgentMessage): RunnerEvent[] {
+  private startMessage(message: AgentMessage, source?: "main" | "platform"): RunnerEvent[] {
     if (message.role !== "user" && message.role !== "assistant") return [];
     this.publicHeader = "";
     this.pendingTag = "";
@@ -170,7 +170,12 @@ export class PiEventNormalizer {
     this.messageRole = message.role;
     this.commandId = message.role === "user" ? this.pendingCommandIds.shift() : undefined;
     if (this.commandId) this.turnId = this.commandId;
-    return [this.make("message.started", { message_id: this.messageId, role: message.role, ...(this.commandId ? { command_id: this.commandId } : {}), content: messageContent(message) })];
+    return [this.make("message.started", {
+      message_id: this.messageId, role: message.role,
+      ...(message.role === "assistant" && source ? { agent_role: source } : {}),
+      ...(this.commandId ? { command_id: this.commandId } : {}),
+      content: messageContent(message),
+    })];
   }
 
   private endMessage(message: AgentMessage, directReply: boolean, projectDialogue: boolean, callbackReply: boolean, source?: "main" | "platform"): RunnerEvent[] {

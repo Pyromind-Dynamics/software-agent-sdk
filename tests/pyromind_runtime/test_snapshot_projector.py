@@ -580,3 +580,32 @@ def test_measurements_ignore_users_invalid_payloads_and_preserve_parent_operatio
         )
     assert snapshot.context_history == ()
     assert snapshot.context_usage is None
+
+
+@pytest.mark.parametrize(
+    ("role", "source", "expected"),
+    [
+        ("assistant", "platform", "platform"),
+        ("assistant", "main", "main"),
+        ("assistant", "unknown", None),
+        ("user", "platform", None),
+    ],
+)
+def test_assistant_owner_survives_streaming_and_replay(role, source, expected):
+    projector = SnapshotProjector()
+    snapshot = _snapshot()
+    for seq, (kind, fields) in enumerate(
+        [
+            ("started", {"role": role, "agent_role": source}),
+            ("delta", {"text": "message"}),
+            ("completed", {"content": [{"type": "text", "text": "message"}]}),
+        ],
+        start=1,
+    ):
+        snapshot = projector.reduce(
+            snapshot,
+            _event(seq, f"message.{kind}", {"message_id": "m", **fields}),
+        )
+        item = snapshot.timeline[0].model_dump()
+        assert item.get("agent_role") == expected
+        assert ("agent_role" in item) == (expected is not None)

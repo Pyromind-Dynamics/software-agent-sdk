@@ -207,6 +207,18 @@ async def test_relay_survives_approved_project_start(
             assert roles["handoff_to_platform"] == "main"
             assert roles["set_preparation_plan"] == "platform"
             assert roles["handoff_to_main"] == "platform"
+            messages = [
+                item for item in completed["timeline"] if item["kind"] == "message"
+            ]
+            assert all(
+                "agent_role" not in m for m in messages if m["role"] != "assistant"
+            )
+            for text, expected in (
+                ("Review the data audit.", "platform"),
+                ("The input schemas differ.", "main"),
+            ):
+                reply = next(m for m in messages if text in json.dumps(m))
+                assert reply.get("agent_role") == expected
             assert len(requests) == 5
             tools = [
                 {tool["function"]["name"] for tool in req["tools"]} for req in requests

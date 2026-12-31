@@ -78,6 +78,9 @@ class ExecutionNoticeLink(ContractModel):
 
 
 class TimelineMessage(TimelineEntry):
+    agent_role: Literal["main", "platform"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     preparation_reply: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
