@@ -25,6 +25,28 @@ interface TerminalOperations {
   exec(...args: Parameters<BashOperations["exec"]>): Promise<TerminalExecutionResult>;
 }
 
+type TerminalIssue = "python_traceback" | "python_syntax_error" | "path_not_found";
+
+// A pipeline or a later command can return zero after an earlier error. Output
+// is evidence of a diagnostic, never an exit code for an individual process.
+function outputIssue(command: string, output: string): TerminalIssue | undefined {
+  if (/(?:^|[;&|])\s*(?:python3?|"\$PYROMIND_SDK_PYTHON"|\$PYROMIND_SDK_PYTHON)\s/m.test(command)) {
+    const frame = /^  File "[^"\r\n]+", line \d+/m;
+    if (frame.test(output) && /^(?:SyntaxError|IndentationError|TabError):/m.test(output)) {
+      return "python_syntax_error";
+    }
+    const trace = /^Traceback \(most recent call last\):\r?\n  File "[^"\r\n]+", line \d+/m.exec(output);
+    if (trace && /^[\w.]*(?:Error|Exception)(?::|$)/m.test(output.slice(trace.index + trace[0].length))) {
+      return "python_traceback";
+    }
+  }
+  if (/(?:^|[;&|])\s*(?:ls|grep|cat|head|tail|stat|wc|find)\s/m.test(command) &&
+      /^(?:ls|grep|cat|head|tail|stat|wc|find): .+: No such file or directory\r?$/m.test(output)) {
+    return "path_not_found";
+  }
+  return undefined;
+}
+
 export interface TerminalToolDetails extends BashToolDetails {
   cwd: string;
   sdk_requested?: boolean;
@@ -36,7 +58,8 @@ export interface TerminalToolDetails extends BashToolDetails {
   error_code?: string;
   timedOut?: boolean;
   cancelled?: boolean;
-  resultCategory?: "success" | "failure";
+  resultCategory?: "success" | "failure" | "warning";
+  warning_code?: TerminalIssue;
 }
 
 const mode = Type.Optional(Type.Union([
@@ -226,7 +249,9 @@ export function createTerminalTool(
           timings_ms: timings,
           ...(completed ? { exitCode: completed.exitCode } : {}),
           ...(execution ? { execution } : {}),
-          ...(execution?.error_code ? { error_code: execution.error_code } : {}),
+          ...(execution?.error_code ? { error_code: execution.error_code }
+            : timedOut ? { error_code: "execution_timeout" }
+            : signal?.aborted ? { error_code: "aborted" } : {}),
           ...(timedOut ? { timedOut: true } : {}),
           ...(signal?.aborted ? { cancelled: true } : {}),
         };
@@ -236,10 +261,20 @@ export function createTerminalTool(
           outputDetails = partial.details;
           onUpdate?.({ ...partial, details: { ...partial.details, cwd: commandCwd } });
         });
-        return {
-          ...result,
-          details: { ...details(), ...result.details, resultCategory: result.isError ? "failure" : "success" },
-        };
+        const outcome: TerminalToolDetails = { ...details(), ...result.details };
+        const raw = result.structuredContent;
+        const issue = isRecord(raw) && typeof raw.output === "string"
+          ? outputIssue(params.command, raw.output) : undefined;
+        if (result.isError) {
+          outcome.resultCategory = "failure";
+          outcome.error_code ??= issue ?? "command_exit_nonzero";
+        } else if (issue && outcome.exitCode === 0) {
+          outcome.resultCategory = "warning";
+          outcome.warning_code = issue;
+        } else {
+          outcome.resultCategory = "success";
+        }
+        return { ...result, details: outcome };
       } catch (error) {
         return {
           content: [{ type: "text", text: redact(error instanceof Error ? error.message : String(error), [...knownSecrets]) }],

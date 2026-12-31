@@ -251,7 +251,7 @@ export function outputPreview(
     pi.on("context", event => ({
       messages: event.messages.map(message => {
         if (message.role !== "toolResult") return message;
-        return { ...message, content: message.content.map(block => {
+        const content = message.content.map(block => {
           if (block.type !== "text") return block;
           let text = block.text;
           if (message.isError && text.startsWith("Validation failed for tool ")) {
@@ -260,7 +260,20 @@ export function outputPreview(
           }
           if (aliases) text = modelReference(text, aliases);
           return text === block.text ? block : { ...block, text };
-        }) };
+        });
+        const details = message.details;
+        if (message.toolName === "terminal" && isRecord(details) && details.exitCode === 0 &&
+            details.resultCategory === "warning") {
+          const code = details.warning_code;
+          if (code === "python_traceback" || code === "python_syntax_error" || code === "path_not_found") {
+            const text = "[Terminal warning " + code + "] Shell exit code 0. Output contains an error. " +
+              "An earlier step may have failed. Verify the result before relying on it or repeating a submission.";
+            if (!content.some(block => block.type === "text" && block.text === text)) {
+              content.push({ type: "text", text });
+            }
+          }
+        }
+        return { ...message, content };
       }),
     }));
   };

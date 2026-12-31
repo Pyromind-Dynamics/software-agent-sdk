@@ -9,7 +9,7 @@ import { setImmediate } from "node:timers";
 import type { UserMessage } from "@earendil-works/pi-ai";
 import type { AgentSession, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { isReportReply, PiEventNormalizer } from "./pi-events.js";
+import { isReportReply, PiEventNormalizer, toolBlockReasons } from "./pi-events.js";
 import { SessionRelay } from "./session-relay.js";
 import { PiOutcomeNormalizer } from "./pi-outcome.js";
 import { REPETITION_ERROR } from "./no-spin-extension.js";
@@ -428,7 +428,7 @@ export class PiAgentRuntime {
     session.agent.beforeToolCall = async (call, signal) => {
       const decision = await before?.(call, signal);
       if (!decision?.block && this.interruptions.length) {
-        return { block: true, terminate: true, reason: "A user update superseded this call." };
+        return { block: true, terminate: true, reason: toolBlockReasons.superseded_by_user };
       }
       return decision;
     };
@@ -577,7 +577,7 @@ export class PiAgentRuntime {
         ...decision,
         block: true,
         terminate: true,
-        reason: "A submitted platform task is pending. Its terminal callback will resume this task.",
+        reason: toolBlockReasons.external_task_pending,
       };
     };
   }

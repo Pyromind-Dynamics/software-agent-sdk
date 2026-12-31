@@ -70,6 +70,59 @@ test("terminal preserves native shell status and starts every call at its config
   }
 });
 
+test("terminal separates a masked Python error from the shell exit status without replay", async () => {
+  const tool = createTerminalTool(".", { operations: createLocalBashOperations() });
+  const failing = "python3 -c 'raise ValueError(\"invalid input\")'";
+  for (const command of [
+    failing + " 2>&1 | tail -60",
+    "python3 - <<'PY'\nraise ValueError('bad')\nPY\npython3 -c 'print(42)'",
+  ]) {
+    const result = await tool.execute("python", { command });
+    assert.equal(result.details.exitCode, 0);
+    assert.equal(result.details.resultCategory, "warning");
+    assert.equal(result.details.warning_code, "python_traceback");
+    assert.equal(result.isError, undefined);
+    assert.equal(result.details.error_code, undefined);
+    assert.match(result.content[0].text, /ValueError/);
+  }
+  const direct = await tool.execute("direct", { command: failing });
+  assert.equal(direct.details.exitCode, 1);
+  assert.equal(direct.details.resultCategory, "failure");
+  assert.equal(direct.details.error_code, "python_traceback");
+  const syntax = await tool.execute("syntax", { command: "python3 -c 'if )'" });
+  assert.equal(syntax.details.error_code, "python_syntax_error");
+  const miss = await tool.execute("empty", { command: "printf abc | grep missing" });
+  assert.equal(miss.details.error_code, "command_exit_nonzero");
+});
+
+test("terminal diagnoses split SDK output without classifying source, logs or clean pipelines", async () => {
+  const trace = 'Traceback (most recent call last):\n  File "stage.py", line 8, in <module>\npydantic_core._pydantic_core.ValidationError: bad mapping\n';
+  const cases = [
+    ['"$PYROMIND_SDK_PYTHON" stage.py 2>&1 | tail -60', trace, "python_traceback"],
+    ["cat old.log", trace, undefined],
+    ["python3 ok.py | tail -1", 'raise ValueError("No such file or directory")\n', undefined],
+    ["python3 ok.py | tail -1", 'Traceback (most recent call last):\nno frame\nValueError: example', undefined],
+    ["ls missing; printf ok", "ls: cannot access 'missing': No such file or directory\nok", "path_not_found"],
+  ] as const;
+  let calls = 0;
+  for (const [command, output, warning] of cases) {
+    const tool = createTerminalTool(".", { operations: {
+      async exec(input, _cwd, options) {
+        calls++;
+        assert.equal(input, command);
+        options.onData(Buffer.from(output.slice(0, 14)));
+        options.onData(Buffer.from(output.slice(14)));
+        return { exitCode: 0 };
+      },
+    } });
+    const result = await tool.execute("call", { command });
+    assert.equal(result.details.warning_code, warning);
+    assert.equal(result.details.resultCategory, warning ? "warning" : "success");
+    assert.equal(result.content[0].text, output);
+  }
+  assert.equal(calls, cases.length);
+});
+
 test("concurrent terminal calls keep their exit status and sandbox evidence separate", async () => {
   let release: () => void = () => {};
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -122,6 +175,8 @@ test("terminal keeps timeout, cancellation and uncertain execution evidence with
     assert.equal("exitCode" in result.details, false);
     assert.equal(result.details.timedOut, kind === "timeout" ? true : undefined);
     assert.equal(result.details.cancelled, kind === "cancel" ? true : undefined);
+    if (kind === "timeout") assert.equal(result.details.error_code, "execution_timeout");
+    if (kind === "cancel") assert.equal(result.details.error_code, "aborted");
     if (kind === "sandbox") {
       assert.deepEqual(result.details.execution, evidence);
       assert.equal(result.details.error_code, "termination_unconfirmed");

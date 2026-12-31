@@ -6,6 +6,11 @@ import { PROTOCOL_VERSION, isRecord, type JsonObject, type JsonValue, type Runne
 
 const SECRET = /(^|[_-])(api[_-]?key|authorization|cookie|password|secret|token)($|[_-])/i;
 const MAX_STRING = 64 * 1024;
+// Pi's beforeToolCall returns only the reason text for a blocked call.
+export const toolBlockReasons = {
+  superseded_by_user: "A user update superseded this call.",
+  external_task_pending: "A submitted platform task is pending. Its terminal callback will resume this task.",
+} as const;
 const PUBLIC_REPLY_HEADER = "[[echomind:reply]]";
 const INLINE_CODE_SPAN = /(?<![\\`])(`+)(?!`)[^\r\n]*?(?<!`)\1(?!`)/g;
 const REASONING_TAG = /<\/?(?:think|thinking|analysis|reasoning)(?=[\s/>])/i;
@@ -121,14 +126,10 @@ export class PiEventNormalizer {
         const arguments_ = this.toolArguments.get(event.toolCallId);
         this.toolArguments.delete(event.toolCallId);
         const result = resultPayload(event.result);
-        const details = isRecord(event.result) ? event.result.details : undefined;
-        const errorCode = isRecord(details) &&
-          typeof details.error_code === "string" && details.error_code.trim()
-          ? details.error_code.slice(0, MAX_STRING) : "tool_execution_failed";
         return [this.make(event.isError ? "tool.failed" : "tool.completed", {
           tool_call_id: event.toolCallId, tool_name: visibleToolName(event.toolName), ...result,
           ...(arguments_ !== undefined ? { arguments: arguments_.args } : {}),
-          ...(event.isError ? { error_code: errorCode } : {}),
+          ...(event.isError ? { error_code: toolErrorCode(event.toolName, event.result) } : {}),
         }, arguments_?.turnId ?? null)];
       }
       default: return [];
@@ -261,6 +262,23 @@ function messageContent(message: UserMessage | AssistantMessage, restore: (text:
 
 function usagePayload(usage: Usage): JsonObject {
   return { input_tokens: usage.input, output_tokens: usage.output, cached_tokens: usage.cacheRead, cost_usd: usage.cost.total };
+}
+
+function toolErrorCode(name: string, result: unknown): string {
+  if (!isRecord(result)) return "tool_execution_failed";
+  const details = isRecord(result.details) ? result.details : {};
+  if (typeof details.error_code === "string" && details.error_code.trim()) return details.error_code.slice(0, MAX_STRING);
+  if (details.failure_stage === "transport") return "tool_transport_failed";
+  const first = Array.isArray(result.content) ? result.content[0] : undefined;
+  const text = isRecord(first) && typeof first.text === "string" ? first.text : "";
+  if (text.startsWith(`Validation failed for tool "${name}":`)) return "invalid_tool_arguments";
+  if (text.startsWith("PATH_SCOPE_ERROR: ")) return "PATH_SCOPE_ERROR";
+  if (name === "read" && text.startsWith("File not found: ")) return "path_not_found";
+  if (text.startsWith("request_failed: ")) return "request_failed";
+  for (const [code, reason] of Object.entries(toolBlockReasons)) {
+    if (text === reason) return code;
+  }
+  return "tool_execution_failed";
 }
 
 function resultPayload(result: unknown): JsonObject {
