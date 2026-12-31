@@ -575,7 +575,10 @@ def ready_plan_continuation(
         "training_method value. For a confirmed deterministic implementation "
         "pass training_method=rule_rl verbatim in the handoff and plan without "
         "creating a rubric bundle. Keep per-sample "
-        "rewards distinct from aggregate metrics. Use rubric_rl only with an "
+        "rewards distinct from aggregate metrics. When the rule and zero-reward "
+        "risk are already accepted, preserve them and prepare the requested "
+        "draft. Do not make alternative rewards a new prerequisite. "
+        "Use rubric_rl only with an "
         "approved Reward. If the rule is unclear, clarify it before planning. "
         "Stop for user confirmation before submission. "
         if pending_rl

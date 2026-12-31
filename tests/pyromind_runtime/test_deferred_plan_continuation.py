@@ -236,6 +236,7 @@ def test_sft_followup_requires_explicit_placeholder_and_final_selection(
     assert "rubric-elicitation" not in instruction
     assert "get_project_reward" in instruction
     assert "confirmed deterministic implementation" in instruction
+    assert "zero-reward risk are already accepted" in instruction
     assert "review_iteration_reward" in instruction
     assert "Stop for user confirmation" in instruction
     assert "set_iteration_plan" in instruction
