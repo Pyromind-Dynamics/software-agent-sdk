@@ -25,6 +25,7 @@ test("stage child reads evidence and submits with its own tool set", async t => 
   const { config, peer, requests } = await fixture(t, (body, response) => {
     assert.deepEqual(body.tools.map((v: any) => v.function.name).sort(),
       ["list_evidence", "read_evidence", "submit_report"]);
+    assert.match(JSON.stringify(body.messages[0]), /Configuration proves architecture, not optimization steps/);
     const submission = body.tools.find((v: any) => v.function.name === "submit_report").function;
     const report = submission.parameters.properties.report;
     assert.equal(report.type, "object");
