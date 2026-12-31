@@ -2749,6 +2749,75 @@ async def test_sdk_local_tools_have_no_submission_environment(
         await adapter._runner_request(session, "tool.execute", params)
 
 
+async def test_discover_sdk_entries_without_import_or_credentials(
+    read_session, monkeypatch
+):
+    adapter, session, host, scope = read_session
+    unexpected = Mock(side_effect=AssertionError("offline lookup"))
+    monkeypatch.setattr(host, "sdk_read", unexpected)
+
+    async def lookup(**arguments):
+        result = await adapter._runner_request(
+            session,
+            "tool.execute",
+            {"tool_name": "sdk_describe", "arguments": arguments},
+        )
+        text = result["content"][0]["text"]
+        assert not result["is_error"] and len(text.encode()) < 6144
+        return json.loads(text)
+
+    found = await lookup(query="Prediction Init")
+    target = "pyromind_common.platform.evaluation.stage_prediction_init"
+    assert target in [hit["definition"] for hit in found["matches"]]
+    readers = await lookup(query="inline image blocks")
+    reader = "verify_training_splits.read_message_row"
+    assert reader in [hit["definition"] for hit in readers["matches"]]
+    details = await lookup(
+        symbols=[
+            target,
+            reader,
+            "pyromind_common.platform.checkpoint_eval",
+            "EchoMindClient",
+        ]
+    )
+    symbols = details["symbols"]
+    assert any("Vision reader" in s for s in symbols[reader]["validation_errors"])
+    assert "source_path: str" in symbols[target]["signature"]
+    assert any(
+        "Omit reference_field" in s for s in symbols[target]["validation_errors"]
+    )
+    assert (
+        symbols["pyromind_common.platform.checkpoint_eval"]["status"] == "not_indexed"
+    )
+    assert symbols["EchoMindClient"]["definition"].endswith(".echomind.EchoMindClient")
+    legacy = await lookup(symbols=["get_node_info", "AsyncStudioClient.get_node_info"])
+    assert legacy["symbols"]["get_node_info"]["definition"].endswith(
+        ".StudioClient.get_node_info"
+    )
+    assert "signature" in legacy["symbols"]["AsyncStudioClient.get_node_info"]
+    first = await lookup(query="*")
+    second = await lookup(query="*", offset=first["next_offset"])
+    assert first["total"] == second["total"] > len(first["matches"])
+    assert not any(hit in first["matches"] for hit in second["matches"])
+    missing = await lookup(query="exclude_modules")
+    assert missing["matches"] == []
+    assert missing["related_lookup"] == {
+        "tool": "sdk_query",
+        "arguments": {"operation": "get_node_info", "query": "exclude_modules"},
+    }
+    monkeypatch.setenv("PYROMIND_SDK_QUERY", "0")
+    assert "related_lookup" not in await lookup(query="exclude_modules")
+    assert scope.await_count == 8
+    invalid = await adapter._runner_request(
+        session,
+        "tool.execute",
+        {"tool_name": "sdk_describe", "arguments": {"query": "*", "source": True}},
+    )
+    assert invalid["is_error"]
+    assert "symbols" in invalid["content"][0]["text"]
+    unexpected.assert_not_called()
+
+
 async def test_sdk_queries_reauthorize_and_only_join_inflight(
     read_session, monkeypatch
 ):
@@ -2776,6 +2845,9 @@ async def test_sdk_queries_reauthorize_and_only_join_inflight(
     ]
     assert (await call(operation="create"))["is_error"]
     assert (await call(operation="get_task", task_id="../foreign"))["is_error"]
+    assert (await call(operation="context", query="*"))["is_error"]
+    mixed = await call(operation="get_node_info", names=["A"], query="*")
+    assert mixed["is_error"] and "query" in mixed["content"][0]["text"]
     assert not (await call(operation="context"))["is_error"]
     mock.assert_not_called()
     args = {"operation": "get_task", "task_id": "owned"}
@@ -2858,6 +2930,54 @@ def test_sdk_read_receipts_keep_all_pages_and_hide_credentials(
     client.studio.get_node_info.assert_called_once_with("A")
     assert "private-key" not in text and "sensitive" not in text
     assert list(json.loads(text)["nodes"]) == ["A"]
+
+
+def test_node_lookup_uses_visible_names_and_separates_search_from_details(
+    read_session, monkeypatch
+):
+    adapter, session, host, _ = read_session
+    client = MagicMock()
+    client.studio.cluster = session.context.x_cluster
+    client.studio.api_key = "private-key"
+    client.studio.get_node_info.return_value = {
+        "CustomCommandNode": {
+            "display_name": "CustomCommandGPUNode",
+            "description": "自定义命令",
+            "category": "utils",
+            "input": {"large": "x" * 10000},
+        },
+        "ModelTrainSFTNode": {"display_name": "SFT Training"},
+        "LoraConfigBuilderNode": {
+            "input": {
+                "optional": {"exclude_modules": ["STRING", {"default": "q_proj"}]}
+            }
+        },
+    }
+    monkeypatch.setattr(
+        host_module, "create_workflow_api_client", lambda **kwargs: nullcontext(client)
+    )
+
+    def lookup(**arguments):
+        text, _ = host.sdk_read(
+            adapter._control_tool_context(session),
+            Query(operation="get_node_info", **arguments),
+        )
+        assert len(text.encode()) < 6144
+        return json.loads(text)
+
+    results = lookup(query="CustomCommandGPUNode")
+    client.studio.get_node_info.assert_called_once_with()
+    assert [hit["name"] for hit in results["matches"]] == ["CustomCommandNode"]
+    assert "input" not in results["matches"][0]
+    assert lookup(query="命令") == results
+    assert lookup(query="exclude_modules")["matches"] == [
+        {"name": "LoraConfigBuilderNode"}
+    ]
+    assert lookup(query="q_proj")["matches"] == []
+    details = lookup(names=["CustomCommandGPUNode", "ModelTrainSFTNode"])
+    assert list(details["nodes"]) == ["ModelTrainSFTNode"]
+    assert details["missing_names"] == ["CustomCommandGPUNode"]
+    assert lookup(query="not_in_catalog")["total"] == 0
 
 
 async def test_grpo_reader_callback_exposes_only_task_metrics(
@@ -3542,6 +3662,7 @@ def test_prepare_catalog_defers_checkpoint_tools_until_execution(
     assert not {"run_checkpoint_eval", "eval_inspect"} & prepare.keys()
     fields = prepare["sdk_query"]["input_schema"]["properties"]
     assert "task_id" not in fields
+    assert "get_node_info" in fields["query"]["description"]
     assert set(fields["operation"]["enum"]) == {
         "context",
         "get_node_info",

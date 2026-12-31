@@ -141,7 +141,8 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             query["description"] = (
                 "Use context alone for the verified Init baseline and dataset "
                 "or the next training_init action when not yet verified. "
-                "Use get_node_info with names for model choices. Only reconcile "
+                "Use get_node_info with query to find nodes or names for model "
+                "choices. Only reconcile "
                 "uncertain submissions by signed out_id. After Studio acceptance "
                 "end the turn and wait for the callback."
             )

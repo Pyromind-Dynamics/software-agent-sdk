@@ -7916,6 +7916,19 @@ class PiAdapter:
             if isinstance(request, sdk_reads.Describe):
                 data = await asyncio.to_thread(sdk_reads.describe, request)
                 index_hit = data.pop("index_hit")
+                if (
+                    data.get("total") == 0
+                    and request.query
+                    and re.fullmatch(sdk_reads.NAME_PATTERN, request.query)
+                    and self._sdk_read_enabled(session, "sdk_query")
+                ):
+                    data["related_lookup"] = {
+                        "tool": "sdk_query",
+                        "arguments": {
+                            "operation": "get_node_info",
+                            "query": request.query,
+                        },
+                    }
                 text = json.dumps(data, ensure_ascii=False)
             elif operation == "iteration_baseline":
                 text = json.dumps(scope, ensure_ascii=False)
@@ -8084,12 +8097,16 @@ class PiAdapter:
                     query and query.out_id and query.out_id.startswith("echomind-eval-")
                 ),
             )
-            if (
-                category == "invalid_arguments"
-                and name == "sdk_query"
-                and arguments.get("operation") in ("context", "checkpoint_status")
-            ):
-                hint = "Pass only operation. Omit names, task_id and out_id."
+            if category == "invalid_arguments":
+                if name == "sdk_describe":
+                    hint = (
+                        "Use query for keyword search or symbols for exact lookups. "
+                        "Use source=true only with symbols."
+                    )
+                elif arguments.get("operation") == "get_node_info":
+                    hint = "Use query for discovery or names for schemas. Choose one."
+                elif arguments.get("operation") in ("context", "checkpoint_status"):
+                    hint = "Pass only operation. Omit names, task_id and out_id."
             elif self._read_cohort(session) == "focused":
                 if category == "managed_eval_reference":
                     hint = "Use checkpoint_status and eval_inspect for Eval."

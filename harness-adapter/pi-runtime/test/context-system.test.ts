@@ -65,6 +65,7 @@ test("search identifies active primary tools without granting them to later task
   let changes = 0;
   catalog.install({
     registerTool: (tool: any) => { lookup = tool; },
+    getAllTools: () => active.map(name => ({ name })),
     getActiveTools: () => active,
     setActiveTools: (tools: string[]) => { changes++; active = tools; },
   } as any);
@@ -82,6 +83,37 @@ test("search identifies active primary tools without granting them to later task
   assert.deepEqual(await find("run_checkpoint_eval"), { searchable: ["get_storage_url"] });
   assert.deepEqual(await find("*"), { searchable: ["get_storage_url"] });
   assert.deepEqual(metrics.searches, { calls: 5, loaded: 2, misses: 1 });
+});
+
+test("search discovers only active names and visible SDK operations and parameters", async () => {
+  const metrics = new ContextMetrics(100000);
+  const catalog = new ExecutionCatalog(metrics, true);
+  const grants = ["tool_search", "sdk_query", "sdk_describe", "run_checkpoint_eval", "get_storage_url"];
+  const active = catalog.reset(grants);
+  assert.deepEqual(active, ["run_checkpoint_eval", "sdk_describe", "sdk_query", "tool_search"]);
+  assert(!new ExecutionCatalog(metrics, false).reset(grants).includes("sdk_describe"));
+  let lookup: any;
+  catalog.install({
+    registerTool: (tool: any) => { lookup = tool; },
+    getActiveTools: () => active,
+    getAllTools: () => [
+      { name: "sdk_query", description: "get_task", parameters: { properties: {
+        operation: { enum: ["get_node_info", "checkpoint_status"] }, out_id: { type: "string" },
+      } } },
+      { name: "run_checkpoint_eval", parameters: { properties: { operation: { enum: ["watch"] } } } },
+      { name: "ungranted", parameters: { properties: { operation: { enum: ["watch", "get_task"] } } } },
+    ],
+    setActiveTools: () => assert.fail("discovering an active tool must not change grants"),
+  } as any);
+  const find = async (query: string) => (await lookup.execute("id", { query })).details;
+  assert.deepEqual(await find("checkpoint/watch"), { available_now: ["run_checkpoint_eval", "sdk_query"] });
+  assert.deepEqual(await find("watch"), { available_now: ["run_checkpoint_eval"] });
+  assert.deepEqual(await find("GET_NODE_INFO"), { available_now: ["sdk_query"] });
+  assert.deepEqual(await find("接口参数"), { available_now: ["sdk_describe"] });
+  assert.deepEqual(await find("out_id"), { available_now: ["sdk_query"] });
+  assert.deepEqual(await find("get_task"), { searchable: ["get_storage_url"] });
+  assert.deepEqual(await find("*"), { searchable: ["get_storage_url"] });
+  assert.equal(metrics.searches.loaded, 0);
 });
 
 test("isolated analysis rejects unknown citations, excludes protected rows and uses no tools", async t => {
