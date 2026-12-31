@@ -134,6 +134,7 @@ TOOLS = {
     "sdk_query": (
         Query,
         "Read context for current bindings, training splits and iteration blockers. "
+        "For Init duration use context.baseline_timing when present, not task lists. "
         "Before Project activation, get_task "
         "accepts only the verified baseline_task_id from context. In an active "
         "Project, get_task also accepts bound execution task IDs. "

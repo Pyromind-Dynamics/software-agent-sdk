@@ -13,7 +13,10 @@ from pyromind_agent_server.external_task_registry import WorkflowExternalTaskReg
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.platform.evaluation_jobs import CheckpointEvalWatch
 from pyromind_runtime.application.baseline_reports import build_baseline_document
-from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.application.conversation_runtime import (
+    ConversationRuntime,
+    _baseline_timing,
+)
 from pyromind_runtime.application.plan_execution import plan_executions
 from pyromind_runtime.application.plan_task_update import (
     PlanTaskUpdate,
@@ -38,6 +41,7 @@ from pyromind_runtime.domain.preparation import (
     PreparationState,
 )
 from pyromind_runtime.domain.reward_bundle import RewardBundle
+from pyromind_runtime.domain.snapshot import ExternalTaskState
 from pyromind_runtime.domain.task_correlation import (
     TaskCorrelation,
 )
@@ -2427,3 +2431,28 @@ def test_parallel_evidence_is_opt_in_ordered_and_propagates_failures():
     assert _read_evidence(reader, "c", "b", "a") == [b"c", b"b", b"a"]
     with pytest.raises(FileNotFoundError, match="missing"):
         _read_evidence(reader, "c", "missing", "a")
+
+
+def test_baseline_timing_is_scoped_and_includes_platform_wait():
+    task = ExternalTaskState(
+        task_id="4887",
+        x_cluster="same",
+        kind="workflow_run",
+        status="succeeded",
+        submitted_at="2027-01-01T01:26:55.669892+08:00",
+        updated_at="2026-12-31T17:30:04.840647Z",
+    )
+    result = _baseline_timing((task,), "4887", "same")
+    timing = result["baseline_timing"]
+    assert isinstance(timing, dict) and timing["submission_to_observation_ms"] == 189171
+    assert not _baseline_timing((task, task), "4887", "same")
+    for changes in (
+        {"task_id": "other"},
+        {"status": "running"},
+        {"x_cluster": "other"},
+        {"kind": "workflow_debug"},
+        {"submitted_at": "missing"},
+        {"updated_at": "2026-12-31T17:30:04"},
+        {"updated_at": "2026-12-31T16:00:00Z"},
+    ):
+        assert not _baseline_timing((task.model_copy(update=changes),), "4887", "same")

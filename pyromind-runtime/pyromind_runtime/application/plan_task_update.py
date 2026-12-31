@@ -57,7 +57,13 @@ class PlanTaskUpdate(ContractModel):
 
     task_id: str = Field(min_length=1, max_length=128)
     plan_sequence: int = Field(ge=1, strict=True)
-    attempt: int = Field(default=1, ge=1, strict=True)
+    attempt: int = Field(
+        default=1,
+        ge=1,
+        strict=True,
+        description="Approved plan attempt from sdk_query context. "
+        "An Eval retry increments the Eval attempt only. Keep the plan attempt.",
+    )
     business_status: Literal["pending", "in_progress", "blocked", "completed", "failed"]
     decision: str | None = None
     next_action: TrainBlock | str | None = Field(

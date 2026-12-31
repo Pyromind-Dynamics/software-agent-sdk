@@ -5910,6 +5910,9 @@ class ConversationRuntime:
                         {
                             "baseline_run_id": baseline.run_id,
                             "baseline_status": baseline.status,
+                            **_baseline_timing(
+                                snapshot.external_tasks, baseline.task_id, cluster
+                            ),
                             "baseline_dataset_sha256": baseline.request.dataset_sha256,
                             "baseline_manifest_path": from_storage_api_path(
                                 baseline.output_dir.rstrip("/") + "/run_manifest.json"
@@ -22166,3 +22169,33 @@ def _has_active_subagents(snapshot: ConversationSnapshot) -> bool:
         and item.status == "running"
         for item in snapshot.timeline
     )
+
+
+def _baseline_timing(
+    tasks: tuple[ExternalTaskState, ...], task_id: str, cluster: str
+) -> JsonObject:
+    """Report the observed interval, never label it as inference or GPU time."""
+    matches = [
+        task
+        for task in tasks
+        if task.task_id == task_id
+        and task.x_cluster == cluster
+        and task.kind == "workflow_run"
+    ]
+    if len(matches) != 1 or matches[0].status != "succeeded":
+        return {}
+    task = matches[0]
+    try:
+        start = datetime.fromisoformat(task.submitted_at)
+        end = datetime.fromisoformat(task.updated_at)
+        if start.tzinfo is None or end.tzinfo is None or end < start:
+            return {}
+    except ValueError:
+        return {}
+    return {
+        "baseline_timing": {
+            "submission_to_observation_ms": round((end - start).total_seconds() * 1000),
+            "scope": "Includes scheduling, execution and detection. "
+            "Do not add inference or poll task lists for this duration.",
+        }
+    }
