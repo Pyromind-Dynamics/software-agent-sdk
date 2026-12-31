@@ -864,6 +864,16 @@ def prepare_image_splits(
     if box_init:
         assert isinstance(system, str)
         result["init"] = box_init.stage(result, system)
+        result["init_submission"] = (
+            "Staged only. First validate_workflow_dsl on init.workflow_path. "
+            "After validation and authorization, use platform mode and "
+            "pyromind_common.platform.workflows.submit_prediction_init("
+            "validated_workflow_path, replay_declaration_path) with exactly "
+            "those two paths. Use init.replay_declaration_path as the second. "
+            "No client or out_id argument. Returns None, prints the task ID "
+            "and checks the receipt. Wait for the callback, never resubmit "
+            "an uncertain request."
+        )
     return result
 
 

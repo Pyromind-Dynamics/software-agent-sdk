@@ -714,6 +714,13 @@ def test_box_init_runs_only_after_full_paired_audit(
         assert opened.call_count == 4
     result = json.loads(capsys.readouterr().out)
     assert result["init"] == stage.return_value
+    import inspect
+
+    from pyromind_common.platform.workflows import submit_prediction_init
+
+    params_in_order = ", ".join(inspect.signature(submit_prediction_init).parameters)
+    assert f"submit_prediction_init({params_in_order})" in result["init_submission"]
+    assert "No client or out_id" in result["init_submission"]
     assert result["audit"]["unique_paths"] == 4
     assert result["selected_split_audit"]["shared_media_occurrences"] == 0
     assert (
