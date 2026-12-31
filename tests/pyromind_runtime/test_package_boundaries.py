@@ -390,6 +390,14 @@ def test_echomind_loads_domain_guidance_on_demand(model):
     from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 
     profile = ECHOMIND_PRODUCT_PROFILE.for_model(model)
+    relay = profile.session_relay
+    assert relay is not None
+    assert "research-methodology" in relay.skill_allowlist
+    main = " ".join(relay.system_prompt.split())
+    assert (
+        "read research-methodology at its listed location in the first tool batch"
+        in main
+    )
     assert "Use read to inspect images directly" in profile.instructions
     for prompt, skills in (
         (profile.instructions, profile.skill_allowlist),
@@ -404,6 +412,7 @@ def test_echomind_loads_domain_guidance_on_demand(model):
         for name in (
             "model-evaluation-preparation",
             "inference-evaluation",
+            "research-methodology",
         ):
             assert name in skills
             assert name not in prompt
@@ -871,6 +880,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "label-studio",
         "inference-evaluation",
         "avi-baseline-evaluation",
+        "research-methodology",
         "frozen-reward-evaluation",
         "generate-workflow-dsl",
         "training-resource-config",
@@ -937,6 +947,7 @@ def test_frozen_bundle_includes_preparation_and_role_skill_assets():
     }
     assert ".agents/skills/model-evaluation-preparation/workflow-nodes.json" in targets
     assert ".agents/skills/avi-baseline-evaluation/SKILL.md" in targets
+    assert ".agents/skills/research-methodology/SKILL.md" in targets
 
 
 def test_execution_capabilities_are_profile_owned_and_cannot_be_model_supplied():

@@ -11,6 +11,7 @@ def get_pi_skill_datas():
         "inference-evaluation",
         "model-evaluation-preparation",
         "avi-baseline-evaluation",
+        "research-methodology",
         "generate-workflow-dsl",
         "data-processing",
         "debug-workflow",
