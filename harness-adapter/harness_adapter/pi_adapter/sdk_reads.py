@@ -61,10 +61,10 @@ class Describe(BaseModel):
 
     @model_validator(mode="after")
     def inputs(self) -> Self:
-        if bool(self.symbols) == bool(self.query) or (
-            self.query and self.query.strip() == "*" and self.source
-        ):
-            raise ValueError("Use query to search or symbols for details and source")
+        if not (self.symbols or self.query):
+            raise ValueError("Provide a query or at least one symbol")
+        if self.source and self.query and (self.symbols or self.query.strip() == "*"):
+            raise ValueError("Source requires symbols alone or a single exact query")
         return self
 
 
@@ -137,7 +137,9 @@ TOOLS = {
         "Offline search of the installed platform SDK and bundled helpers. "
         "Use query (e.g. 'prediction init') to find definitions. Use symbols "
         "(e.g. ['StudioClient.get_task']) for signatures, fields and optional "
-        "source=true. The static index does not cover every dynamic API.",
+        "source=true. Without source, query and symbols can be combined. "
+        "In a combined request offset pages only the search results. "
+        "The static index does not cover every dynamic API.",
     ),
     "sdk_query": (
         Query,
@@ -362,7 +364,9 @@ def describe(request: Describe) -> dict[str, Any]:
                 "with one returned definition, source=true and source_next_offset "
                 "as offset to continue. Query offset pages search results only."
             )
-        return {**metadata, **page}
+        metadata.update(page)
+        if not request.symbols:
+            return metadata
     result: dict[str, Any] = {}
     for symbol in request.symbols:
         matches = {

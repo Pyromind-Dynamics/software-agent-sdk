@@ -8201,8 +8201,8 @@ class PiAdapter:
             if category == "invalid_arguments":
                 if name == "sdk_describe":
                     hint = (
-                        "Use query for keyword search or symbols for exact lookups. "
-                        "Use source=true only with symbols."
+                        "Provide query for search, symbols for exact lookups, or both. "
+                        "For source=true use symbols alone or a single exact query."
                     )
                 elif arguments.get("operation") == "get_node_info":
                     hint = "Use query for discovery or names for schemas. Choose one."

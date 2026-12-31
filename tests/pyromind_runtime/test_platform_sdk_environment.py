@@ -2832,6 +2832,24 @@ async def test_discover_sdk_entries_without_import_or_credentials(
     hint = await lookup(query="rule_rl", source=True)
     assert "set_iteration_plan" in hint["plan_hint"]
     assert "related_lookup" not in hint
+    # Inspect a module and a set of helpers with one scoped index lookup.
+    before = scope.await_count
+    helpers = ["submit_prediction_init", "stage_prediction_init", "audit_image_splits"]
+    mixed = await lookup(query="dataset_scan", symbols=helpers)
+    assert mixed["matches"] and mixed["total"] > 0
+    assert set(mixed["symbols"]) == set(helpers)
+    assert "submit_prediction_init(" in mixed["symbols"][helpers[0]]["signature"]
+    assert "source" not in mixed["symbols"][helpers[0]]
+    page = await lookup(query="dataset_scan", symbols=helpers, offset=1)
+    assert page["matches"][0] == mixed["matches"][1]
+    assert page["symbols"] == mixed["symbols"]
+    assert scope.await_count == before + 2
+    for args in ({}, {"query": "dataset_scan", "symbols": helpers, "source": True}):
+        rejected = await adapter._runner_request(
+            session, "tool.execute", {"tool_name": "sdk_describe", "arguments": args}
+        )
+        assert rejected["is_error"]
+    assert scope.await_count == before + 2
     invalid = await adapter._runner_request(
         session,
         "tool.execute",
