@@ -500,3 +500,29 @@ test("explicit SDK modes never fall through to the default interpreter when SDK 
   }
   assert.equal(executions, 0);
 });
+
+test("local SDK invocation fails before any writes without acquiring an SDK or matching script text", async () => {
+  let executions = 0;
+  const tool = createTerminalTool(".", {
+    interpreterProvider: async () => { throw new Error("unexpected interpreter"); },
+    environmentProvider: async () => { throw new Error("unexpected grant"); },
+    operations: { async exec() { executions++; return { exitCode: 0 }; } },
+  });
+  for (const command of [
+    'mkdir -p public_data/m && cp a b && sha256sum a b && "$PYROMIND_SDK_PYTHON" -B - <<\'PY\'\npass\nPY',
+    '$PYROMIND_SDK_PYTHON script.py',
+  ]) {
+    const result = await tool.execute("local", { mode: "local", command });
+    assert.equal(result.details.error_code, "interpreter_mode_mismatch");
+    assert.equal(result.details.exitCode, undefined);
+    assert.match(result.content[0].text, /not started.*python3/);
+  }
+  assert.equal(executions, 0);
+  for (const command of [
+    "python3 - <<'PY'\nprint('&& $PYROMIND_SDK_PYTHON x')\nPY",
+    "printf '%s' '$PYROMIND_SDK_PYTHON'",
+    'PYROMIND_SDK_PYTHON=python3; "$PYROMIND_SDK_PYTHON" check.py',
+    'cp a b && python3 -B check.py',
+  ]) await tool.execute("local", { mode: "local", command });
+  assert.equal(executions, 4);
+});

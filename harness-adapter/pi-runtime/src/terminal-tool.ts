@@ -62,9 +62,22 @@ export interface TerminalToolDetails extends BashToolDetails {
   warning_code?: TerminalIssue;
 }
 
+// Only recognize a direct interpreter invocation or a simple chain of file
+// operations on the first line. Never inspect quoted scripts or heredoc bodies.
+function localSdkInvocation(command: string): boolean {
+  const first = command.split("\n", 1)[0] ?? "";
+  const parts = first.split(/&&|;/);
+  const invocation = /^\s*(?:"\$PYROMIND_SDK_PYTHON"|\$PYROMIND_SDK_PYTHON)(?:\s|$)/;
+  for (const part of parts) {
+    if (invocation.test(part)) return true;
+    if (!/^\s*(?:mkdir|cp|sha256sum|cd|pwd|ls|stat|test)\b[\w \t./:+@%-]*$/.test(part)) return false;
+  }
+  return false;
+}
+
 const mode = Type.Optional(Type.Union([
   Type.Literal("local"), Type.Literal("sdk_local"), Type.Literal("platform"),
-], { description: "Use local for ordinary Python, file processing and scripts without platform credentials. Use sdk_local only for offline imports and helper inspection. Use platform for project_task_out_id, signed task context, API calls and submissions. In both explicit SDK modes python and python3 invoke $PYROMIND_SDK_PYTHON. Omit for automatic shell routing." }));
+], { description: "In local use python3, never $PYROMIND_SDK_PYTHON (unset). Use local for ordinary scripts and files without platform credentials. Use sdk_local only for offline imports and helper inspection. Use platform for project_task_out_id, signed task context, API calls and submissions. In both explicit SDK modes python and python3 invoke $PYROMIND_SDK_PYTHON. Omit for automatic shell routing." }));
 
 // Follow Oh My Pi's result-first shell completion while retaining Pi's native
 // tool: https://github.com/can1357/oh-my-pi/blob/2220e58146ebe31508e7a216242840d373e082d0/packages/coding-agent/src/tools/bash.ts
@@ -119,6 +132,13 @@ export function createTerminalTool(
       const timings: Record<string, number> = {};
       let sdkRequested = false;
       const selected = params.mode;
+      if (selected === "local" && options.interpreterProvider && localSdkInvocation(params.command)) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Command not started. In local mode use python3 for scripts and reward checks. $PYROMIND_SDK_PYTHON is unset. Use sdk_local only for offline SDK imports." }],
+          details: { cwd, execution_mode: "local", sdk_requested: false, route_reason: "explicit", resultCategory: "failure", error_code: "interpreter_mode_mismatch" },
+        };
+      }
       let route = "unavailable";
       let progress: ReturnType<typeof setTimeout> | undefined;
       let waiting = false;
