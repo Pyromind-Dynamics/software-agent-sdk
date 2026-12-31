@@ -992,6 +992,15 @@ def test_artifact_profile_skips_missing_nonfinite_and_mismatched_steps(
         {"step": 1, "step_time": 2, "completions/max_length": 210, "grad_norm": 1},
         {"step": 2, "step_time": 4, "completions/clipped_ratio": 0.25, "grad_norm": 0},
         {"step": 3, "step_time": float("nan"), "grad_norm": True},
+        {
+            "step": 3,
+            "train_runtime": 12.5,
+            "train_steps_per_second": 0.24,
+            "train_samples_per_second": 1.92,
+            "learning_rate": 0.0001,
+        },
+        {"step": 4, "train_runtime": 999},
+        {"step": 2, "train_steps_per_second": -1},
         {"step": 4, "step_time": 999},
         {"step": 0, "step_time": 999},
         "bad",
@@ -1010,6 +1019,10 @@ def test_artifact_profile_skips_missing_nonfinite_and_mismatched_steps(
     assert summary["completions/clipped_ratio"]["count"] == 1
     assert summary["grad_norm"]["zero"] == 1
     assert summary["grad_norm"]["count"] == 2
+    assert summary["train_runtime"]["mean"] == 12.5
+    assert summary["train_steps_per_second"]["count"] == 1
+    assert summary["train_samples_per_second"]["mean"] == 1.92
+    assert summary["learning_rate"]["mean"] == 0.0001
     assert "reward_std" not in summary
     assert "training_log_summary" not in scan(2)
 

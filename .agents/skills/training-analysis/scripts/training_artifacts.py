@@ -304,6 +304,10 @@ def _training_log_summary(history: Any, step: int) -> dict:
         return {}
     metrics = (
         "step_time",
+        "train_runtime",
+        "train_samples_per_second",
+        "train_steps_per_second",
+        "learning_rate",
         "completions/mean_length",
         "completions/max_length",
         "completions/clipped_ratio",

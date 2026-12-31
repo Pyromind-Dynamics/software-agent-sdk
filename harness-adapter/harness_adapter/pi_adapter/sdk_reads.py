@@ -6,6 +6,7 @@ import ast
 import difflib
 import hashlib
 import json
+import math
 import os
 import re
 from functools import lru_cache
@@ -88,10 +89,21 @@ class Query(BaseModel):
         "ID. Only get_task also accepts baseline_task_id. Never use plan task_id, "
         "Eval run_id, attempt_id or out_id.",
     )
+    training_node_id: str | None = Field(
+        default=None,
+        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}$",
+        description="inspect_workflow_task only. Optional bound training node ID "
+        "or code. Return numeric trainer timing from the log, never raw logs.",
+    )
     out_id: str | None = Field(default=None, min_length=1, max_length=4096)
 
     @model_validator(mode="after")
     def inputs(self) -> Self:
+        if (
+            self.training_node_id is not None
+            and self.operation != "inspect_workflow_task"
+        ):
+            raise ValueError("training_node_id requires inspect_workflow_task")
         if (self.operation in {"get_task", "inspect_workflow_task"}) != bool(
             self.task_id
         ):
@@ -127,6 +139,7 @@ TOOLS = {
         "Project, get_task also accepts bound execution task IDs. "
         "inspect_workflow_task requires a bound execution ID or the current "
         "signed workflow callback ID. It includes grpo_reader metrics when available. "
+        "For timing, pass training_node_id to read the trainer summary directly. "
         "Use iteration_baseline "
         "only for RL iterations of an active Project (exact task_prompt "
         "before review or approved Reward and prediction "
@@ -419,6 +432,26 @@ def _search_nodes(nodes: dict[str, Any], query: str, offset: int) -> dict[str, A
     return _search_page(query, offset, entries)
 
 
+_TRAINER_STAT = re.compile(
+    r"""["'](train_runtime|train_steps_per_second|train_samples_per_second|train_loss)"""
+    r"""\s*["']\s*:\s*["']?(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)["']?\s*(?=,|$)"""
+)
+
+
+def _trainer_stats(log: str) -> dict[str, float]:
+    """Extract the last complete Trainer summary without returning log content."""
+    summary = {}
+    for block in re.finditer(r"\{([^{}]{1,4096})\}", log):
+        metrics = {}
+        for key, raw in _TRAINER_STAT.findall(block[1]):
+            value = float(raw)
+            if math.isfinite(value) and (value >= 0 or key == "train_loss"):
+                metrics[key] = value
+        if "train_runtime" in metrics and len(metrics) > 1:
+            summary = metrics
+    return summary
+
+
 def read_platform(client: PyroMindAPIClient, request: Query) -> dict[str, Any]:
     if request.operation == "get_node_info":
         if request.query:
@@ -452,7 +485,14 @@ def read_platform(client: PyroMindAPIClient, request: Query) -> dict[str, Any]:
                     "completed_at",
                 },
             )
-        info = inspect_workflow_task(client, request.task_id)
+        info = inspect_workflow_task(
+            client,
+            request.task_id,
+            node_id=request.training_node_id,
+            include_log=request.training_node_id is not None,
+            tail_lines=1000,
+            max_log_chars=100000,
+        )
         if info.task_id != request.task_id:
             raise ValueError("Unexpected inspection identity")
         result = {
@@ -460,6 +500,19 @@ def read_platform(client: PyroMindAPIClient, request: Query) -> dict[str, Any]:
             "state": info.task_state,
             "nodes": [n.model_dump(mode="json", exclude={"error"}) for n in info.nodes],
         }
+        if request.training_node_id is not None:
+            result["trainer_summary"] = _trainer_stats(info.log or "")
+            if not result["trainer_summary"]:
+                result["timing_note"] = (
+                    "No trainer summary in the available log tail. Report it as "
+                    "unavailable. Do not infer runtime from the platform interval."
+                )
+        elif info.nodes and info.task_state == "succeeded":
+            result["timing_hint"] = (
+                "For trainer timing, repeat inspect_workflow_task with "
+                "training_node_id set to the training node ID or code. "
+                "Use trainer_summary, not a separate terminal or W&B probe."
+            )
         readers = [n.grpo_reader for n in info.nodes if n.grpo_reader is not None]
         if readers:
             empty = any(

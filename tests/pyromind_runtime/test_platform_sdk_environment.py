@@ -3040,11 +3040,75 @@ async def test_grpo_reader_callback_exposes_only_task_metrics(
         "metrics": metrics,
     }
     assert "Zero rows" in body["next_action"]
+    assert "training_node_id" in body["timing_hint"]
     assert "private-" not in str(response)
     del scope.return_value["workflow_callback"]
     assert (await inspect())["is_error"]
     client.studio.get.assert_called_once_with("/studio/tasks/standalone")
     client.studio.get_node_logs.assert_not_called()
+
+
+async def test_bound_trainer_timing_uses_only_selected_node_and_numeric_fields(
+    read_session, monkeypatch
+):
+    adapter, session, _, scope = read_session
+    client = MagicMock()
+    client.studio.cluster = session.context.x_cluster
+    client.studio.api_key = "secret-token"
+    monkeypatch.setattr(
+        host_module, "create_workflow_api_client", lambda **kwargs: nullcontext(client)
+    )
+    client.studio.get.return_value = {
+        "data": {
+            "task_id": "4878",
+            "status": "Succeeded",
+            "nodes": [
+                {"node_id": "20159", "node_code": "sft_train", "status": "Succeeded"}
+            ],
+        }
+    }
+    client.studio.get_node_logs.return_value = [
+        "private-log {'train_runtime': 99, 'train_loss': 1}",
+        "2027-01-01T00:24:25 {'train_runtime",
+        "': '273.2', 'train_samples_per_second': '0.117', "
+        "'train_loss': 0.004795, 'data': 'private-sample'}",
+    ]
+
+    async def inspect(node):
+        return await adapter._runner_request(
+            session,
+            "tool.execute",
+            {
+                "tool_name": "sdk_query",
+                "arguments": dict(
+                    operation="inspect_workflow_task",
+                    task_id="4878",
+                    training_node_id=node,
+                ),
+            },
+        )
+
+    assert (await inspect("20159"))["is_error"]
+    client.studio.get.assert_not_called()
+    scope.return_value["executions"] = [{"platform_task_ids": ["4878"]}]
+    assert (await inspect("20160"))["is_error"]
+    client.studio.get_node_logs.assert_not_called()
+    response = await inspect("sft_train")
+    assert not response["is_error"]
+    assert "private-" not in str(response)
+    assert json.loads(response["content"][0]["text"])["trainer_summary"] == {
+        "train_runtime": 273.2,
+        "train_samples_per_second": 0.117,
+        "train_loss": 0.004795,
+    }
+    client.studio.get_node_logs.assert_called_once_with("4878", "20159")
+    client.studio.get_node_logs.return_value = [
+        "{'train_runtime': 1e999, 'train_loss': 1}"
+    ]
+    body = json.loads((await inspect("20159"))["content"][0]["text"])
+    assert body["trainer_summary"] == {} and "unavailable" in body["timing_note"]
+    with pytest.raises(ValueError, match="training_node_id"):
+        Query(operation="get_task", task_id="4878", training_node_id="20159")
 
 
 async def test_checkpoint_status_reads_receipts_without_running_inspection(
