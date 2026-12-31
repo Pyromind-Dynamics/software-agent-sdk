@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import replace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -13,6 +14,7 @@ from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_plans import PlanConflictError
 from pyromind_runtime.domain.preparation import (
     BaselineInputs,
+    PlanCorrectionRequired,
     PreparationBaseline,
     SetIterationPlan,
     SetPreparationPlan,
@@ -478,8 +480,6 @@ async def test_plan_preflight_never_consumes_evidence_or_starts(queued_preparati
 async def test_unapproved_rl_recommends_current_round_without_auto_switch(
     queued_preparation, monkeypatch
 ):
-    from pyromind_runtime.domain.preparation import PlanCorrectionRequired
-
     runtime, preparation, owner, context, request = queued_preparation
     before = preparation.get(owner)
     arguments = request.model_dump(mode="json")
@@ -497,5 +497,88 @@ async def test_unapproved_rl_recommends_current_round_without_auto_switch(
         await runtime.preparation_call(
             owner.conversation_id, "set_preparation_plan", arguments, context
         )
+    assert preparation.get(owner) == before
+    assert preparation.project(owner) is None
+
+
+@pytest.mark.parametrize(
+    ("missing", "changed_init"),
+    [("method", False), ("binding", False), ("both", False), ("both", True)],
+)
+async def test_training_plan_preview_and_save_offer_the_same_repairs(
+    queued_preparation, monkeypatch, missing, changed_init
+):
+    runtime, preparation, owner, context, request = queued_preparation
+    before = preparation.get(owner)
+    store = runtime._store(owner.conversation_id)
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy
+    monkeypatch.setattr(type(store), "preparation_policy", lambda self: policy)
+    args = request.model_dump(mode="json", exclude_none=True)
+    plan = args["plan"]
+    plan["stages"][0]["kind"] = "train"
+    task = plan["tasks"][0]
+    task.update(
+        kind="train_run",
+        training_data={
+            "splits": {"train": "/workspace/train.jsonl"},
+            "train_fields": {"messages_field": "messages"},
+        },
+    )
+    plan["resources"].append(
+        {"id": "source", "name": "Training", "storage_path": "/workspace/train.jsonl"}
+    )
+    binding = {
+        "name": "source_batch",
+        "resource_id": "source",
+        "training_split": "train",
+    }
+    expected = set()
+    if missing in {"method", "both"}:
+        args.pop("training_method")
+        expected.add("training_method")
+    if missing in {"binding", "both"}:
+        expected.add("plan.tasks[0].inputs")
+    else:
+        task["inputs"].append(binding)
+
+    async def call(name):
+        return await runtime.preparation_call(
+            owner.conversation_id, name, args, context
+        )
+
+    result = await call("plan_validate")
+    assert {x["field"] for x in result["issues"]} == expected
+    if changed_init:
+        storage = Mock(spec=["file_sha256"])
+        storage.file_sha256 = Mock(return_value="0" * 64)
+        monkeypatch.setattr(
+            runtime, "recorded_workflow_storage", Mock(return_value=storage)
+        )
+        monkeypatch.setattr(
+            runtime, "dataset_replay_reader", AsyncMock(return_value=object())
+        )
+        with pytest.raises(PlanConflictError, match="Fixed Init dataset changed"):
+            await call("set_preparation_plan")
+        assert before.baseline is not None
+        storage.file_sha256.assert_called_once_with(
+            before.baseline.request.dataset_path
+        )
+        assert preparation.get(owner) == before
+        return
+    with pytest.raises(PlanCorrectionRequired) as failure:
+        await call("set_preparation_plan")
+    for issue in result["issues"]:
+        assert issue["field"] in str(failure.value)
+        if issue["field"] == "training_method":
+            assert "top-level training_method" in issue["correction"]
+            assert "sft" in issue["correction"]
+        else:
+            assert "training_split" in issue["correction"]
+            assert "train" in issue["correction"]
+    if "plan.tasks[0].inputs" in expected:
+        task["inputs"].append(binding)
+    args["training_method"] = "sft"
+    assert not (await call("plan_validate"))["issues"]
     assert preparation.get(owner) == before
     assert preparation.project(owner) is None

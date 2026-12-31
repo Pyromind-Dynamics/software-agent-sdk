@@ -8645,7 +8645,8 @@ class PiAdapter:
                     session.rejected_plan = (command, revision, key, plan)
                     raise ValueError(
                         f"repair_id={key}. Resend top-level fields including "
-                        "entry_task_id. Include only "
+                        "entry_task_id and, for Train, training_method and "
+                        "route_evidence. Include only "
                         "changed plan sections (whole lists), or plan={} if unchanged. "
                         + str(exc)
                     ) from exc
