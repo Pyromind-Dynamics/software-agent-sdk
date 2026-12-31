@@ -502,3 +502,17 @@ test("EchoMind blocks only unchanged training errors, including after interrupte
     }
   }
 });
+
+test("repeated snapshot pages give an exit path and leave other offsets available", () => {
+  const guard = guardHandlers();
+  const input = { path: "pi/terminal-output/result-0123456789abcdef.txt", offset: 1, limit: 1 };
+  for (const id of ["a", "b", "c"]) {
+    assert.equal(guard.call(callEvent(id, input, "read")), undefined);
+    const result = guard.result(resultEvent(id, "page", input, "read"));
+    if (id === "b") assert.match(textOf(result), /Do not repeat this page/);
+  }
+  const blocked = guard.call(callEvent("d", input, "read"));
+  assert.equal(blocked?.block, true);
+  assert.match(blocked?.reason ?? "", /return the precise gap/);
+  assert.equal(guard.call(callEvent("e", { ...input, offset: 2 }, "read")), undefined);
+});

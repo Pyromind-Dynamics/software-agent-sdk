@@ -220,6 +220,16 @@ export function outputPreview(
       const lines = previous?.original_lines ?? stats.totalLines ?? size.totalLines;
       const bytes = previous?.original_bytes ?? stats.totalBytes ?? size.totalBytes;
       const safe = redactSignedUrls(redact(text, secrets));
+      // A saved draft can be the only copy of the proposed plan until approval.
+      // Keep a modest single receipt intact so an edit never needs to reconstruct
+      // a JSON object from a clipped head, tail and overlapping pages.
+      if (event.toolName === "set_iteration_plan" && !event.isError && !previous?.truncated &&
+          details.phase === "ready" && details.approval_required === true && isRecord(details.plan) &&
+          size.totalLines <= MAX_LINES && Buffer.byteLength(safe) <= 2 * TOOL_PREVIEW_BYTES) {
+        return {
+          content: [{ type: "text" as const, text: safe }, ...event.content.filter(block => block.type !== "text")],
+        };
+      }
       let first = native ? "" : head(safe);
       let last = safe;
       let path: string | undefined;

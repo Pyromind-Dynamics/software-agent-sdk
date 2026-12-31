@@ -21,6 +21,14 @@ function isPolling(tool: string, { operation }: Record<string, unknown>): boolea
     (tool === "sdk_query" && typeof operation === "string" && STATUS_READS.has(operation));
 }
 
+function snapshotRead(name: string, input: Record<string, unknown>) {
+  return name === "read" && typeof input.path === "string" &&
+    /^pi\/terminal-output\/(?:result-[a-f0-9]{16}|business-tool-[a-f0-9]{64})\.txt$/.test(input.path);
+}
+
+const READ_HINT = " This is a fixed snapshot. Do not repeat this page. Use the earlier result and " +
+  "only follow the indicated next offset for missing data. If still blocked, return the precise gap to the caller.";
+
 interface CallOutcome {
   digest: string;
   repeats: number;
@@ -121,7 +129,8 @@ export function createNoProgressGuardExtension(
           return undefined;
         }
         blockedCalls.add(event.toolCallId);
-        return { block: true, reason: BLOCK_REASON };
+        return { block: true, reason: snapshotRead(event.toolName, event.input)
+          ? BLOCK_REASON + READ_HINT : BLOCK_REASON };
       };
       return recorder
         ? recorder.hook(
@@ -159,8 +168,9 @@ export function createNoProgressGuardExtension(
       const invalid = !!correction || details?.invalid_arguments === true || isArgumentError(failed, event.content);
       // Identical successful status reads are normal while the platform is busy.
       const skip = retryable || (polling && !failed && !invalid);
-      const notice = !blockedCalls.has(event.toolCallId) && !skip && !workspaceChanged && !invalid &&
-        priorRepeats + 1 === REPEATED_RESULT_NOTICE_AT ? REPEATED_RESULT_NOTICE : undefined;
+      const warn = !blockedCalls.has(event.toolCallId) && !skip && !workspaceChanged && !invalid &&
+        priorRepeats + 1 === REPEATED_RESULT_NOTICE_AT;
+      const notice = warn ? REPEATED_RESULT_NOTICE + (snapshotRead(event.toolName, event.input) ? READ_HINT : "") : undefined;
       const invoke = () => {
         const blocked = blockedCalls.delete(event.toolCallId);
         if (skip) {

@@ -11,7 +11,7 @@ async function setup(t: TestContext) {
   t.after(() => rm(workspace, { recursive: true, force: true }));
   const hooks: Record<string, any> = {};
   const aliases = new Map<string, string>();
-  outputPreview(workspace, ["sensitive-value"], ["custom", "get_storage_url"], aliases)({
+  outputPreview(workspace, ["sensitive-value"], ["custom", "get_storage_url", "set_iteration_plan"], aliases)({
     on(name: string, handler: unknown) { hooks[name] = handler; },
   } as any);
   const preview = (text: string, toolName = "custom", details = {}) =>
@@ -181,4 +181,20 @@ test("only remove a redundant argument echo from Pi validation errors", async t 
   assert.equal(result.messages[0].content[0].text, description);
   assert.equal(result.messages[1].content[0].text, text);
   assert.equal(failure.content[0].text, text);
+});
+
+test("a bounded pending iteration is readable as one redacted JSON result", async t => {
+  const { preview } = await setup(t);
+  const plan = { goal: "检测".repeat(1500), constraints: ["sensitive-value"], tasks: [{ id: "train" }] };
+  const details = { phase: "ready", approval_required: true, plan };
+  const text = JSON.stringify(details);
+  const saved = (await preview(text, "set_iteration_plan", details)).content[0].text;
+  assert.doesNotMatch(saved, /sensitive-value|Full output:/);
+  assert.deepEqual(JSON.parse(saved).plan.tasks, plan.tasks);
+  assert.equal(JSON.parse(saved).plan.goal, plan.goal);
+  for (const output of [
+    await preview(text, "custom", details),
+    await preview(text, "set_iteration_plan", { ...details, approval_required: false }),
+    await preview(text + text, "set_iteration_plan", details),
+  ]) assert.match(output.content[0].text, /Full output:/);
 });
