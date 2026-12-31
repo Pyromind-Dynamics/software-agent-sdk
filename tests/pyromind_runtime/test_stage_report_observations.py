@@ -1232,3 +1232,58 @@ def test_summary_draft_never_blocks_publication_after_a_restart(tmp_path, monkey
     assert second.reserve_summary_attempt(watch, final, 5_000) is None
     assert second.finish_summary(watch, final, {"selected_step": 2})
     assert not first.reserve_summary_draft(watch, "pending")
+
+
+def test_iteration_quality_uses_bound_counts_only():
+    from pyromind_runtime.application.echomind_notices import checkpoint_quality_notice
+
+    proof = {"run_id": 1070, "training_run": "train", "stage": "eval", "step": 2}
+    metrics = {
+        "num_samples": 16,
+        "num_inference_failures": 0,
+        "format_error_count": 16,
+        "sample": "private",
+    }
+    receipt = {
+        "verified_execution": proof,
+        "aggregate_metrics": metrics,
+        "run_id": 1070,
+        "phase": "report_ready",
+        "scoring_verified": True,
+        "expected_sample_count": 16,
+        "expected_sample_ids_sha256": "same",
+        "verified_sample_ids_sha256": "same",
+    }
+    row = {
+        "kind": "checkpoint",
+        "status": "completed",
+        "training_run": "train",
+        "node": "eval",
+        "step": 2,
+        "receipt": receipt,
+    }
+    result = checkpoint_quality_notice([row], {"train"})
+    assert '"format_error_count": 16' in result
+    assert '"num_inference_failures": 0' in result
+    assert "private" not in result
+    assert not checkpoint_quality_notice([row], {"other"})
+    for change in (
+        {"step": 1},
+        {"status": "failed"},
+        {"kind": "test"},
+        {"node": "other"},
+        {"receipt": {**receipt, "run_id": 1071}},
+        {"receipt": {**receipt, "verified_sample_ids_sha256": "other"}},
+        {"receipt": {**receipt, "scoring_verified": False}},
+        {
+            "receipt": {
+                **receipt,
+                "aggregate_metrics": {
+                    "num_samples": 16,
+                    "num_inference_failures": True,
+                    "format_error_count": 17,
+                },
+            }
+        },
+    ):
+        assert not checkpoint_quality_notice([{**row, **change}], {"train"})

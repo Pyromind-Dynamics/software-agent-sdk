@@ -99,6 +99,7 @@ from pyromind_runtime.application.echomind_chat import EchoMindChat
 from pyromind_runtime.application.echomind_notices import (
     DEFERRED_PLAN_PREFIX,
     REPORT_HANDOFF_PREFIX,
+    checkpoint_quality_notice,
     evaluation_submissions,
     evaluation_timing_notice,
     latest_origin,
@@ -11723,6 +11724,7 @@ class ConversationRuntime:
                             evaluation_timing_notice(
                                 checkpoint_progress_with_timings(events, rows), bound
                             )
+                            + checkpoint_quality_notice(rows, bound)
                             + instruction
                         )
                     except Exception as exc:

@@ -390,6 +390,60 @@ def _workflow_timings(
     return timings[-12:]
 
 
+def checkpoint_quality_notice(rows: list[dict], training_runs: set[str]) -> str:
+    """Keep inference failures distinct from parser errors for verified runs."""
+    quality = []
+    for row in rows:
+        receipt = row.get("receipt")
+        if (
+            row.get("training_run") not in training_runs
+            or row.get("kind") != "checkpoint"
+            or row.get("status") != "completed"
+            or not isinstance(receipt, dict)
+            or receipt.get("scoring_verified") is not True
+            or receipt.get("phase") != "report_ready"
+        ):
+            continue
+        proof = receipt.get("verified_execution")
+        metrics = receipt.get("aggregate_metrics")
+        count = receipt.get("expected_sample_count")
+        run_id = receipt.get("run_id")
+        if (
+            not isinstance(proof, dict)
+            or not isinstance(metrics, dict)
+            or type(run_id) is not int
+            or run_id <= 0
+            or proof.get("run_id") != run_id
+            or proof.get("training_run") != row["training_run"]
+            or proof.get("stage") != row.get("node")
+            or proof.get("step") != row.get("step")
+            or type(count) is not int
+            or count <= 0
+            or metrics.get("num_samples") != count
+            or not receipt.get("verified_sample_ids_sha256")
+            or receipt["verified_sample_ids_sha256"]
+            != receipt.get("expected_sample_ids_sha256")
+        ):
+            continue
+        counters = {
+            key: value
+            for key in ("num_inference_failures", "format_error_count")
+            if type(value := metrics.get(key)) is int and 0 <= value <= count
+        }
+        if counters:
+            quality.append({"run_id": run_id, "num_samples": count, **counters})
+    if not quality:
+        return ""
+    return (
+        "Verified checkpoint results by run_id. Distinguish inference failures "
+        "from output format errors. Use the approved scorer unchanged. "
+        "Raw prediction is model text, not necessarily JSON. Only inspect "
+        "samples for unresolved questions. Guard parsing per sample. "
+        + json.dumps(quality[-12:])
+        + "\n"
+    )
+
+
 def evaluation_timing_notice(progress: list[dict], training_runs: set[str]) -> str:
     """Summarize only bound, measured execution intervals from the verified join."""
     timings = []
