@@ -77,6 +77,21 @@ def business_reward(
     return [float(text(c) == label.strip()) for c, label in zip(completions, labels)]
 ```
 
+**奖励冒烟测试**
+
+用同一条已核验且有正例的真实标注替换 `label`，用实际入口替换 `business_reward`。将预测、对应标签、预期值写在同一行，按行拆出批次。避免在预测中插入异常样本后仍按下标截取另一组标签。仅在完全匹配为满分且空输出为零分的规则下使用这组预期值。
+
+```python
+cases = [
+    (label, label, 1.0),
+    ("", label, 0.0),
+    ([{"role": "assistant", "content": label}], label, 1.0),
+]
+completions, labels, expected = map(list, zip(*cases, strict=True))
+assert business_reward(completions, ground_truth=labels) == expected
+assert business_reward(completions, gt=labels) == expected
+```
+
 - 标签可由第二个位置参数、`ground_truth` 或清单列 `gt` 传入。缺失或数量不符时中止核查，
   避免用空串填充或静默截断。不要强制要求 `ground_truths` 参数。
 - 规则评分保持确定性；使用模型 Judge 时沿用已复核的模型、规则和调用配置。
