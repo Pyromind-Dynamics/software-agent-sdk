@@ -57,6 +57,12 @@ task ID, or pass one bound `studio_task_id`. In older catalogs use `sdk_query` w
    For explicit mode
    use training_run, directory, recipe, rubric, gpu_product and the approved
    verification data. Standard GT selection uses its verified labels and metric.
+   Managed standard GT Watch generates and probes its scoring adapter. Describe
+   the existing verified rule in the rubric, including label keys, parsing,
+   invalid predictions, matching, ties and aggregation. Do not create or test
+   a duplicate adapter for Watch. A replacement scoring_script_path belongs
+   only to an authorized retry after a confirmed scoring failure. Keep the
+   required baseline and training reward checks.
    If input prompts were adapted, distinguish the frozen Init instructions
    from the original annotation text in the rubric. Bind labels by the
    approved keys and ordered media. Preserve any required text equality.

@@ -153,7 +153,7 @@ Present the proposal, then delegate the reviewable plan to the platform engineer
 Starting a saved plan requires separate confirmation in the UI.
 For an explicit SFT then RL request, the first approval covers SFT and
 checkpoint evaluation only. Keep the disabled rl_after_sft placeholder.
-If Platform has already saved that scope, review its receipt and clarify
+If a saved draft already covers that scope, review its receipt and clarify
 open choices. Never replace the placeholder with an active RL task in
 this draft. After selection, delegate the next plan using the verified
 checkpoint and the confirmed reward for separate UI confirmation."""
