@@ -623,7 +623,7 @@ export async function createPiSession(
         });
       }] : []),
       createToolResultExtension(recorder),
-      createNoProgressGuardExtension(recorder),
+      createNoProgressGuardExtension(recorder, echomind),
       outputPreview(
         outputWorkspace, secrets, config.tools.filter(tool => !tool.interactive).map(tool => tool.name), outputAliases,
       ),

@@ -126,6 +126,23 @@ _REWARD_REQUIRED = (
 )
 
 
+_METHOD_REQUIRED = (
+    "Set top-level training_method alongside plan and entry_task_id. "
+    'For an SFT round use "training_method": "sft".'
+)
+
+
+def _requires_training_method(
+    policy: PreparationPolicy, plan: ExperimentContext, baseline_run_id: str | None
+) -> bool:
+    return bool(baseline_run_id) or any(
+        stage.enabled
+        and not stage.placeholder
+        and stage.kind in policy.baseline_required_for
+        for stage in plan.stages
+    )
+
+
 def plan_issues(
     arguments: JsonObject,
     policy: PreparationPolicy,
@@ -160,10 +177,16 @@ def plan_issues(
             return issues
         entry = arguments.get("entry_task_id")
         method = arguments.get("training_method") or current.training_method
+        baseline_id = arguments.get("baseline_run_id")
+        baseline_run_id = baseline_id if isinstance(baseline_id, str) else None
     else:
         plan = request.plan
         entry = request.entry_task_id
         method = request.training_method or current.training_method
+        baseline_run_id = request.baseline_run_id
+
+    if not method and _requires_training_method(policy, plan, baseline_run_id):
+        issue("training_method", "missing", _METHOD_REQUIRED)
 
     if (
         model is SetPreparationPlan
@@ -271,7 +294,17 @@ def plan_issues(
                     "missing",
                     "Provide files, splits and reader fields.",
                 )
-            elif method == "rubric_rl":
+                continue
+            try:
+                training_dataset_inputs(plan, task, reviewing=True)
+            except ValueError as exc:
+                issue(
+                    prefix + ".inputs",
+                    "training_input_binding",
+                    f"{exc} Bind each split once. Example for a train resource: "
+                    '{"name":"source_batch","resource_id":"<resource_id>","training_split":"train"}.',
+                )
+            if method == "rubric_rl":
                 try:
                     validate_frozen_validation(plan, task)
                 except ValueError:
@@ -384,9 +417,8 @@ def validate_baseline_route(
     *,
     managed_eval: bool = False,
 ) -> None:
-    enabled = {s.kind for s in plan.stages if s.enabled and not s.placeholder}
     baseline = current.baseline
-    if enabled.intersection(policy.baseline_required_for) or baseline_run_id:
+    if _requires_training_method(policy, plan, baseline_run_id):
         if (
             not baseline
             or baseline.status != "completed"
@@ -411,10 +443,12 @@ def validate_baseline_route(
                 "Check sdk_query(context). " + next_step
             )
         if not method:
-            raise ValueError("Select a training method for the plan")
+            raise ValueError(_METHOD_REQUIRED)
     if (
         managed_eval
-        and "train" in enabled
+        and any(
+            s.kind == "train" and s.enabled and not s.placeholder for s in plan.stages
+        )
         and method == "rubric_rl"
         and current.approved_reward
         and baseline

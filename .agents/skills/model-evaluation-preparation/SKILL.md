@@ -8,7 +8,7 @@ description: 仅用于用户明确要求制定实验计划、执行 Dataset 标�
 仅检查数据、标注质量、训练可行性或索要 SFT 样例时，直接核查并交付结论或示例，不启动 Init 或创建计划。
 查看原图使用主模型自身的视觉能力。仅跟随当前 `available_skills` 中的技能链接。
 
-独立预检回合用 `plan_validate`，提供完整 `plan` 和 `entry_task_id`。只说明静态检查结果与尚需核对的文件或回执，不保存或启动项目。正常保存直接使用计划工具，按返回的字段路径一次修正所有已知问题。
+独立预检回合用 `plan_validate`，提供完整 `plan` 和 `entry_task_id`，本轮含 Train 时带上顶层 `training_method` 和 `route_evidence`。只说明静态检查结果与尚需核对的文件或回执，不保存或启动项目。正常保存直接使用计划工具，按返回的字段路径一次修正所有已知问题。
 
 ## 已有标注的 SFT 首次准备
 
@@ -87,6 +87,6 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 - 编制计划前读 [计划字段、校验与示例](references/plan.md) 和 [节点目录](workflow-nodes.json)。数据分布用 distribution_analysis。上游产物在 tasks[].inputs 用 task_id 和 output_name 绑定。
 - 训练前核验本会话 Init。每个 Train 的 training_validation 直接绑定固定的 baseline_dataset_path，选模任务沿用同一资源。只有训练读取器实际读取该验证集时才填 training_data.splits.val，不能再添加一份不同的验证资源作为 val。
-- 使用 set_preparation_plan 提交完整 plan 和顶层 entry_task_id。仅在工具明确返回 repair_id 时按提示修订。用户在界面确认后才能启动。项目激活后通过 record_plan_task 记录当前尝试。仅旧版不支持结构化更新时保留会话内 `public_data/workflowPLAN.json`。
+- 使用 set_preparation_plan 提交完整 plan 和顶层 entry_task_id。本轮含 Train 时同时提交顶层 training_method 和 route_evidence，逐一核对各 split 与 Train 输入的绑定。仅在工具明确返回 repair_id 时按提示修订。用户在界面确认后才能启动。项目激活后通过 record_plan_task 记录当前尝试。仅旧版不支持结构化更新时保留会话内 `public_data/workflowPLAN.json`。
 - 有研究假设时写入 plan.hypotheses，每条用 claim 描述。status 默认 untested，标记为 supported 或 refuted 必须在 evidence 提供实际样本、报告或运行引用。影响下一步的问题写入 plan.open_questions。平台失败本身不能推翻算法假设。
 - 实验进入下一轮前读 [复评与迭代](references/iteration.md)，按用户授权使用 set_iteration_plan。保留停止条件和审核要求。

@@ -1419,7 +1419,9 @@ class ConversationRuntime:
         except ValueError as exc:
             # Preserve live revision / evidence failures and the original error.
             # Failed plans can report more than one correction in the same turn.
-            if self._preparations is None or isinstance(exc, PlanConflictError):
+            if self._preparations is None or isinstance(
+                exc, (PlanConflictError, PreparationBaselineRequired)
+            ):
                 raise
             policy = store.preparation_policy()
             if policy is None or policy.allowed_roles:
@@ -1435,7 +1437,13 @@ class ConversationRuntime:
                 tool_name == "set_preparation_plan"
                 and issues
                 and issues[0]["code"]
-                in {"eval_cycle", "unknown_task", "missing", "reward_required"}
+                in {
+                    "eval_cycle",
+                    "unknown_task",
+                    "missing",
+                    "reward_required",
+                    "training_input_binding",
+                }
             ):
                 raise
             raise PlanCorrectionRequired(
@@ -3870,7 +3878,7 @@ class ConversationRuntime:
                 storage.file_sha256, baseline.request.dataset_path
             )
             if actual != expected:
-                raise ValueError(
+                raise PlanConflictError(
                     f"Fixed Init dataset changed (expected SHA256 {expected}). "
                     "Preserve the current file. Restore only verified original "
                     "bytes. Keep labels in a separate file and do not resubmit."
