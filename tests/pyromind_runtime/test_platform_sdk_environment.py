@@ -3956,6 +3956,9 @@ async def test_focused_task_resolution_and_shadow(read_session, monkeypatch, cap
     assert "get_task" not in specs["sdk_query"]["properties"]["operation"]["enum"]
     fields = specs["sdk_query"]["properties"]
     assert "get_node_info only" in fields["names"]["description"]
+    assert "never with query" in fields["names"]["description"]
+    assert "operation=context" in fields["names"]["description"]
+    assert "Omit names" in fields["query"]["description"]
     assert "signed receipt" in fields["out_id"]["description"]
     invalid = await adapter._runner_request(
         session,

@@ -80,11 +80,16 @@ class Query(BaseModel):
         "list_jobs",
         "inspect_workflow_task",
     ]
-    names: list[Name] = Field(default_factory=list, max_length=16)
+    names: list[Name] = Field(
+        default_factory=list,
+        max_length=16,
+        description="get_node_info only. Studio DSL node types, never with query. "
+        "For plan task IDs, stage names or blockers use operation=context alone.",
+    )
     query: Search | None = Field(
         default=None,
         description="get_node_info only. Search by node name, category, input "
-        "field or keyword. Use * to browse or names for exact schemas.",
+        "field or keyword. Omit names. Use * to browse, context for plan tasks.",
     )
     offset: int = Field(
         default=0, ge=0, le=100000, description="Next offset for a node search only."

@@ -126,9 +126,6 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "For inspect_workflow_task only. Bound execution Studio ID or "
             "current signed workflow callback ID."
         )
-        fields["names"]["description"] = (
-            "Workflow node names for get_node_info only. Never project names."
-        )
         fields["out_id"]["description"] = (
             "Original signed receipt for list_tasks_by_out_id or list_jobs only. "
             "Only to recover an uncertain submission. Never use project_id, "
