@@ -2426,6 +2426,7 @@ class PiAdapter:
                     generate,
                     previous_failure,
                     on_repair=repairing,
+                    ledger=ledger,
                     allow_worker_reuse=allow_worker_reuse,
                     adapter_source=adapter_source,
                 )
@@ -2442,6 +2443,8 @@ class PiAdapter:
                         reason = f"preflight_repaired_{repair}"
                     elif status == "failed" and reason == "script_validation_failed":
                         reason = "preflight_repair_exhausted"
+                elif status == "completed" and result.get("selected_script_sha256"):
+                    reason = "selected_scorer_revalidated"
                 elif status == "completed" and result.get("reused_attempt"):
                     reason = "preflight_worker_revalidated"
                 elif status == "completed" and result.get("generation_retries"):

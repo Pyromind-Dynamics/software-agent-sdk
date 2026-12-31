@@ -1476,3 +1476,91 @@ async def test_unsubmitted_version_repair_is_durable_scoped_and_bounded(
     assert rounds == [0, 1]
     assert not reopen(tmp_path, watch, criteria, 1, result["script_sha256"])
     assert result == await preflight.prepare_checkpoint(*params)
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "scope", "data", "rubric", "proof", "tamper", "drift"]
+)
+async def test_selected_scorer_requires_matching_scope_protocol_and_fresh_probe(
+    tmp_path, protocol, monkeypatch, change
+):
+    from unittest.mock import AsyncMock
+
+    from harness_adapter.pi_adapter import checkpoint_preflight as preflight
+
+    prior = {
+        "owner": "u",
+        "conversation": "c",
+        "project": "p",
+        "route": "r",
+        "training_run": "sft",
+        "config": {
+            "node_id": "v1",
+            "managed": True,
+            "recipe": "same",
+            "sample_data": "valid",
+            "rubric": "gt",
+        },
+    }
+    watch = {
+        **prior,
+        "training_run": "grpo",
+        "config": {**prior["config"], "node_id": "v2"},
+    }
+    criteria = {"baseline": {"num_samples": protocol["expected_sample_count"]}}
+    monkeypatch.setattr(preflight, "prepare_protocol", lambda *args: (protocol, {}))
+    proof = probe(tmp_path, standard_checkpoint_script(protocol, TASK))
+    sandbox = Mock(return_value=proof)
+    monkeypatch.setattr(preflight, "probe_scorer", sandbox)
+
+    async def generate(evidence, validate):
+        return await validate("submit_checkpoint", {"script_content": TASK})
+
+    runner = AsyncMock(side_effect=generate)
+    deps = (criteria, 1, Mock(), AsyncMock(), runner)
+    first = await preflight.prepare_checkpoint(tmp_path, prior, *deps)
+    ledger = Mock()
+    ledger.watches.return_value = [prior, watch]
+    report = {
+        "status": "completed",
+        "step": 2,
+        "script_sha256": first["script_sha256"],
+        "verified_execution": {"training_run": "sft", "stage": "v1", "step": 2},
+        "dataset_sha256": protocol["dataset_sha256"],
+        "verified_sample_ids_sha256": protocol["expected_sample_ids_sha256"],
+    }
+    ledger.summary.return_value = {"selected_step": 2, "reports": [report]}
+    if change == "scope":
+        watch["project"] = "other"
+    elif change == "data":
+        protocol["generation"] = {**protocol["generation"], "max_tokens": 931}
+    elif change == "rubric":
+        watch["config"]["rubric"] = "new"
+    elif change == "proof":
+        report["verified_sample_ids_sha256"] = "3" * 64
+    elif change == "tamper":
+        file = tmp_path / (preflight.preflight_key(prior, 1) + ".json")
+        file.write_text(json.dumps({**first, "adapter": TASK + "\n# changed"}))
+    elif change == "drift":
+        sandbox.return_value = {**proof, "references_sha256": "4" * 64}
+    second = await preflight.prepare_checkpoint(tmp_path, watch, *deps, ledger=ledger)
+    ledger.watches.assert_called_once_with("u", "r", conversation="c")
+    if change == "drift":
+        assert second["phase"] == "failed"
+        assert second["reason"] == "scoring_protocol_changed"
+        assert runner.await_count == 1
+    elif change == "none":
+        assert (
+            second["selected_script_sha256"]
+            == first["script_sha256"]
+            == second["script_sha256"]
+        )
+        assert runner.await_count == 1
+    else:
+        assert "selected_script_sha256" not in second
+        assert runner.await_count == 2
+    assert sandbox.call_count == 2
+    assert second == await preflight.prepare_checkpoint(
+        tmp_path, watch, *deps, ledger=ledger
+    )
+    assert sandbox.call_count == 2

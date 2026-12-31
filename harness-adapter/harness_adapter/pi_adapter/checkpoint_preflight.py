@@ -36,6 +36,7 @@ from pyromind_common.platform.standard_checkpoint import (
     standard_checkpoint_script,
 )
 from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.ports.checkpoint_evaluations import CheckpointEvaluationStore
 from pyromind_runtime.ports.storage import (
     EvaluationStorage,
     EvaluationStorageAuthenticationError,
@@ -258,6 +259,80 @@ def _previous_worker(
     return previous
 
 
+def selected_scorer(
+    root: Path,
+    watch: dict,
+    binding: dict,
+    ledger: CheckpointEvaluationStore,
+) -> tuple[str, str] | None:
+    """Offer only an identical, selected local scorer for a fresh CPU probe."""
+    config = watch["config"]
+    keys = ("recipe", "rubric", "sample_data")
+    if not config.get("managed") or not all(config.get(k) for k in keys):
+        return None
+    candidates: dict[str, str] = {}
+    for prior in ledger.watches(
+        watch["owner"], watch["route"], conversation=watch["conversation"]
+    ):
+        old = prior["config"]
+        if (
+            any(
+                prior[k] != watch[k]
+                for k in ("owner", "route", "conversation", "project")
+            )
+            or prior["training_run"] == watch["training_run"]
+            or not old.get("managed")
+            or old.get("frozen_reward")
+            or any(old.get(k) != config[k] for k in keys)
+        ):
+            continue
+        result = ledger.summary(prior)
+        if not result or result.get("error") or not result.get("selected_step"):
+            continue
+        for report in result.get("reports", []):
+            execution = report.get("verified_execution") or {}
+            if (
+                report.get("status") == "completed"
+                and report.get("step") == result["selected_step"]
+                and execution.get("training_run") == prior["training_run"]
+                and execution.get("stage") == old["node_id"]
+                and execution.get("step") == result["selected_step"]
+                and report.get("dataset_sha256") == binding["dataset_sha256"]
+                and report.get("verified_sample_ids_sha256")
+                == binding["expected_sample_ids_sha256"]
+            ):
+                # Only initial, unrepaired probes are eligible. The generated
+                # worker must still compile to the published script byte-for-byte.
+                saved = read_preflight(root, prior, 1)
+                checksum = report.get("script_sha256")
+                source = saved.get("adapter")
+                if (
+                    saved.get("phase") != "preflight_ready"
+                    or saved.get("validation_failures")
+                    or not isinstance(source, str)
+                    or not checksum
+                    or saved.get("script_sha256") != checksum
+                ):
+                    return None
+                previous = saved["binding"]
+                if {
+                    k: v
+                    for k, v in previous.items()
+                    if k not in {"references_sha256", "ranking_order"}
+                } != binding:
+                    return None
+                try:
+                    compiled = standard_checkpoint_script(previous, source)
+                except InvalidEvaluationScript:
+                    return None
+                if digest(compiled) != checksum:
+                    return None
+                candidates[checksum] = source
+    if len(candidates) != 1:
+        return None
+    return candidates.popitem()
+
+
 async def prepare_checkpoint(
     root: Path,
     watch: dict,
@@ -271,6 +346,7 @@ async def prepare_checkpoint(
     on_repair: Callable[[int], Awaitable[None]] | None = None,
     allow_worker_reuse: bool = False,
     adapter_source: str | None = None,
+    ledger: CheckpointEvaluationStore | None = None,
 ) -> dict:
     """Coalesce callback, polling and restart. A probe never creates a platform Job."""
     root.mkdir(parents=True, exist_ok=True)
@@ -449,6 +525,7 @@ async def prepare_checkpoint(
                 count = int(state.get("validation_failures", 0)) + 1
                 state.pop("candidate", None)
                 state.pop("reused_attempt", None)
+                state.pop("selected_script_sha256", None)
                 state.pop("generation_pending", None)
                 state.pop("retry_at", None)
                 state.pop("reason", None)
@@ -498,6 +575,17 @@ async def prepare_checkpoint(
                     compiled = await asyncio.to_thread(
                         standard_checkpoint_script, final, source
                     )
+                    selected = state.get("selected_script_sha256")
+                    if selected and digest(compiled) != selected:
+                        return persist(
+                            {
+                                "phase": "failed",
+                                "failure_category": "script_preflight",
+                                "reason": "scoring_protocol_changed",
+                                "error": "Scoring references or ranking changed",
+                                "validation_failures": 1,
+                            }
+                        )
                 except InvalidEvaluationScript as exc:
                     result = validation_failure(
                         source, str(exc), context_hash, failures
@@ -530,6 +618,7 @@ async def prepare_checkpoint(
                     {
                         **receipt,
                         "binding": final,
+                        "adapter": source,
                         "script": compiled,
                         "script_sha256": digest(compiled),
                         "ready_at": time.time(),
@@ -540,6 +629,20 @@ async def prepare_checkpoint(
             # Re-probe the supplied fix or the previous rejected adapter on retry.
             # A resumed probe always keeps its own persisted candidate.
             source = state.get("candidate")
+            if (
+                ledger is not None
+                and attempt == 1
+                and not previous_failure
+                and not source
+                and not state.get("repair_round")
+                and not state.get("generation_pending")
+            ):
+                prior = await asyncio.to_thread(
+                    selected_scorer, root, watch, binding, ledger
+                )
+                if prior:
+                    checksum, source = prior
+                    persist({"candidate": source, "selected_script_sha256": checksum})
             if (
                 attempt > 1
                 and previous_failure
