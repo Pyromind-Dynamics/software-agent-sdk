@@ -64,11 +64,18 @@ def _tool_summary(item: TimelineOperation) -> TimelineOperation:
     details = item.details
     if isinstance(details, dict):
         # Report links, task receipts and cancellation badges use these fields.
+        saved_draft = (
+            item.name in {"set_preparation_plan", "set_iteration_plan"}
+            and details.get("phase") == "ready"
+            and details.get("approval_required") is True
+        )
         details = {
             key: details[key]
             for key in ("id", "kind", "logical_key", "version_no", "task_id", "status")
             if key in details
         }
+        if saved_draft:
+            details.update(phase="ready", approval_required=True)
     else:
         details = None
     if output == item.output and details == item.details:

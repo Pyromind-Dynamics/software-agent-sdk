@@ -2026,3 +2026,33 @@ async def test_evidence_http_checks_owner_and_digest(tmp_path) -> None:
             assert corrupt.status_code == 404
     finally:
         await runtime.close()
+
+
+@pytest.mark.parametrize(
+    "name", ["set_preparation_plan", "set_iteration_plan", "write"]
+)
+def test_compact_plan_status_preserves_only_a_confirmed_save(name):
+    from pyromind_agent_server.api.execution_view import _tool_summary
+    from pyromind_runtime.domain.snapshot import TimelineOperation
+
+    receipt = {"phase": "ready", "approval_required": True}
+    operation = TimelineOperation.model_validate(
+        {
+            "kind": "operation",
+            "category": "tool",
+            "status": "completed",
+            "name": name,
+            "item_id": "save",
+            "started_seq": 1,
+            "details": {**receipt, "plan": {"goal": "large plan"}},
+            "arguments": {},
+        }
+    )
+    compact = _tool_summary(operation)
+    assert compact.output_deferred
+    assert compact.details == ({} if name == "write" else receipt)
+    for partial in ({"phase": "ready"}, {"phase": "failed", "approval_required": True}):
+        assert (
+            _tool_summary(operation.model_copy(update={"details": partial})).details
+            == {}
+        )
