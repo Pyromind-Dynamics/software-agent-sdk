@@ -1240,6 +1240,8 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
     assert fields["attempt_id"]["pattern"] == "^[a-f0-9]{32}$"
     assert "checkpoint_status" in fields["attempt_id"]["description"]
     assert fields["run_id"]["minimum"] == 1
+    assert "including kind=test" in fields["checkpoint"]["description"]
+    assert "LoRA" in fields["checkpoint"]["description"]
     assert fields["recipe"]["maxLength"] == 128
     assert "rubric" in fields["recipe"]["description"]
     assert fields["report_html"]["type"] == "string"

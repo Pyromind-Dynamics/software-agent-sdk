@@ -61,8 +61,9 @@ class PlanTaskUpdate(ContractModel):
     decision: str | None = None
     next_action: TrainBlock | str | None = Field(
         default=None,
-        description="Before Train submission report a block with status, reason "
-        "and evidence as an object. Use text for ordinary follow-up.",
+        description="Only blocked Train tasks before submission use an object "
+        "with status, reason and evidence. For Eval and all other stages "
+        "use plain text, including when blocked.",
     )
     evidence_paths: tuple[str, ...] = Field(
         default=(),
@@ -352,7 +353,10 @@ def update_plan_task(
         raise ValueError("A settled task cannot be reopened in the same attempt")
     patch = update.model_dump(mode="json", exclude_none=True)
     if isinstance(update.next_action, TrainBlock) and stage.kind != "train":
-        raise ValueError("Structured next_action requires a Train task")
+        raise ValueError(
+            "Structured next_action requires a Train task. "
+            "For this stage provide next_action as plain text."
+        )
     if stage.kind == "train" and update.business_status == "blocked":
         action = decode_plan_action(update.next_action)
         if isinstance(action, dict):

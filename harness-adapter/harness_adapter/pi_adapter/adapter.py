@@ -5244,6 +5244,11 @@ class PiAdapter:
                 "sample values or scoring code. Frozen on the Watch and reused "
                 "for every checkpoint, retry and published flywheel round."
             )
+            submit_fields["checkpoint"]["description"] = (
+                "Required for submit including kind=test. Use the selected "
+                "checkpoint path. For LoRA keep the adapter in checkpoint and "
+                "the verified merged weights in model_path."
+            )
             submit_fields["gpu_product"]["description"] = (
                 "Required for explicit Watch and local submit. Choose an Eval "
                 "product from get_available_gpu before calling. Omit for retry."
@@ -5288,6 +5293,8 @@ class PiAdapter:
                         "samples or JSON with dataset_path). Put scorer invocation "
                         "and label source in rubric. For independent model_eval "
                         "use kind=test with its <project_id>:<Eval task ID>:<attempt>. "
+                        "Verify the approved eval_data binding before test submission. "
+                        "Never replace held-out test data with validation data. "
                         "For kind=checkpoint include the saved step. Local inference "
                         "requires model_path and gpu_product from get_available_gpu. "
                         "watch: before each managed Train attempt "
