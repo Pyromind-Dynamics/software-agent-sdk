@@ -7549,6 +7549,22 @@ class ConversationRuntime:
         runs = current_evaluation_runs(project, snapshot)
         if row["training_run"] not in {run.run_id for run in runs.values()}:
             return None
+        # A standalone result and its failure notification can both be queued.
+        # Only a finished turn for this exact plan and attempt covers the failure.
+        if row["kind"] in {"test", "baseline"}:
+            task_id = row["node"]
+            run = self._plan_attempt(snapshot, project, task_id)
+            command = (
+                self._continuation_id(
+                    project, task_id, (run.plan_attempt or 1) if run else 1
+                )
+                + f":checkpoint-result:{project.plan_sequence}:{attempt_id}"
+            )
+            if any(
+                turn.task_id == command and turn.status in {"idle", "finished"}
+                for turn in (snapshot.task_runs or {}).values()
+            ):
+                return None
         # A user or an active turn may already have addressed the failure.
         if any(
             other["attempt"] > row["attempt"]
@@ -16774,6 +16790,13 @@ class ConversationRuntime:
                 "only within the latest user authorization; if inference is on hold, "
                 "report existing results and the remaining requirements."
             )
+            if row["status"] == "failed":
+                instruction += (
+                    " Inspect this attempt by attempt_id with eval_inspect when "
+                    "listed, otherwise use run_checkpoint_eval inspect. Check for "
+                    "a newer attempt first. Only use the returned retry_request "
+                    "if authorized. Do not scan unrelated evaluations."
+                )
             await self._ensure_active(
                 snapshot.conversation_id, context, preserve_login=True
             )

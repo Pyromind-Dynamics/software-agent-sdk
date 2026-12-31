@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -240,6 +241,8 @@ async def test_checkpoint_result_resumes_its_existing_task_once(
 ):
     runtime, context, _ = sdk_project_runtime
     project = train_eval_project
+    if case == "failed":
+        context = replace(context, x_cluster=project.cluster)
     monkeypatch.setattr(runtime, "_schedule_notification_retry", Mock())
     store = runtime._store(project.conversation_id)
     store.apply_configuration(
@@ -332,6 +335,10 @@ async def test_checkpoint_result_resumes_its_existing_task_once(
     assert f":checkpoint-result:{project.plan_sequence}:{key}" in item["task_id"]
     assert "do not resubmit" in item["instruction"]
     assert "comparability failure" in item["instruction"]
+    if case == "failed":
+        assert "eval_inspect" in item["instruction"]
+        await runtime.queue_evaluation_failure(project.conversation_id, context, key)
+        assert len(store.load_snapshot().experiment_queue or ()) == 2
     assert not await runtime._queue_checkpoint_result_continuations(
         store, store.load_snapshot(), context
     )
@@ -362,6 +369,25 @@ async def test_checkpoint_result_resumes_its_existing_task_once(
     assert notice.correlation.execution.task_id == "select"
     assert notice.correlation.execution.attempt == selection.plan_attempt
     assert runtime._plan_attempt(store.load_snapshot(), project, "select") == selection
+    if case == "failed":
+        assert await runtime._current_evaluation_failure(store, context, key)
+        for command, status in [
+            (item["task_id"] + "-other", "idle"),
+            (item["task_id"], "running"),
+            (item["task_id"], "idle"),
+        ]:
+            store.append(
+                ProductEvent(
+                    conversation_id=project.conversation_id,
+                    type="status.changed",
+                    run_id="continuation-" + command,
+                    task_id=command,
+                    payload={"status": status},
+                )
+            )
+            current = await runtime._current_evaluation_failure(store, context, key)
+            assert bool(current) == (command != item["task_id"] or status != "idle")
+        await runtime._dispatch_queued_tasks(active, store)
     assert not store.load_snapshot().experiment_queue
     # A persisted dispatch stays consumed when the recovery check runs again.
     assert not await runtime._queue_checkpoint_result_continuations(
