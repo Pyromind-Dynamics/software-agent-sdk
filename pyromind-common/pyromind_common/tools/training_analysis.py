@@ -207,8 +207,9 @@ TOOL_DESCRIPTION = """Analyze a Pyromind training run through a controlled worke
 For checkpoint scores use checkpoint_status when available. Pending scores
 come from the Eval callback. On a routine training callback use artifacts only
 unless the user or plan requires W&B diagnostics. Use operation=artifacts to resolve
-the executed output_path and discover
-same-step checkpoints/eval JSONL files without W&B. Use training_node_id when
+the executed output_path, discover same-step checkpoints/eval JSONL files,
+and read checkpoint trainer_state counters and training_log_summary without W&B
+or a separate shell scan. Use training_node_id when
 multiple training nodes exist. Inspect returned samples before writing scoring code.
 Use this tool for W&B metric discovery, loss/NaN/divergence/overfitting analysis,
 four-stage reports, and run comparisons. Call operation=probe to discover keys,

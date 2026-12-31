@@ -12095,12 +12095,14 @@ class ConversationRuntime:
                 <= set(store.access_policy()["tool_allowlist"] or ())
             ):
                 facts["reporting_instruction"] += (
-                    " If this run has a managed checkpoint Watch, combine any "
-                    "needed training_analysis(operation=artifacts) and "
-                    "sdk_query(operation=checkpoint_status) checks before one "
-                    "update. Use the last matching checkpoint's training_log_summary "
-                    "for recorded reward, reward_std, loss and timing. Avoid shell "
-                    "probes for optional YAML files or repeated directory scans. "
+                    " For a managed checkpoint Watch, first use "
+                    "training_analysis(operation=artifacts) and "
+                    "sdk_query(operation=checkpoint_status) together. Read the "
+                    "matching checkpoint's trainer_state (global_step, max_steps, "
+                    "epoch) and training_log_summary before one update. Don't "
+                    "rescan these files in a shell. For missing trainer runtime "
+                    "use sdk_query(operation=inspect_workflow_task) once with "
+                    "the Studio task_id and training_node_id from artifacts. "
                     "Distinguish saved checkpoints from evaluated ones. "
                     "While evaluation is progressing, leave polling and queued "
                     "report delivery to Runtime. Address failures, missing "

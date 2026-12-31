@@ -1030,7 +1030,24 @@ def test_artifact_profile_skips_missing_nonfinite_and_mismatched_steps(
     assert summary["reward"] == {"count": 2, "mean": -0.25, "max": 0, "zero": 1}
     assert summary["loss"]["mean"] == 0.0625
     assert "reward_std" not in summary
-    assert "training_log_summary" not in scan(2)
+    mismatch = scan(2)
+    assert "training_log_summary" not in mismatch
+    assert "trainer_state" not in mismatch
+    assert not scan(3.0)["complete"]
+    (path / "trainer_state.json").write_text(
+        json.dumps(
+            dict(
+                global_step=3,
+                max_steps=6,
+                train_batch_size=True,
+                save_steps=-1,
+                epoch=0.5,
+                arbitrary_field="private",
+            )
+        )
+    )
+    saved = discover("/training", mount=str(tmp_path))["checkpoints"][0]
+    assert saved["trainer_state"] == {"global_step": 3, "max_steps": 6, "epoch": 0.5}
 
 
 def test_adapter_signal_compares_weights_without_torch(tmp_path, prediction_runtime):

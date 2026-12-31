@@ -386,14 +386,33 @@ def inspect_checkpoint(
         ):
             issues.append("missing_or_empty_weight:" + name)
     summary = {}
+    counters = {}
     state_file = path / "trainer_state.json"
     if state_file.exists():
         state = json.loads(state_file.read_text())
-        if state.get("global_step") is not None and state["global_step"] != step:
+        if not isinstance(state, dict):
+            raise ValueError("Expected a trainer state object")
+        actual = state.get("global_step")
+        if actual is not None and (type(actual) is not int or actual != step):
             issues.append("trainer_state_step_mismatch")
-        elif type(state.get("global_step")) is int and state["global_step"] == step:
+        elif actual == step:
+            # Only expose numeric counters from this checkpoint, never raw state.
+            counters = {
+                key: value
+                for key in (
+                    "global_step",
+                    "max_steps",
+                    "train_batch_size",
+                    "save_steps",
+                )
+                if type(value := state.get(key)) is int and 0 < value < 2**63
+            }
+            epoch = state.get("epoch")
+            if type(epoch) in (int, float) and 0 <= epoch < 1e100:
+                counters["epoch"] = epoch
             summary = _training_log_summary(state.get("log_history"), step)
     return {
+        **({"trainer_state": counters} if counters else {}),
         **({"training_log_summary": summary} if summary else {}),
         "step": step,
         "path": reference,
