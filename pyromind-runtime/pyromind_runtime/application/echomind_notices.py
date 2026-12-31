@@ -390,6 +390,45 @@ def _workflow_timings(
     return timings[-12:]
 
 
+def evaluation_timing_notice(progress: list[dict], training_runs: set[str]) -> str:
+    """Summarize only bound, measured execution intervals from the verified join."""
+    timings = []
+    for row in progress:
+        parts = row.get("execution_breakdown_ms")
+        if (
+            row.get("phase") != "execution"
+            or row.get("status") != "completed"
+            or row.get("training_run") not in training_runs
+            or not isinstance(parts, dict)
+        ):
+            continue
+        # finish_to_observed is a subset of the final interval.
+        fields = (
+            "submit_to_worker",
+            "inference",
+            "worker_other",
+            "worker_end_to_completion_observed",
+        )
+        if any(type(parts.get(k)) is not int or parts[k] < 0 for k in fields):
+            continue
+        timings.append(
+            {
+                "run_id": row["run_id"],
+                "step": row["step"],
+                "evaluation_execution_ms": sum(parts[k] for k in fields),
+                **{k: parts[k] for k in fields},
+            }
+        )
+    if not timings:
+        return ""
+    return (
+        "Verified checkpoint evaluation timings in ms by run_id. Report elapsed "
+        "and inference separately when requested. Intervals can overlap training. "
+        + json.dumps(timings[-12:])
+        + "\n"
+    )
+
+
 def ready_plan_continuation(
     snapshot: ConversationSnapshot,
     project: ProjectView,

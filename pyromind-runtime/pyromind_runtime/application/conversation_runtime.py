@@ -100,6 +100,7 @@ from pyromind_runtime.application.echomind_notices import (
     DEFERRED_PLAN_PREFIX,
     REPORT_HANDOFF_PREFIX,
     evaluation_submissions,
+    evaluation_timing_notice,
     latest_origin,
     ready_plan_continuation,
     ready_report_messages,
@@ -11673,8 +11674,9 @@ class ConversationRuntime:
         project = await self.get_project(store.plan_owner().conversation_id, context)
         if project is None:
             return None
+        snapshot = store.load_snapshot()
         continuation = ready_plan_continuation(
-            store.load_snapshot(), project, review=review, fresh_completions=completed
+            snapshot, project, review=review, fresh_completions=completed
         )
         if continuation is None:
             return None
@@ -11687,6 +11689,41 @@ class ConversationRuntime:
         task_id, instruction = continuation
         if review and state.training_method:
             instruction = f"Completed method: {state.training_method}. " + instruction
+            ledger = self.checkpoint_evaluations
+            if ledger and project.cluster and project.cluster == context.x_cluster:
+                scope = (
+                    context.user_id,
+                    snapshot.conversation_id,
+                    project.project_id,
+                    project.cluster,
+                )
+                bound = {
+                    run.run_id
+                    for run in snapshot.experiment_executions or ()
+                    if run.project_id == project.project_id
+                    and run.plan_sequence is not None
+                    and run.plan_sequence <= project.plan_sequence
+                    and run.state == "succeeded"
+                    and run.role_id == "main"
+                    and (run.stage_snapshot or {}).get("kind") == "train"
+                }
+                if bound:
+                    try:
+                        events, rows = await asyncio.gather(
+                            asyncio.to_thread(ledger.progress, *scope),
+                            asyncio.to_thread(ledger.attempts, *scope),
+                        )
+                        instruction = (
+                            evaluation_timing_notice(
+                                checkpoint_progress_with_timings(events, rows), bound
+                            )
+                            + instruction
+                        )
+                    except Exception as exc:
+                        # Timing enrichment must never block the completed experiment.
+                        logger.warning(
+                            "Evaluation timing unavailable: %s", type(exc).__name__
+                        )
         reward = state.next_reward
         if not state.iteration_draft and state.iteration_reward_review:
             reward = state.iteration_reward_review.approved_reward

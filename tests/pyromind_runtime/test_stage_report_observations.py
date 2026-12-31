@@ -1125,7 +1125,27 @@ def test_execution_breakdown_is_numeric_and_scoped_to_one_verified_run():
         "worker_other": 1750,
         "worker_end_to_completion_observed": 20200,
     }
+    from pyromind_runtime.application.echomind_notices import evaluation_timing_notice
+
     assert "execution_breakdown_ms" not in event
+    assert not evaluation_timing_notice([first], {"other"})
+    assert not evaluation_timing_notice(rest, {"train"})
+    notice = evaluation_timing_notice(
+        [
+            {
+                **first,
+                "execution_breakdown_ms": {
+                    **first["execution_breakdown_ms"],
+                    "finish_to_observed": 17,
+                    "internal": 11,
+                },
+            }
+        ],
+        {"train"},
+    )
+    assert '"evaluation_execution_ms": 301000' in notice
+    assert '"inference": 69550' in notice and '"run_id": 8' in notice
+    assert "internal" not in notice and "finish_to_observed" not in notice
     studio = {
         "task": 293000,
         "created_to_start": 2000,
