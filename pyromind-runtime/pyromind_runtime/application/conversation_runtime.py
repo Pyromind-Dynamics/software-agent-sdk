@@ -3416,6 +3416,15 @@ class ConversationRuntime:
             "next_action": action,
             "blocking_tasks": [run.task_id for run in blockers],
         }
+        if action == "wait_for_queue":
+            status["queued_kinds"] = [
+                item.get("kind") for item in snapshot.experiment_queue or ()
+            ]
+            status["queue_guidance"] = (
+                "Finish this turn to let queued work run. Do not poll, retry "
+                "set_iteration_plan, change task state to clear the queue, or "
+                "ask the user to unblock it. Recheck iteration status after delivery."
+            )
         if action == "check_training_inputs_and_receipts" and project.reward_bundle:
             status["reward_revision_requirements"] = {
                 "revise_current_round": True,
@@ -3764,6 +3773,12 @@ class ConversationRuntime:
                     "settle the current Project work before a new iteration. "
                     f"next_action={status['next_action']}, "
                     f"blocking_tasks={status['blocking_tasks']}"
+                    + (
+                        f", queued_kinds={status['queued_kinds']}. "
+                        f"{status['queue_guidance']}"
+                        if "queued_kinds" in status
+                        else ""
+                    )
                 )
             reader = None
             if (request.training_method or current.training_method) == "sft" or any(

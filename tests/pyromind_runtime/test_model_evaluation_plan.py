@@ -132,6 +132,24 @@ def test_eval_selects_before_distinct_post_training_tests(model_output, sources)
         assert after.inputs[1] == before.inputs[1]
 
 
+def test_independent_test_cannot_alias_the_selection_dataset():
+    project = _post_training_project("final_model", ("holdout",))
+    plan = with_checkpoint_selection(project.plan)
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy
+    validate_checkpoint_plan(plan, policy)
+    aliased = tuple(
+        resource.model_copy(update={"storage_path": "/workspace/validation.jsonl"})
+        if resource.id == "holdout"
+        else resource
+        for resource in plan.resources
+    )
+    with pytest.raises(
+        ValueError, match="holdout reuses the selection dataset validation"
+    ):
+        validate_checkpoint_plan(plan.model_copy(update={"resources": aliased}), policy)
+
+
 def test_train_without_independent_tests_gets_a_managed_eval_stage():
     project = _post_training_project("final_model", ())
     train = project.plan.tasks[0]

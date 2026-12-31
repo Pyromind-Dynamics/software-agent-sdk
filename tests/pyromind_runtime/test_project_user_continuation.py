@@ -2578,6 +2578,22 @@ async def test_train_block_resolution_distinguishes_user_decisions_and_receipts(
         assert list(replay) == [bound]
 
 
+async def test_pending_report_explains_why_revision_must_yield(stopped_project):
+    case = stopped_project
+    snapshot = case.store.load_snapshot().model_copy(
+        update={
+            "experiment_queue": [
+                {"task_id": "report-handoff:v1", "kind": "report_handoff"}
+            ],
+        }
+    )
+    status = case.runtime._iteration_status(snapshot, case.project)
+    assert status["next_action"] == "wait_for_queue"
+    assert not status["can_revise"]
+    assert status["queued_kinds"] == ["report_handoff"]
+    assert "Finish this turn" in status["queue_guidance"]
+
+
 @pytest.mark.parametrize("mode", ["error", "wrong_directory", "changed", "stale"])
 async def test_watch_recovers_only_one_current_signed_attempt(
     stopped_project, monkeypatch, mode

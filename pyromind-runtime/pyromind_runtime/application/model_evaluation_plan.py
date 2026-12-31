@@ -817,6 +817,36 @@ def validate_checkpoint_plan(
     """New managed Train tasks must have exactly one eligible validation Watch."""
     stages = {stage.id: stage.kind for stage in plan.stages if stage.enabled}
     bindings = _checkpoint_eval_tasks(plan, policy)
+    paths = {r.id: r.storage_path for r in plan.resources if r.storage_path}
+    tasks = {task.id: task for task in plan.tasks}
+    for task in plan.tasks:
+        if stages.get(task.stage_id) != "eval" or task.kind not in {
+            "model_eval",
+            "checkpoint_eval",
+        }:
+            continue
+        data = checkpoint_selection_validation(task)
+        if not data or not data.resource_id or data.resource_id not in paths:
+            continue
+        for item in task.inputs:
+            if (
+                evaluation_role(item) != "model"
+                or not item.task_id
+                or item.task_id not in bindings
+            ):
+                continue
+            selection = checkpoint_selection_validation(tasks[item.task_id])
+            if (
+                selection
+                and selection.resource_id
+                and paths.get(selection.resource_id) == paths[data.resource_id]
+            ):
+                raise ValueError(
+                    f"{task.id}: {data.resource_id} reuses the selection dataset "
+                    f"{selection.resource_id} from {item.task_id}. Bind a distinct "
+                    "held-out file before approval, or omit this test until it exists. "
+                    "Use the selection report for validation comparisons."
+                )
     for train in plan.tasks:
         if stages.get(train.stage_id) != "train":
             continue
