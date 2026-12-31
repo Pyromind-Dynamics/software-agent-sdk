@@ -1,17 +1,19 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { TSchema } from "@earendil-works/pi-ai";
+import { summarizeJsonl } from "./jsonl-schema.js";
 import { isRecord } from "./protocol.js";
 import type { ToolCoordinator } from "./tool-coordinator.js";
+import { TOOL_PREVIEW_BYTES } from "./tool-output.js";
 
 interface Fragment { path: string; offset: number; limit: number }
 
-function fragment(value: unknown): Fragment {
+function fragment(value: unknown, defaultLimit: number): Fragment {
   if (!isRecord(value) || typeof value.path !== "string" || !value.path.trim() ||
       value.path.length > 4096 || Object.keys(value).some(k => !["path", "offset", "limit"].includes(k))) {
     throw new Error("Expected a file path, offset and limit");
   }
   const offset = value.offset ?? 1;
-  const limit = value.limit ?? 60;
+  const limit = value.limit ?? defaultLimit;
   if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 1 ||
       typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
     throw new Error("Expected a positive offset and 1–200 lines");
@@ -21,11 +23,13 @@ function fragment(value: unknown): Fragment {
 
 // Use the fully guarded read tool, including workspace and Skill checks. Only
 // share a result within one batch; the next call may follow a write.
-export function inspectInputs(read: AgentTool, lane: ToolCoordinator): AgentTool {
+export function inspectInputs(read: AgentTool, lane: ToolCoordinator, sampleRead = read): AgentTool {
   return {
     name: "inspect_inputs",
     label: "Inspect inputs",
-    description: "Read 1–8 independent text fragments together. Prefer one batch over sequential read or terminal probes. Each fragment is capped at 200 lines and 4096 characters. Use read separately for images or longer excerpts.",
+    description: "Read 1–8 independent fragments together, up to 200 lines each. Prefer one batch over sequential read or terminal probes. " +
+      "Text returns at most 4096 characters per file. Use read separately for images or longer excerpts. " +
+      "Use mode=schema to inspect JSONL field paths, types, row counts and array lengths without sample values.",
     prepareArguments(args) {
       if (!isRecord(args) || !Array.isArray(args.files)) return args;
       // A limit is an upper bound. Preserve the requested offset and let
@@ -37,25 +41,39 @@ export function inspectInputs(read: AgentTool, lane: ToolCoordinator): AgentTool
     },
     parameters: {
       type: "object", additionalProperties: false, required: ["files"],
-      properties: { files: { type: "array", minItems: 1, maxItems: 8, items: {
-        type: "object", required: ["path"], additionalProperties: false,
-        properties: { path: { type: "string" }, offset: { type: "integer", minimum: 1 },
-          limit: { type: "integer", minimum: 1, maximum: 200 } },
-      } } },
+      properties: {
+        mode: { type: "string", enum: ["text", "schema"],
+          description: "Default text (60 lines). Schema samples JSONL objects (8 lines by default). Counts apply only to the sample. Omit analysis in schema mode." },
+        files: { type: "array", minItems: 1, maxItems: 8, items: {
+          type: "object", required: ["path"], additionalProperties: false,
+          properties: { path: { type: "string" }, offset: { type: "integer", minimum: 1 },
+            limit: { type: "integer", minimum: 1, maximum: 200 } },
+        } },
+      },
     } as TSchema,
     async execute(id, args, signal) {
       if (!isRecord(args) || !Array.isArray(args.files) || !args.files.length || args.files.length > 8) {
         throw new Error("Expected 1–8 text fragments");
       }
-      const files = args.files.map(fragment);
+      if (args.mode !== undefined && args.mode !== "text" && args.mode !== "schema") {
+        throw new Error("Expected mode text or schema");
+      }
+      const schema = args.mode === "schema";
+      const reader = schema ? sampleRead : read;
+      const files = args.files.map(value => fragment(value, schema ? 8 : 60));
       const unique = new Map(files.map(file => [JSON.stringify(file), file]));
-      const results = new Map<string, object>();
+      const results = new Map<string, Fragment & Record<string, unknown>>();
       const entries = unique.entries();
       const worker = async () => {
         for (const [key, file] of entries) {
           signal?.throwIfAborted();
           try {
-            const reply = await read.execute(id, file, signal);
+            const reply = await reader.execute(id, file, signal);
+            if (schema) {
+              const summary = summarizeJsonl(reply, file, Math.floor(4096 / files.length));
+              results.set(key, { ...file, ...summary });
+              continue;
+            }
             const text = reply.content.map(part => part.type === "text" ? part.text : "[use read for image]").join("\n");
             results.set(key, { ...file, text: text.slice(0, 4096), truncated: text.length > 4096 });
           } catch {
@@ -68,8 +86,13 @@ export function inspectInputs(read: AgentTool, lane: ToolCoordinator): AgentTool
         const start = performance.now();
         await Promise.all(Array.from({ length: Math.min(4, unique.size) }, worker));
         signal?.throwIfAborted();
-        const rows = files.map(file => results.get(JSON.stringify(file)));
-        return { content: [{ type: "text" as const, text: JSON.stringify(rows) }],
+        const rows = files.map(file => results.get(JSON.stringify(file))!);
+        let text = JSON.stringify(rows);
+        if (schema && Buffer.byteLength(text) > TOOL_PREVIEW_BYTES) {
+          // Preserve valid JSON for batches with long paths by referencing the original files array.
+          text = JSON.stringify(rows.map(({ path, ...row }, file_index) => ({ file_index, ...row })));
+        }
+        return { content: [{ type: "text" as const, text }],
           details: { requested: files.length, unique: unique.size, elapsed_ms: Math.round(performance.now() - start) } };
       });
     },

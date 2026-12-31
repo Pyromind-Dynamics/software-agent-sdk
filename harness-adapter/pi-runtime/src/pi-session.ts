@@ -509,14 +509,14 @@ export async function createPiSession(
       : guarded;
   });
   const guardedRead = tools.find(tool => tool.name === "read");
-  if (guardedRead && config.toolAllowlist?.includes("read") && config.toolAllowlist.includes("inspect_inputs")) {
-    const inspect = inspectInputs(guardedRead, coordinator);
-    // A sampled analysis should not capture the entire source file in telemetry.
-    // Retain all normal access checks and leave direct inspections observable.
-    const source = policy.analysis && enableDelegation && rawTools.find(tool => tool.name === "read");
-    tools.push(source
+  const source = rawTools.find(tool => tool.name === "read");
+  if (guardedRead && source && config.toolAllowlist?.includes("read") && config.toolAllowlist.includes("inspect_inputs")) {
+    // Sampling must enforce the same access checks without capturing the source file in telemetry.
+    const sampleRead = guardMainTool(source);
+    const inspect = inspectInputs(guardedRead, coordinator, sampleRead);
+    tools.push(policy.analysis && enableDelegation
       ? withEvidenceAnalysis(inspect, config.workspaceRoot, secrets, model, isolatedStream, metrics,
-          inspectInputs(guardMainTool(source), coordinator))
+          inspectInputs(sampleRead, coordinator))
       : inspect);
   }
   if (relayTool) tools.push(relayTool);

@@ -134,6 +134,8 @@ test("isolated analysis rejects unknown citations, excludes protected rows and u
       JSON.stringify({ findings: [{ text: "unsupported", sources: [2] }], limitations: "" }) }] }) };
   }) as any, metrics);
   const args = { analysis: { kind: "distribution", question: "Which classes?" }, files: [] };
+  await assert.rejects(tool.execute("schema", { ...args, mode: "schema" }), /without analysis/);
+  assert.equal(calls, 0);
   const answer = await tool.execute("x", args);
   assert.equal(answer.details.status, "unavailable");
   assert.deepEqual(answer.details.skipped, [2, 3]);
@@ -177,13 +179,15 @@ test("one session searches, isolates evidence, refreshes state, folds and reuses
     if (step === 2) return call("training_analysis", {});
     if (step === 3) return call("inspect_inputs", { files: [{ path: "public_data/failures.jsonl" }],
       analysis: { kind: "failures", question: "Find a failure mode" } });
+    if (step === 14) return call("inspect_inputs", { mode: "schema", files: [{ path: "public_data/input.jsonl" }] });
     if (step <= 14) return call("read", { path: "public_data/part" + step });
     return text(response, "Done.");
   });
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, "pi/terminal-output"), { recursive: true });
   await writeFile(join(root, "public_data/failures.jsonl"), "CHILD_RAW_DATA example A");
-  for (let i = 4; i <= 14; i++) await writeFile(join(root, "public_data/part" + i), "content " + i + " ".repeat(i === 4 ? 8800 : 450) + "END" + i);
+  await writeFile(join(root, "public_data/input.jsonl"), '{"prediction":"SCHEMA_RAW_DATA"}');
+  for (let i = 4; i < 14; i++) await writeFile(join(root, "public_data/part" + i), "content " + i + " ".repeat(i === 4 ? 8800 : 450) + "END" + i);
   const views: string[] = [];
   t.mock.method(peer, "request", async (method: string, args: any) => {
     if (method === "preparation.version") return 6;
@@ -209,6 +213,9 @@ test("one session searches, isolates evidence, refreshes state, folds and reuses
   assert(!names(mains[0]).includes("training_analysis"));
   assert(names(mains[1]).includes("training_analysis"));
   assert.equal(child.length, 1);
+  assert(!captured.includes("public_data/input.jsonl"));
+  assert.match(JSON.stringify(mains.at(-1).messages), /prediction/);
+  assert.doesNotMatch(JSON.stringify([mains, child]), /SCHEMA_RAW_DATA/);
   assert(!captured.includes("public_data/failures.jsonl"));
   assert(captured.includes("public_data/part4"));
   assert.match(JSON.stringify(child), /CHILD_RAW_DATA/);
