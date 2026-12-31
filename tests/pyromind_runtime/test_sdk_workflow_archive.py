@@ -195,7 +195,7 @@ async def test_scoped_sdk_submission_archives_platform_graph_without_agent_bindi
     assert store.load_workflow_execution_requests()["sdk:21"] == final
     assert len(version_runtime[1].submissions) == 0
     source["nodes"][1]["data"]["config"]["epochs"] = 200
-    with pytest.raises(ValueError, match="already frozen"):
+    with pytest.raises(ValueError, match="already frozen.*Studio.*Do not rebind"):
         await runtime.version_call(
             scope,
             VersionToolRequest(
@@ -205,6 +205,8 @@ async def test_scoped_sdk_submission_archives_platform_graph_without_agent_bindi
             "changed",
             context,
         )
+    assert store.load_workflow_execution_requests()["sdk:21"] == final
+    assert len(version_runtime[1].submissions) == 0
 
 
 @pytest.mark.parametrize("existing_receipt", [False, True])

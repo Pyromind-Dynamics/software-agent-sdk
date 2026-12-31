@@ -754,9 +754,13 @@ def _bind_sdk_metadata(
             or portable_sdk_workflow(request.workflow)
             != portable_sdk_workflow(previous.workflow)
         ):
-            raise ValueError(
-                "SDK execution metadata is already frozen with different facts"
-            )
+            message = "SDK execution metadata is already frozen with different facts"
+            if previous.summary.get("metadata_source") == "studio_task":
+                message += (
+                    ". The accepted Studio workflow is archived. Do not rebind "
+                    "the draft or resubmit. Continue tracking the existing task."
+                )
+            raise ValueError(message)
         if not (request.code or output_dir or request.dataset_recipe):
             return previous, output_dir
         request.workflow = previous.workflow

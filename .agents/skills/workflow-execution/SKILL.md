@@ -80,6 +80,8 @@ task ID, or pass one bound `studio_task_id`. In older catalogs use `sdk_query` w
    Runtime resumes execution on the terminal callback.
    For Train and Eval omit `verified_outputs`, including `final_model`. Put
    evidence in `evidence_paths` and let Runtime register models and reports.
+   Runtime archives the accepted Studio workflow, which can differ from the
+   draft (e.g. checkpoint retention). Do not bind the draft after submission.
    Runtime binds task IDs from receipts. Only legacy sessions without
    `record_plan_task` need edits to `public_data/workflowPLAN.json`.
    If recording fails, retry the ledger update without resubmitting the job.
@@ -142,7 +144,9 @@ print(json.dumps({"task_id": task.task_id, "status": task.status}))
 
 When an SDK task requires `bind_execution_metadata` after a trusted callback,
 pass its task ID and the same `validated_workflow_path` to `product_versions`.
-Keep credentials out of metadata. If binding fails, retry only the binding.
+Keep credentials out of metadata. Retry only a transient binding failure.
+On a frozen metadata conflict preserve the archived facts and continue tracking
+the accepted task. Never resubmit the workflow to repair metadata.
 
 On the terminal callback, use the submitted task ID:
 
