@@ -973,6 +973,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                 assert notice.task_id == f"preparation-evidence:{run_id}"
                 assert notice.trigger_turn and "evaluation only" in notice.hidden_text
                 assert "set_preparation_plan" not in notice.hidden_text
+                assert "stage_task_kinds" not in notice.hidden_text
                 assert f"/workspace{out}/report.json" in notice.hidden_text
                 assert store.get(owner).planning_evidence() is None
                 return
@@ -2251,6 +2252,11 @@ async def test_signed_init_dispatches_only_verified_evidence(
     assert "handoff_to_main" in notifications[-1].hidden_text
     instruction, data = notifications[-1].hidden_text.rsplit("\n", 1)
     evidence = json.loads(data)
+    policy = product.preparation_policy()
+    assert policy is not None
+    assert evidence["stage_task_kinds"] == {
+        node.id: [task.id for task in node.tasks] for node in policy.workflow_nodes
+    }
     assert evidence["report_reference_field"] == "answer"
     assert "answer" not in evidence["input_columns"].values()
     assert "reference is null" in instruction

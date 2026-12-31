@@ -3061,6 +3061,11 @@ class ConversationRuntime:
             "failed_samples": baseline.failed_samples,
             "predictions_sha256": baseline.predictions_sha256,
         }
+        if not report_only and (policy := store.preparation_policy()) is not None:
+            evidence["stage_task_kinds"] = {
+                node.id: [task.id for task in node.tasks]
+                for node in policy.workflow_nodes
+            }
         if baseline.report_reference_field:
             evidence["report_reference_field"] = baseline.report_reference_field
         if baseline.scoring:
