@@ -2,6 +2,8 @@
 
 保存计划前比对 Init、SFT 读取器和 checkpoint 的实际输入，核实记录数、媒体数量与顺序。用已核验回调的 baseline_dataset_path 绑定 Init 验证集，缺失时再用 sdk_query(context)。
 预测型 Init（baseline_predictions）在未映射系统字段时会把 task_prompt 注入 system 消息。SFT 使用分列数据时，先核对 system_prompt_field。若缺失，另存训练清单，逐行补入同一系统指令并核对其余字段、顺序和总数不变。计划中训练资源和 splits.train 均指向核验后的新文件，train_fields 增加 system_prompt_field。保留原文件与固定验证清单，已有等效系统消息时不重复添加。
+对限定步数的双图任务，先检查 --preview 返回的 first_paired_row_1based（首条双图的行号，从 1 开始）。若训练上限小于该值，截取前缀会遗漏全部双图。用户没有指定训练组成且单图是辅助模板时，计划中绑定审计返回的双图 manifests.train，再设置训练上限。若要求混合，按要求固定抽样，核实两类的实际数量。验证集保持不变。
+
 普通 SFT 若要写训练步数或保存间隔，在保存计划前用实际训练行数、每卡微批、梯度累积和数据并行度核算。可在已有的 sdk_local 数据检查中使用 [训练资源配置](../../training-resource-config/SKILL.md) 的 estimate_sft_schedule。训练条数、图像数、优化器更新步数分开记录。选模覆盖与算力允许时把保存点均匀分布在训练中，避免只在结束时评测。不要改动用户给定的保存间隔。
 goal、resources、stages、tasks、edges 和 constraints 放在 plan 对象内，entry_task_id 与 plan 同级。
 首次准备的技术路线和输入确定后调用 set_preparation_plan。训练任务先确认本会话已核验 Init，仍有 training_init 提示时按其 next_action 继续。提交计划时先填顶层 `entry_task_id`（第一项可执行任务的 ID），再填 `plan`。本轮包含 Train 时，在与 `plan` 同级的位置填写 `training_method` 和 `route_evidence`，例如本轮做 SFT 时填 `"training_method": "sft"`。无需保存 Checklist、

@@ -163,7 +163,9 @@ def preview_training_manifests(root: str | Path) -> dict:
             "Check paired_images on each complete manifest, even across directories. "
             "For --copy-train-system, train needs uniform_nonempty and validation "
             "should lack system_prompt. Verify matching inputs and image order. "
-            "Keep derived files in the conversation. "
+            "A training prefix shorter than first_paired_row_1based has no pairs. "
+            "For a paired smoke test, bind the audited paired train manifest "
+            "before applying a sample cap. Keep derived files in the conversation. "
             "For confirmed first-image pixel boxes and a single mounted model, "
             "see the --stage-box-init option in model-evaluation-preparation."
         )
@@ -230,6 +232,9 @@ def preview_jsonl_schemas(
                     fields.update(row.keys())
                     images = row.get("images")
                     if layout and isinstance(images, list) and len(images) == 2:
+                        summary.setdefault(
+                            "first_paired_row_1based", summary["sampled"]
+                        )
                         system_present |= "system_prompt" in row
                         instruction = row.get("system_prompt")
                         if not isinstance(instruction, str) or not instruction.strip():

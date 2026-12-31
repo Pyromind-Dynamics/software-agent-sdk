@@ -505,7 +505,10 @@ def test_training_preview_finds_nested_labeled_pairs_without_reading_images(
     }
     assert manifests["val.jsonl"]["partial"]
     assert manifests["sft_train.jsonl"]["media_counts"] == {"images": {"1": 9, "2": 1}}
+    assert manifests["sft_train.jsonl"]["first_paired_row_1based"] == 10
+    assert "first_paired_row_1based" not in manifests["validation_init.jsonl"]
     paired = manifests["prepared_paired/validation.jsonl"]
+    assert paired["first_paired_row_1based"] == 1
     assert (
         not paired["partial"]
         and paired["fields"]["answer"] == 1
