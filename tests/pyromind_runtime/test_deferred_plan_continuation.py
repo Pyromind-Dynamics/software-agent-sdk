@@ -200,6 +200,8 @@ def test_sft_followup_requires_explicit_placeholder_and_final_selection(
     project = case.project.model_copy(update={"plan": plan})
     snapshot = case.store.load_snapshot()
     assert ready_plan_continuation(snapshot, project) is None
+    without_rl = ready_plan_continuation(snapshot, project, review=True)
+    assert without_rl and "rule_rl" not in without_rl[1]
     project = project.model_copy(
         update={"plan": plan.model_copy(update={"stages": (train, evaluation, rl)})}
     )
@@ -220,6 +222,16 @@ def test_sft_followup_requires_explicit_placeholder_and_final_selection(
     )
     assert result is not None
     _, instruction = result
+    dialogue = ready_plan_continuation(
+        snapshot.model_copy(update={"experiment_executions": (case.runs[0], run)}),
+        project,
+        review=True,
+    )
+    assert dialogue and dialogue[0].startswith("iteration-review:")
+    for notice in (instruction, dialogue[1]):
+        assert "top-level training_method" in notice
+        assert "rule_rl" in notice and "rubric_rl" in notice
+        assert "Stop for user confirmation" in notice
     assert "rubric-elicitation" not in instruction
     assert "get_project_reward" in instruction
     assert "confirmed deterministic implementation" in instruction
