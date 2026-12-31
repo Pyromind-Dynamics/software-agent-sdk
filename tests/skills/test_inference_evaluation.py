@@ -3158,9 +3158,7 @@ def studio_reward(completions, *, cases):
 
 @pytest.mark.parametrize("bug", ["none", "sort", "first", "block", "length", "flat"])
 def test_rule_reward_self_check_uses_paired_oracle(bug):
-    check = runpy.run_path(str(SKILL_ROOT / "scripts/check_rule_reward.py"))[
-        "check_rule_reward"
-    ]
+    from pyromind_common.platform.rule_reward import check_rule_reward as check
 
     class Rule:
         @staticmethod

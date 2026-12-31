@@ -35,6 +35,7 @@ HELPER_SOURCE_FILES = (
     "platform/credentials.py",
     "platform/llm_config.py",
     "platform/reward_worker.py",
+    "platform/rule_reward.py",
     "platform/inspection.py",
     "platform/progress.py",
     "platform/workflows.py",

@@ -19,9 +19,8 @@
 确定性规则奖励可直接用下列自检。单独构造有区分度的小批次，例如两个标签不同的样本配同一条只命中首条的回答。真实预测全零时照实保留。仅当回答和标签一起逆序时，期望分数才跟着逆序。仅改变一侧时，对新的每一对调用 `score_case(case, text)` 重算，不能假设错配全为零。
 
 ```python
-import runpy
-check = runpy.run_path(".agents/skills/inference-evaluation/scripts/check_rule_reward.py")["check_rule_reward"]
-check(reward, texts, cases)  # 已导入的候选模块、回答字符串列表、等长标签字典列表
+from pyromind_common.platform.rule_reward import check_rule_reward
+check_rule_reward(reward, texts, cases)  # 已导入的候选模块、回答字符串列表、等长标签字典列表
 ```
 
 此检查覆盖逐条、批次、双侧逆序、单侧错位、assistant 文本和单个 text 块。另验异常输入。仅适用于直接支持这三种回答形式的确定性回调，勿用于模型 Judge。
