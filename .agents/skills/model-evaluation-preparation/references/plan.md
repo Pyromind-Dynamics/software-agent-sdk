@@ -34,6 +34,8 @@ Dataset 的格式转换、字段映射、清洗或标注均使用 `clean_label`�
 3. 仅当用户明确要求独立测试时，另建 `model_eval`，引用选模任务的 `selected_model` 和单独留出的测试集。每个独测任务只绑定一个模型，输出一份 `evaluation`。需要和基模对照时，在同一 Eval 阶段为基模单列一个 `model_eval`，依赖选模报告，使用同一测试集、生成参数和评分器。两份回执齐全后按样本 ID 比较。测试分数不得参与选模。
 4. 冻结 Reward 评测的聚合指标为 `mean_overall_score` 和 `pass_rate`。当且仅当逐条 `passed` 定义为答对时，`pass_rate` 对应准确率。在计划中写明业务指标与平台字段的对应关系和选模方向。
 
+短程验证只需在对话中汇总已有结果和耗时时，每轮安排训练和托管选模即可。核对基线和各轮选模回执的样本、评分和生成配置后，在最终回复中对照，避免为转述同一组结果再建分析任务。用户要求独立报告、新分析或独立测试时，保留对应任务。
+
 以下为选模任务的 `inputs` 示例，对应 Train 输入 `{"name":"training_validation","resource_id":"val_set"}`。引用 `final_model` 用于关联训练任务，每个 step 仍使用自身 checkpoint 推理。
 
 ```json

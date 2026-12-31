@@ -234,6 +234,8 @@ def test_sft_followup_requires_explicit_placeholder_and_final_selection(
         assert "top-level training_method" in notice
         assert "training_method=rule_rl" in notice and "rubric_rl" in notice
         assert "GRPO is the optimizer" in notice
+        assert "needing only a chat summary" in notice
+        assert "required deliverables, new analyses and independent tests" in notice
         assert "Stop for user confirmation" in notice
     assert "rubric-elicitation" not in instruction
     assert "get_project_reward" in instruction
