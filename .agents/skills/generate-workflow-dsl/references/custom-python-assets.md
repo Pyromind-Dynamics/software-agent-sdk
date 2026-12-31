@@ -72,6 +72,10 @@ def business_reward(
             value = value[0]
         if isinstance(value, dict) and value.get("role") == "assistant":
             value = value.get("content")
+            if isinstance(value, list) and len(value) == 1:
+                block = value[0]
+                if isinstance(block, dict) and block.get("type") == "text":
+                    value = block.get("text")
         return value.strip() if isinstance(value, str) else None
 
     return [float(text(c) == label.strip()) for c, label in zip(completions, labels)]
@@ -86,6 +90,7 @@ cases = [
     (label, label, 1.0),
     ("", label, 0.0),
     ([{"role": "assistant", "content": label}], label, 1.0),
+    ([{"role": "assistant", "content": [{"type": "text", "text": label}]}], label, 1.0),
 ]
 completions, labels, expected = map(list, zip(*cases, strict=True))
 assert business_reward(completions, ground_truth=labels) == expected

@@ -76,7 +76,10 @@ def test_custom_text_reward_example_matches_trainer_inputs():
     reward = namespace["business_reward"]
     namespace["label"] = "0. open xyxy=[1,2,3,4]"
     exec(compile(_example(path, "Reward", 1), path, "exec"), namespace)
-    assert namespace["expected"] == [1.0, 0.0, 1.0]
+    assert namespace["expected"] == [1.0, 0.0, 1.0, 1.0]
+    block = {"type": "text", "text": "a"}
+    for content in ([block, block], [{**block, "type": "image"}]):
+        assert reward([{"role": "assistant", "content": content}], gt=["a"]) == [0.0]
     batch = [[{"role": "assistant", "content": " A "}], "B", []]
     labels = ["A", "A", ""]
     assert reward(batch, labels) == [1.0, 0.0, 0.0]
