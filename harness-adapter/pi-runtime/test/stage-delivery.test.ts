@@ -50,6 +50,12 @@ test("stage child reads evidence and submits with its own tool set", async t => 
 
 for (const scenario of [
   { name: "submits HTML together with its report", presentation: { html: "<html>Project view</html>", sdk_version: "rsi-html-v1", metrics: [] } },
+  { name: "expands inline Train edits before validation", stage: "train",
+    presentation: { html: { base: "reference", edits: [{ find: "trusted", replace: "revised" }] } },
+    expected: { html: "revised reference" } },
+  { name: "keeps the report when an inline edit cannot match", stage: "train",
+    presentation: { html: { base: "reference", edits: [{ find: "absent", replace: "revised" }] } },
+    expected: { html: "" } },
   { name: "finishes its report when the HTML draft is invalid", presentation: { html: 17 } },
   { name: "finishes its report when no HTML draft is submitted", presentation: undefined },
 ]) {
@@ -75,12 +81,12 @@ for (const scenario of [
       calls.push(name);
       if (name === "read_evidence") return { text: "verified evidence" };
       assert.deepEqual(args.report, { schema_version: 1 });
-      assert.deepEqual(args.presentation, scenario.presentation);
+      assert.deepEqual(args.presentation, scenario.expected ?? scenario.presentation);
       return { accepted: true, presentation_error: scenario.presentation?.html === 17 ? "invalid_html" : null };
     };
 
-    assert.deepEqual(await deliverStage({ model: config.model, role: "dataset_analysis", evidence: {
-      presentation: { context: { stage_type: "dataset" }, catalog: {}, references: { html: "trusted reference" } },
+    assert.deepEqual(await deliverStage({ model: config.model, role: scenario.stage ? "train_analysis" : "dataset_analysis", evidence: {
+      presentation: { context: { stage_type: scenario.stage ?? "dataset" }, catalog: {}, references: { html: "trusted reference" } },
     } }, peer), { accepted: true, outcome: "completed" });
     assert.deepEqual(calls, ["read_evidence", "submit_report"]);
     assert.equal(requests.length, 2);
