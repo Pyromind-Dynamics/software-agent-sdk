@@ -292,6 +292,7 @@ from pyromind_runtime.application.project_observations import (
 from pyromind_runtime.application.report_agent import (
     prepare_report_outputs,
     training_report_counters,
+    training_review_notice,
 )
 from pyromind_runtime.application.reusable_workflows import (
     ReusableWorkflows,
@@ -11773,6 +11774,13 @@ class ConversationRuntime:
                                 checkpoint_progress_with_timings(events, rows), bound
                             )
                             + checkpoint_quality_notice(rows, bound)
+                            + await asyncio.to_thread(
+                                training_review_notice,
+                                snapshot,
+                                bound,
+                                project.cluster,
+                                store.verify_task_correlation,
+                            )
                             + instruction
                         )
                     except Exception as exc:

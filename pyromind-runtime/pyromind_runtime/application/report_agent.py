@@ -300,6 +300,35 @@ def training_report_counters(
     }
 
 
+def training_review_notice(
+    snapshot: ConversationSnapshot,
+    bound: set[str],
+    cluster: str,
+    verify: Callable[[TaskCorrelation], bool],
+) -> str:
+    """Attach recent trainer observations to Main without another tool round."""
+    observations = []
+    for run in reversed(snapshot.experiment_executions or ()):
+        if run.run_id not in bound:
+            continue
+        if counters := training_report_counters(run, snapshot, cluster, verify):
+            observations.append(counters)
+        if len(observations) == 2:
+            break
+    if not observations:
+        return ""
+    return (
+        "Verified training callback observations by Studio task ID. Use these "
+        "for step counts and recorded metrics even if the delivery report has "
+        "empty metrics. Counts refer to logged values, not generated samples. "
+        "Do not infer runtime from step_time or invent per-step values. For a "
+        "timing or workflow review, report missing values as unavailable. "
+        "Do not redelegate to fetch these measurements or guess version paths.\n"
+        + json.dumps(observations[::-1], allow_nan=False, separators=(",", ":"))
+        + "\n"
+    )
+
+
 async def prepare_report_outputs(
     agent: ProjectReportAgent,
     handle: SessionHandle,

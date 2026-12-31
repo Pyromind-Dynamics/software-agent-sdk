@@ -303,7 +303,10 @@ async def test_missing_predictions_feedback_can_be_corrected_with_existing_evide
 async def test_training_report_uses_only_bound_terminal_numeric_evidence(
     report_delivery_setup,
 ):
-    from pyromind_runtime.application.report_agent import training_report_counters
+    from pyromind_runtime.application.report_agent import (
+        training_report_counters,
+        training_review_notice,
+    )
     from pyromind_runtime.domain.snapshot import ExternalTaskState, TimelineOperation
     from pyromind_runtime.domain.task_correlation import (
         ProjectTaskReference,
@@ -374,8 +377,15 @@ async def test_training_report_uses_only_bound_terminal_numeric_evidence(
         trainer_state=dict(global_step=2, max_steps=2, epoch=0.125),
         training_log_summary=dict(reward=dict(count=2, zero=2, mean=0, max=0)),
     )
-    from unittest.mock import Mock
-
+    review = snap.model_copy(update=dict(experiment_executions=(run,)))
+    notice = training_review_notice(
+        review, {run.run_id}, "c", store.verify_task_correlation
+    )
+    assert json.loads(notice.splitlines()[-1]) == [facts()]
+    assert not training_review_notice(
+        review, {"other"}, "c", store.verify_task_correlation
+    )
+    assert not training_review_notice(review, {run.run_id}, "c", lambda _: False)
     pending = snap.model_copy(update=dict(timeline=()))
     ledger = Mock()
     ledger.trainer_observation.return_value = ck
