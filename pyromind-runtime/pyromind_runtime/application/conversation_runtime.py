@@ -3424,6 +3424,17 @@ class ConversationRuntime:
             "next_action": action,
             "blocking_tasks": [run.task_id for run in blockers],
         }
+        if action == "propose_plan" and current is not None:
+            reserved = sorted(
+                {
+                    task.id
+                    for revision in current.plan_history
+                    for task in revision.plan.tasks
+                }
+                | {task.id for task in project.plan.tasks}
+            )
+            status["reserved_task_ids"] = [*reserved[:64]]
+            status["reserved_task_ids_truncated"] = len(reserved) > 64
         if action == "wait_for_queue":
             status["queued_kinds"] = [
                 item.get("kind") for item in snapshot.experiment_queue or ()

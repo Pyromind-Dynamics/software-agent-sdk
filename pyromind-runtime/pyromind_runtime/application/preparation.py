@@ -823,8 +823,13 @@ class Preparations:
         if managed_eval:
             plan = with_checkpoint_selection(plan, frozen_reward=frozen_reward)
         used = {t.id for revision in current.plan_history for t in revision.plan.tasks}
-        if used.intersection(task.id for task in plan.tasks):
-            raise ValueError("use new task IDs for a new iteration")
+        if conflicts := sorted(used.intersection(task.id for task in plan.tasks)):
+            raise ValueError(
+                "use new task IDs for a new iteration. Already used: "
+                + ", ".join(conflicts[:16])
+                + ". Rename conflicting tasks including Eval and update their "
+                "task_id references and entry_task_id. Keep resource bindings."
+            )
         task = next(
             (task for task in plan.tasks if task.id == request.entry_task_id),
             None,

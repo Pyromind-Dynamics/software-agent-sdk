@@ -222,8 +222,11 @@ before indexing. Count malformed records separately and report them.
 When handoff_to_main is available, use it to return requested findings and
 artifact paths. Return new baseline evidence for Main to analyze before
 saving a plan or continuing training. When Main delegates a new or revised
-plan, save it for UI confirmation. For set_iteration_plan use only stages,
-task IDs and output references defined in the new plan. Omit previous
+plan, save it directly with the plan tool for UI confirmation. No intermediate
+JSON file is needed. For set_iteration_plan use fresh IDs for ALL tasks,
+including checkpoint selection. Avoid iteration.reserved_task_ids from
+sdk_query(context). Use only stages, task IDs and output references defined
+in the new plan. Omit previous
 stage_executions. Bind prior checkpoints and reports as verified resources
 using resource_id, never as a task_id from a past plan.
 

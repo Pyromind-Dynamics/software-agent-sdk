@@ -13,6 +13,7 @@ from pyromind_agent_server.profiles import (
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.plan_execution import plan_executions
 from pyromind_runtime.application.preparation import Preparations, plan_issues
+from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.commands import CreateProjectCommand
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
@@ -24,7 +25,11 @@ from pyromind_runtime.domain.preparation import (
     SetIterationPlan,
 )
 from pyromind_runtime.domain.session_policy import SessionPolicy
-from pyromind_runtime.domain.snapshot import TaskRunProgress, TimelineOperation
+from pyromind_runtime.domain.snapshot import (
+    ConversationSnapshot,
+    TaskRunProgress,
+    TimelineOperation,
+)
 from pyromind_runtime.infrastructure.sql_preparation import SQLPreparationStore
 from pyromind_runtime.ports.harness import SessionSpec
 
@@ -63,6 +68,12 @@ def test_next_plan_preserves_project_and_previous_plan(
     assert second.project_id == original.project_id
     assert second.plan_sequence == original.plan_sequence + 1
     assert [t.id for t in second.plan.tasks] == ["second"]
+    snapshot = ConversationSnapshot(
+        conversation_id=owner.conversation_id, capabilities=HarnessCapabilities()
+    )
+    status = ConversationRuntime._iteration_status(snapshot, second, store.get(owner))
+    assert status["reserved_task_ids"] == sorted([original.plan.tasks[0].id, "second"])
+    assert status["reserved_task_ids_truncated"] is False
     assert updated.plan_history[0].plan == original.plan
     assert updated.plan_history[0].plan_sequence == original.plan_sequence
     assert updated.plan_history[0].entry_task == first.entry_task
@@ -71,7 +82,7 @@ def test_next_plan_preserves_project_and_previous_plan(
         service.set_iteration_plan(
             owner, next_request(ready_request), policy, first.revision
         )
-    with pytest.raises(ValueError, match="new task IDs"):
+    with pytest.raises(ValueError, match="new task IDs.*Already used: second"):
         service.set_iteration_plan(
             owner, next_request(ready_request), policy, updated.revision
         )
