@@ -1,4 +1,6 @@
-import { readdir, realpath, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { quote } from "shell-quote";
+import { open, readdir, realpath, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import {
   delimiter,
@@ -17,7 +19,7 @@ import {
   createLocalBashOperations,
   type BashOperations,
 } from "@earendil-works/pi-coding-agent";
-import { inside, WorkspaceAccessPolicy } from "./workspace-policy.js";
+import { inside, privatePiDirectory, WorkspaceAccessPolicy } from "./workspace-policy.js";
 import { ToolCoordinator } from "./tool-coordinator.js";
 
 interface SandboxController {
@@ -135,6 +137,27 @@ export function createWorkspaceSandboxedBashOperations(
   return createWorkspaceSandbox(policy, dependencies).operations;
 }
 
+// sandbox-runtime embeds its full macOS policy in argv, repeating the
+// command's log tag on each rule. Keep the exact policy but pass it via
+// sandbox-exec -f when the wrapper approaches the Darwin exec limit.
+export function macProfileFileCommand(wrapped: string, command: string, file: string) {
+  const marker = " sandbox-exec -p ";
+  const start = wrapped.indexOf(marker);
+  const suffix = " -c " + quote([command]);
+  if (!wrapped.startsWith("env ") || start < 0 || !wrapped.endsWith(suffix)) return;
+  const shell = wrapped.lastIndexOf(" ", wrapped.length - suffix.length - 1);
+  const argument = wrapped.slice(start + marker.length, shell);
+  // Decode only the single argument produced by shell-quote. Never parse
+  // or evaluate the command; reject unrecognized encodings and layouts.
+  const body = argument.slice(1, -1);
+  const profile = argument[0] === '"' ? body.replace(/\\(["\\$`!])/g, "$1") : body;
+  if (!profile.startsWith("(version 1)\n") || quote([profile]) !== argument) return;
+  return {
+    profile,
+    wrapped: wrapped.slice(0, start) + " sandbox-exec -f " + quote([file]) + wrapped.slice(shell),
+  };
+}
+
 function createWorkspaceSandbox(
   policy: WorkspaceAccessPolicy,
   dependencies: WorkspaceSandboxDependencies,
@@ -183,6 +206,9 @@ function createWorkspaceSandbox(
   }
 
   async function prepare(environment?: NodeJS.ProcessEnv): Promise<SandboxRuntimeConfig> {
+    // Create the directory before enumerating deny rules. Neither agent
+    // may read or modify the other command's policy, even concurrently.
+    if (process.platform === "darwin") await privatePiDirectory(policy.workspaceRoot, "sandbox-profiles");
     const config = await configuration(environment);
     if (!initialization) {
       initialization = (async () => {
@@ -213,14 +239,15 @@ function createWorkspaceSandbox(
       const config = await prepare(options.env);
       const scopedCommand = config.network.allowedDomains.length > 0
         ? "export NO_PROXY= no_proxy=; " + command : command;
+      const capped = commandWithResourceCaps(scopedCommand, dependencies.resourceLimits);
       const wrapped = await wrapWithPrivateTemp(
         controller,
-        commandWithResourceCaps(scopedCommand, dependencies.resourceLimits),
+        capped,
         config,
         policy.terminalTempRoot,
         options.signal,
       );
-      return await localOperations.exec(wrapped, policy.workspaceRoot, {
+      const run = (script: string) => localOperations.exec(script, policy.workspaceRoot, {
         ...options,
         env: {
           ...options.env,
@@ -229,6 +256,21 @@ function createWorkspaceSandbox(
           TEMP: policy.terminalTempRoot,
         },
       });
+      if (process.platform !== "darwin" || Buffer.byteLength(wrapped) < 512 * 1024) return await run(wrapped);
+      const file = resolve(policy.workspaceRoot, "pi", "sandbox-profiles", randomUUID() + ".sb");
+      const external = macProfileFileCommand(wrapped, capped, file);
+      if (!external) return await run(wrapped);
+      const handle = await open(file, "wx", 0o600);
+      try {
+        try {
+          await handle.writeFile(external.profile);
+        } finally {
+          await handle.close();
+        }
+        return await run(external.wrapped);
+      } finally {
+        await unlink(file);
+      }
     } catch (error) {
       if (
         error instanceof Error

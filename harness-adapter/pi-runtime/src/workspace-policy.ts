@@ -14,7 +14,7 @@ export interface WorkspacePolicyInput {
 // Relay sessions share public_data, never the other side's tool outputs.
 export async function privatePiDirectory(
   workspace: string,
-  name: "terminal-output" | "main-terminal-output" | "relay-staging" | "genome-verification",
+  name: "terminal-output" | "main-terminal-output" | "relay-staging" | "genome-verification" | "sandbox-profiles",
   create = true,
 ) {
   const parent = resolve(await realpath(workspace), "pi");

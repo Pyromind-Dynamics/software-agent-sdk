@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { quote } from "shell-quote";
+import { chmod, readdir, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -12,6 +13,7 @@ import type { BashOperations } from "@earendil-works/pi-coding-agent";
 import {
   configuredRuntimeReadRoots,
   createWorkspaceSandboxedBashOperations,
+  macProfileFileCommand,
   piRuntimeReadRoots,
   sandboxNprocLimit,
   sandboxVmemKb,
@@ -653,4 +655,56 @@ test("OS policy protects verification against file tools, chmod, deletion and re
       assert.equal(await readFile(verifier, "utf8"), "assert False");
     }
   } finally { await SandboxManager.reset(); }
+});
+
+test("macOS file profiles preserve shell quoting and reject unknown wrapper formats", () => {
+  const command = "echo '$HOME' && echo \"a!b\"; echo sandbox-exec -p fake";
+  const file = "/private/tmp/a b/policy.sb";
+  const prefix = ["env", "TMPDIR=/private/tmp", "sandbox-exec"];
+  const tail = ["/bin/bash", "-c", command];
+  for (const text of ["abc", "a'b! $HOME \\foo"]) {
+    const profile = '(version 1)\n(deny file-read* (literal "' + text + '"))';
+    const original = quote([...prefix, "-p", profile, ...tail]);
+    const replacement = macProfileFileCommand(original, command, file);
+    assert.equal(replacement?.profile, profile);
+    assert.equal(replacement?.wrapped, quote([...prefix, "-f", file, ...tail]));
+    assert.equal(macProfileFileCommand(original, "other", file), undefined);
+    assert.equal(macProfileFileCommand(original.replace("-p ", "-x "), command, file), undefined);
+  }
+});
+
+test("macOS large policies stay private and are removed after execution failure", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  const tree = await workspaceTree();
+  t.after(() => rm(dirname(tree.home), {recursive: true, force: true}));
+  const directory = join(tree.policy.workspaceRoot, "pi", "sandbox-profiles");
+  const profile = "(version 1)\n;" + "a".repeat(600_000);
+  let inspected = false;
+  const operations = createWorkspaceSandboxedBashOperations(tree.policy, {
+    userHome: tree.home, runtimeReadRoots: [],
+    controller: {
+      checkDependencies: () => true, isSandboxingEnabled: () => true,
+      initialize: async () => {}, updateConfig: () => {},
+      wrapWithSandbox: async (command, _shell, config) => {
+        assert(config?.filesystem?.denyRead?.includes(directory));
+        assert(config?.filesystem?.denyWrite?.includes(directory));
+        return quote(["env", "sandbox-exec", "-p", profile, "/bin/bash", "-c", command]);
+      },
+    },
+    localOperations: {
+      exec: async command => {
+        const files = await readdir(directory);
+        assert.equal(files.length, 1);
+        const path = join(directory, files[0]!);
+        assert.equal(await readFile(path, "utf8"), profile);
+        assert.equal(command, quote(["env", "sandbox-exec", "-f", path, "/bin/bash", "-c", "pwd"]));
+        inspected = true;
+        throw new Error("simulated failure");
+      },
+    },
+  });
+  await assert.rejects(operations.exec("pwd", tree.policy.workspaceRoot, { onData() {} }), /simulated failure/);
+  assert(inspected);
+  assert.deepEqual(await readdir(directory), []);
 });
