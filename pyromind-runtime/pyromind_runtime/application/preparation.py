@@ -148,6 +148,37 @@ def _requires_training_data(method: object, *, revising: bool) -> bool:
     return method == "sft" or (method == "rubric_rl" and revising)
 
 
+_NEXT_METHOD_REQUIRED = (
+    "Set top-level training_method for the next Train after SFT. Use rule_rl "
+    "for a confirmed deterministic rule, rubric_rl for an approved Reward, "
+    "or sft only for another SFT round."
+)
+
+
+def _after_sft(current: PreparationState, plan: ExperimentContext) -> bool:
+    # Replacing a pending draft must consult its activated parent too.
+    parent = (
+        current.plan_history[-1]
+        if current.phase == "ready" and current.plan_history
+        else current
+    )
+    return bool(
+        parent.training_method == "sft"
+        and parent.plan
+        and any(
+            stage.id == "rl_after_sft"
+            and stage.kind == "train"
+            and stage.placeholder
+            and not stage.enabled
+            for stage in parent.plan.stages
+        )
+        and any(
+            stage.kind == "train" and stage.enabled and not stage.placeholder
+            for stage in plan.stages
+        )
+    )
+
+
 def plan_issues(
     arguments: JsonObject,
     policy: PreparationPolicy,
@@ -190,7 +221,13 @@ def plan_issues(
         method = request.training_method or current.training_method
         baseline_run_id = request.baseline_run_id
 
-    if not method and _requires_training_method(policy, plan, baseline_run_id):
+    if (
+        model is SetIterationPlan
+        and not arguments.get("training_method")
+        and _after_sft(current, plan)
+    ):
+        issue("training_method", "missing", _NEXT_METHOD_REQUIRED)
+    elif not method and _requires_training_method(policy, plan, baseline_run_id):
         issue("training_method", "missing", _METHOD_REQUIRED)
 
     if (
@@ -645,6 +682,8 @@ class Preparations:
             raise ValueError("an iteration requires an activated Project")
         if current.revision != expected_revision:
             raise PlanConflictError("Project plan changed; refresh before continuing")
+        if not request.training_method and _after_sft(current, request.plan):
+            raise ValueError(_NEXT_METHOD_REQUIRED)
         if request.new_init:
             if (
                 not verified_init

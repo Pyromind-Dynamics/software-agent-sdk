@@ -5483,7 +5483,10 @@ class PiAdapter:
                 ),
                 "set_iteration_plan": (
                     "Save the next plan in the same Project for user confirmation "
-                    "after current work settles. Supply new task IDs and concrete "
+                    "after current work settles. For Train explicitly set top-level "
+                    "training_method alongside plan and entry_task_id. After SFT "
+                    "use rule_rl for a confirmed deterministic rule or rubric_rl "
+                    "for an approved Reward. Supply new task IDs and concrete "
                     "inputs. Prior plans, task receipts and artifacts are preserved. "
                     "For revised scope or data within this round, set "
                     "revise_current_round=true and replace all remaining work. "

@@ -3842,6 +3842,7 @@ class ConversationRuntime:
             "revision": updated.revision,
             "plan_sequence": updated.revision,
             "project_id": project.project_id,
+            "training_method": updated.training_method,
             "dependency_comparison": iteration_dependencies(project.plan, updated.plan)
             if updated.plan and not request.new_init and not request.baseline_score
             else {},

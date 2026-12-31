@@ -12,7 +12,7 @@ from pyromind_agent_server.profiles import (
 )
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.plan_execution import plan_executions
-from pyromind_runtime.application.preparation import Preparations
+from pyromind_runtime.application.preparation import Preparations, plan_issues
 from pyromind_runtime.domain.commands import CreateProjectCommand
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
@@ -1088,3 +1088,59 @@ async def test_unsubmitted_training_revision_rechecks_before_switching(
         ).status == "completed"
         assert store.project(owner).plan.tasks[0].id == "second"
         assert len(product.load_snapshot().experiment_queue or ()) == 1
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_next_train_cannot_silently_inherit_sft(
+    preparation_setup, ready_request, pending, monkeypatch
+):
+    store, owner, policy = preparation_setup
+    service = Preparations(store)
+    first = service.set_plan(owner, ready_request, policy, 0)
+    store.activate(owner, first.revision, "first-start")
+    current = store.get(owner)
+    train = ready_request.plan.stages[0].model_copy(update={"kind": "train"})
+    placeholder = train.model_copy(
+        update={
+            "id": "rl_after_sft",
+            "enabled": False,
+            "placeholder": True,
+        }
+    )
+    parent = ready_request.plan.model_copy(update={"stages": (train, placeholder)})
+    current = current.model_copy(update={"plan": parent, "training_method": "sft"})
+    if pending:
+        current = current.model_copy(
+            update={
+                "phase": "ready",
+                "plan": ready_request.plan,
+                "plan_history": current.archive_active_plan(),
+            }
+        )
+    monkeypatch.setattr(store, "get", lambda _: current)
+    request = next_request(ready_request)
+    body = request.model_dump(mode="json")
+    body["plan"]["stages"][0]["kind"] = "train"
+    body["plan"]["tasks"][0]["kind"] = "train_run"
+    body.pop("training_method", None)
+
+    def missing():
+        return any(
+            issue["field"] == "training_method" and "rule_rl" in issue["correction"]
+            for issue in plan_issues(body, policy, current, SetIterationPlan)
+        )
+
+    assert missing()
+    with pytest.raises(ValueError, match="top-level training_method"):
+        service.set_iteration_plan(
+            owner, SetIterationPlan.model_validate(body), policy, current.revision
+        )
+    for method in ("rule_rl", "rubric_rl", "sft"):
+        body["training_method"] = method
+        assert not missing()
+    assert not any(
+        issue["field"] == "training_method"
+        for issue in plan_issues(
+            request.model_dump(mode="json"), policy, current, SetIterationPlan
+        )
+    )
