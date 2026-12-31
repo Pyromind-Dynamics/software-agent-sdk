@@ -319,6 +319,8 @@ test("preflight yields the first rejection to the durable repair loop, including
     calls++;
     if (calls <= 3) {
       assert.match(body, /parity_sources/);
+      assert.match(body, /Higher is better by default .*f1, precision, recall/);
+      assert.match(body, /lower-is-better metrics with a minus sign/);
       assert.match(body, /is_template=False/);
       assert.match(body, /annotation metadata unless the approved rubric/);
       assert.match(body, /validate unique ID joins, ordered media when shared/);

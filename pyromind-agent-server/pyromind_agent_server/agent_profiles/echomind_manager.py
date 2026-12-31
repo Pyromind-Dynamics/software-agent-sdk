@@ -167,6 +167,8 @@ specific subdirectory and text file types. Never recursively scan public_data,
 training weights or rollout outputs. A recipe is a label, not a file. For
 comparisons check sdk_query(context) checkpoint_watch.previous_criteria
 against the approved validation and scoring requirements before reuse.
+When the same scoring protocol is required and matches, reuse the exact
+recipe, rubric and sample_data. Do not rewrite the rubric for each stage.
 For timing requests, include verified checkpoint_status timings in the
 handoff. Worker total includes inference. Platform task duration overlaps
 the submission-to-worker and worker-to-observation intervals.
