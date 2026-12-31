@@ -4965,6 +4965,11 @@ class PiAdapter:
                             or {
                                 "phase": "waiting_submission",
                                 "reason": "evaluation_attempt_in_progress",
+                                "next_action": (
+                                    "Wait for Runtime. No confirmed Studio ID yet. "
+                                    "Use sdk_query checkpoint_status for receipts. "
+                                    "Do not scan shared storage or resubmit."
+                                ),
                             }
                         ),
                         "attempt_id": attempt_id,
@@ -7516,7 +7521,7 @@ class PiAdapter:
 
     async def _recorded_checkpoints(
         self, session: _PiSession, actor: RequestContext, *, overview: bool
-    ) -> tuple[int, list[dict]]:
+    ) -> tuple[int, list[dict], list[dict]]:
         ledger = self._checkpoint_store
         if (
             not ledger
@@ -7535,8 +7540,26 @@ class PiAdapter:
         else:
             rows = await asyncio.to_thread(self._inspection_attempts, ledger, *scope)
             count = sum(row["kind"] == "checkpoint" for row in rows)
+        # Independent tests are not selection candidates. Expose only their
+        # submission state to explicit readers, never predictions or metrics.
+        tests = [
+            {
+                **{
+                    key: row.get(key)
+                    for key in ("id", "node", "step", "attempt", "status")
+                },
+                **{
+                    key: receipt[key]
+                    for key in ("phase", "job_id", "run_id", "task_id", "task_status")
+                    if key in receipt
+                },
+            }
+            for row in rows
+            if not overview and row["kind"] == "test"
+            for receipt in [row.get("receipt") or {}]
+        ]
         # Do not export configs, raw logs or untrusted free-form failure text.
-        return count, [
+        checkpoints = [
             {
                 **focused_reads.failure_summary(row),
                 **({} if overview else focused_reads.score_summary(row)),
@@ -7569,6 +7592,7 @@ class PiAdapter:
             if row["kind"] == "checkpoint"
             for receipt in [row.get("receipt") or {}]
         ]
+        return count, checkpoints, tests
 
     @staticmethod
     def _read_cohort(session: _PiSession) -> str:
@@ -7951,7 +7975,7 @@ class PiAdapter:
                         raise PermissionError("Unbound cluster")
                     phase = "ledger"
                     try:
-                        count, checkpoints = await self._recorded_checkpoints(
+                        count, checkpoints, tests = await self._recorded_checkpoints(
                             session, actor, overview=operation == "context"
                         )
                     except PermissionError:
@@ -7960,7 +7984,7 @@ class PiAdapter:
                         if operation != "context":
                             raise
                         # A supplementary read must not hide valid task bindings.
-                        count, checkpoints = 0, []
+                        count, checkpoints, tests = 0, [], []
                         payload["checkpoint_source"] = "unavailable"
                         payload["checkpoint_next_action"] = (
                             "Retry checkpoint_status after backoff. Do not resubmit."
@@ -7969,6 +7993,8 @@ class PiAdapter:
                         raise PermissionError("Checkpoint inspection disabled")
                     if operation == "checkpoint_status":
                         payload = {"source": "recorded", "attempts": checkpoints}
+                        if tests:
+                            payload["test_attempts"] = tests
                     elif checkpoints:
                         payload["recorded_checkpoints"] = checkpoints
                         payload["checkpoint_source"] = "recorded"

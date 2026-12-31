@@ -3146,6 +3146,32 @@ async def test_checkpoint_status_reads_receipts_without_running_inspection(
             "receipt": {"error": "sensitive"},
         },
     ]
+    ledger.attempts.return_value.extend(
+        [
+            {
+                "kind": "test",
+                "id": "holdout",
+                "node": "test_v2",
+                "step": 50,
+                "attempt": 1,
+                "status": "running",
+                "config": {"token": "sensitive"},
+                "receipt": {
+                    "phase": "submitted",
+                    "run_id": 30,
+                    "task_id": "80",
+                    "aggregate_metrics": {"mean_score": 1},
+                    "error": "sensitive",
+                },
+            },
+            {"kind": "test", "id": "reserved", "status": "waiting", "receipt": {}},
+            {
+                "kind": "baseline",
+                "status": "running",
+                "receipt": {"task_id": "sensitive"},
+            },
+        ]
+    )
     monkeypatch.setattr(adapter, "_checkpoint_store", ledger)
     monkeypatch.setattr(
         host, "sdk_environment", AsyncMock(side_effect=AssertionError())
@@ -3158,6 +3184,18 @@ async def test_checkpoint_status_reads_receipts_without_running_inspection(
     receipt = json.loads(result["content"][0]["text"])
     assert receipt["source"] == "recorded"
     assert receipt["attempts"][0]["step"] == 50
+    holdout, reserved = receipt["test_attempts"]
+    assert holdout == {
+        "id": "holdout",
+        "node": "test_v2",
+        "step": 50,
+        "attempt": 1,
+        "status": "running",
+        "phase": "submitted",
+        "run_id": 30,
+        "task_id": "80",
+    }
+    assert reserved["status"] == "waiting" and "task_id" not in reserved
     assert [r.get("failure_kind") for r in receipt["attempts"]] == [
         None,
         "required_file_missing",
