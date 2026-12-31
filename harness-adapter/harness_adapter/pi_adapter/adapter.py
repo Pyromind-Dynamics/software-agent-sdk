@@ -1512,6 +1512,7 @@ class PiAdapter:
                         "model_idle",
                         "provider",
                         "invalid_response",
+                        "output_limit",
                         "unknown",
                     )
                     or not isinstance(first_response, bool)
@@ -1521,7 +1522,11 @@ class PiAdapter:
                     raise ValueError("Invalid stage analysis failure")
                 provider_status = failure.get("provider_status")
                 retry_after = failure.get("retry_after_ms")
-                timeout_source = reason if reason != "invalid_response" else None
+                timeout_source = (
+                    reason
+                    if reason not in ("invalid_response", "output_limit")
+                    else None
+                )
                 raise StageAnalysisModelError(
                     reason,
                     first_response_received=first_response,

@@ -664,7 +664,9 @@ def test_checkpoint_summary_fences_replaced_and_expired_workers(tmp_path, monkey
     assert second.summary(watch) == {"summary": "recovered"}
 
 
-@pytest.mark.parametrize("reason", ["provider", "model_deadline"])
+@pytest.mark.parametrize(
+    "reason", ["provider", "model_deadline", "invalid_response", "output_limit"]
+)
 async def test_stage_analysis_reuses_evidence_and_retries_only_the_failed_operation(
     tmp_path, monkeypatch, reason
 ):
@@ -744,7 +746,7 @@ async def test_stage_analysis_reuses_evidence_and_retries_only_the_failed_operat
         )
         (completed,) = store.load_snapshot().stage_analyses
         prepare.assert_called_once()
-        if reason == "provider":
+        if reason in {"provider", "invalid_response"}:
             assert completed.status == "ready"
             assert model.call_count == save.call_count == 2
             assert all(call.args[2] is evidence for call in model.call_args_list)

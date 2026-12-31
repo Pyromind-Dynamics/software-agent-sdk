@@ -196,6 +196,7 @@ async def test_report_tools_only_read_and_deliver_current_retry_evidence(superse
         assert evidence["output_directories"] == [winner]
         assert evidence["platform_task_ids"] == ["2"]
         assert evidence["platform_task_statuses"] == {"2": "succeeded"}
+        assert evidence["workflow_elapsed_ms"] == {"2": 71}
         assert (await tool("list_evidence", {"path": "/runs"}))["names"] == [
             "first-retry"
         ]
@@ -258,6 +259,7 @@ async def test_report_tools_only_read_and_deliver_current_retry_evidence(superse
         (old, winner),
         lambda _: None,
         platform_task_statuses={"1": "failed", "2": "succeeded"},
+        workflow_elapsed_ms={"1": 80, "2": 71, "other": 30},
         failed_output_dirs=("/runs/first",),
         is_current=lambda: current,
     )

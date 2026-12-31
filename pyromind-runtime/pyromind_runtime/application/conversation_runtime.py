@@ -10490,6 +10490,17 @@ class ConversationRuntime:
                                             platform_task.task_id: platform_task.status
                                             for platform_task in external_tasks
                                         },
+                                        workflow_elapsed_ms={
+                                            t.task_id: ms
+                                            for t in external_tasks
+                                            if t.kind == "workflow_run"
+                                            and t.status == "succeeded"
+                                            and context.x_cluster
+                                            and t.x_cluster == context.x_cluster
+                                            and t.task_id == run.platform_task_id
+                                            and (ms := t.submission_to_observation_ms())
+                                            is not None
+                                        },
                                         failed_output_dirs=failed_output_dirs,
                                         approved_constraints=approved_constraints,
                                         presentation=presentation,
@@ -11224,7 +11235,11 @@ class ConversationRuntime:
                             )
                         except StageAnalysisModelError as exc:
                             delay = max(1.0, (exc.retry_after_ms or 0) / 1000)
-                            if not exc.retryable or loop.time() + delay + 45 > deadline:
+                            # This is a read-only summary, before any registration.
+                            # Allow one complete regeneration for a malformed response.
+                            if (
+                                not exc.retryable and exc.reason != "invalid_response"
+                            ) or loop.time() + delay + 45 > deadline:
                                 raise
                             if work:
                                 work.attempt_index = 2
@@ -11257,10 +11272,11 @@ class ConversationRuntime:
                 exc.reason if isinstance(exc, StageAnalysisModelError) else step
             )
             logger.warning(
-                "Stage analysis failed: job=%s step=%s error=%s",
+                "Stage analysis failed: job=%s step=%s error=%s type=%s",
                 job.job_id,
                 step,
                 error_code,
+                type(exc).__name__,
             )
             self._record_stage_analysis(
                 store, job.model_copy(update={"status": "failed", "failure_step": step})

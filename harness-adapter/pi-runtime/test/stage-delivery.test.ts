@@ -709,3 +709,26 @@ test("checkpoint comparison accepts a single JSON fence and validates its payloa
       error instanceof StageAnalysisStreamError && error.failure.reason === "invalid_response");
   }
 });
+
+test("training analysis accepts one complete JSON block and rejects partial or malformed evidence", async t => {
+  const result = { summary: "Done", findings: ["Verified"] };
+  let reply = "";
+  let end = "stop";
+  const { config } = await fixture(t, (_body, response) => {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    frame(response, { role: "assistant", content: reply });
+    frame(response, {}, end);
+    response.end("data: [DONE]\n\n");
+  });
+  const call = () => analyzeStage({ model: config.model, role: "train_analysis", evidence: {} });
+  const json = JSON.stringify(result);
+  const fence = "```json\n" + json + "\n```";
+  for (reply of [json, fence]) assert.deepEqual(await call(), result);
+  for (reply of ["prefix " + fence, json.slice(1), fence + fence, json.replace("Done", " "),
+    json.replace("Verified", "x".repeat(301)), json.replace('["Verified"]', '[{}]')]) {
+    await assert.rejects(call(), (e: unknown) => e instanceof StageAnalysisStreamError && e.failure.reason === "invalid_response");
+  }
+  reply = json;
+  end = "length";
+  await assert.rejects(call(), (e: unknown) => e instanceof StageAnalysisStreamError && e.failure.reason === "output_limit");
+});

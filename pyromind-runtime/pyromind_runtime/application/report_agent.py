@@ -169,6 +169,7 @@ async def prepare_report_outputs(
     on_tool: Callable[[str | None], None],
     *,
     platform_task_statuses: dict[str, str] | None = None,
+    workflow_elapsed_ms: dict[str, int] | None = None,
     failed_output_dirs: tuple[str, ...] = (),
     approved_constraints: tuple[str, ...] = (),
     is_current: Callable[[], bool] | None = None,
@@ -562,6 +563,12 @@ async def prepare_report_outputs(
             task_id: status
             for task_id, status in (platform_task_statuses or {}).items()
             if task_id in ids
+        },
+        "workflow_elapsed_ms": {
+            task_id: ms
+            for task_id, ms in (workflow_elapsed_ms or {}).items()
+            if task_id in ids
+            and (platform_task_statuses or {}).get(task_id) == "succeeded"
         },
         "output_directories": sorted(map(str, roots)),
         "evidence_paths": sorted(paths),

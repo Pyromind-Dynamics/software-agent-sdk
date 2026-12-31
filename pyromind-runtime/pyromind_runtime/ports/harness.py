@@ -404,7 +404,12 @@ class StageAnalysisModelError(RuntimeError):
     def __init__(
         self,
         reason: Literal[
-            "model_deadline", "model_idle", "provider", "invalid_response", "unknown"
+            "model_deadline",
+            "model_idle",
+            "provider",
+            "invalid_response",
+            "output_limit",
+            "unknown",
         ],
         *,
         first_response_received: bool,
