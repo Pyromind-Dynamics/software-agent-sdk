@@ -867,10 +867,15 @@ def prepare_image_splits(
     return result
 
 
-def prepare_vision_grpo(source: Path, sft: Path, image_count: int) -> dict:
+def prepare_vision_grpo(
+    source: Path, sft: Path, image_count: int, *, media_root: Path | None = None
+) -> dict:
     """Apply the approved uniform instruction without changing the GRPO split."""
     if image_count < 1 or not source.is_file() or not sft.is_file():
         raise ValueError("Expected two manifests and a positive image count")
+    root = media_root.resolve(strict=True) if media_root is not None else None
+    if root is not None and not root.is_dir():
+        raise ValueError("Expected a directory for --media-root")
     before = _stamp(source), _stamp(sft)
     system = None
     with sft.open("rb") as stream:
@@ -923,6 +928,8 @@ def prepare_vision_grpo(source: Path, sft: Path, image_count: int) -> dict:
                         f"GRPO line {i}: expected unique id, {image_count} image "
                         "paths, text prompt and gt"
                     )
+                if root is not None:
+                    _images(row, "images", root, i)
                 if row.get("system_prompt", system) != system:
                     raise ValueError(f"GRPO line {i}: conflicting system_prompt")
                 copied += "system_prompt" not in row
@@ -950,7 +957,12 @@ def prepare_vision_grpo(source: Path, sft: Path, image_count: int) -> dict:
         "sha256": out_hash.hexdigest(),
         "system_prompts_copied": copied,
         "images_per_row": image_count,
-        "scope": "Manifest only. Media and split checks remain separate.",
+        "media_paths_checked": root is not None,
+        "scope": (
+            "Manifest and media paths only. Content and split checks remain separate."
+            if root is not None
+            else "Manifest only. Media and split checks remain separate."
+        ),
     }
 
 
@@ -970,7 +982,8 @@ def main() -> None:
         type=Path,
         metavar="SFT",
         help="Copy one uniform SFT system_prompt to a fresh vision GRPO manifest "
-        "with id/images/prompt/gt. Requires --expect-images K. Never filters rows.",
+        "with id/images/prompt/gt. Requires --expect-images K. Never filters rows. "
+        "Optional --media-root checks that every image file is under ROOT.",
     )
     parser.add_argument("--expect-images", type=int)
     parser.add_argument("--media-field")
@@ -1023,14 +1036,20 @@ def main() -> None:
             or any(
                 value is not None and value is not False
                 for key, value in vars(args).items()
-                if key not in {"source", "grpo_system_from", "expect_images"}
+                if key
+                not in {"source", "grpo_system_from", "expect_images", "media_root"}
             )
         ):
-            parser.error("Use GRPO --grpo-system-from SFT --expect-images K alone")
+            parser.error(
+                "Use GRPO --grpo-system-from SFT --expect-images K [--media-root ROOT]"
+            )
         print(
             json.dumps(
                 prepare_vision_grpo(
-                    args.source, args.grpo_system_from, args.expect_images
+                    args.source,
+                    args.grpo_system_from,
+                    args.expect_images,
+                    media_root=args.media_root,
                 )
             )
         )

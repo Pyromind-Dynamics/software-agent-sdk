@@ -921,3 +921,39 @@ def test_dataset_cli_refuses_shared_root_before_export(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         dataset_scan.main()
     assert "Remove cd /workspace" in capsys.readouterr().err
+
+
+def test_grpo_optional_media_root_checks_every_file(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "data"
+    root.mkdir()
+    (root / "a").touch()
+    (root / "b").touch()
+    sft = root / "sft.jsonl"
+    sft.write_text(json.dumps({"system_prompt": "check"}))
+    source = root / "grpo.jsonl"
+    row = {"id": 1, "images": ["a", str(root / "b")], "prompt": "q", "gt": "x"}
+    source.write_text(json.dumps(row))
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "scan",
+            str(source),
+            "--grpo-system-from",
+            str(sft),
+            "--expect-images",
+            "2",
+            "--media-root",
+            str(root),
+        ],
+    )
+    dataset_scan.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["media_paths_checked"] is True
+    exported = Path(result["manifest"])
+    assert json.loads(exported.read_text())["images"] == row["images"]
+    (root / "b").unlink()
+    (root / "b").symlink_to(exported)
+    with pytest.raises(ValueError, match="inside the media root"):
+        dataset_scan.main()
+    assert list(exported.parent.iterdir()) == [exported]
