@@ -569,6 +569,27 @@ def test_estimate_preserves_nested_failures_and_shares_deadline(
         assert "private-key" not in message
 
 
+def test_cold_processor_timeout_preserves_the_stage_and_stops(tmp_path, monkeypatch):
+    monkeypatch.setattr(token_budget, "_processor_pythons", lambda: ["one", "two"])
+    slow = token_budget.subprocess.TimeoutExpired(
+        "one", 10, stderr=b"[processor step] AutoProcessor.from_pretrained (line 1)\n"
+    )
+    run = Mock(side_effect=slow)
+    monkeypatch.setattr(token_budget, "monotonic", Mock(side_effect=[0, 1, 11]))
+    monkeypatch.setattr(token_budget.subprocess, "run", run)
+    reason = token_budget._measure_inputs(
+        {
+            "model": str(tmp_path),
+            "mount": str(tmp_path),
+            "stage": "Init",
+            "processor_timeout": 10,
+        }
+    )
+    assert "timed out during AutoProcessor.from_pretrained" in reason
+    assert "interpreter selection" not in reason
+    run.assert_called_once()
+
+
 def test_missing_model_before_processor_check(tmp_path, monkeypatch, caplog):
     run = Mock()
     monkeypatch.setattr(token_budget.subprocess, "run", run)

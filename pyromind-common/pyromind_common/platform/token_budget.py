@@ -189,7 +189,11 @@ def _measure_inputs(request: dict[str, Any]) -> tuple[list, str] | str:
             continue
         except subprocess.TimeoutExpired as exc:
             step = _last_step(exc.stderr)
-            failures.append(f"{python}: processor timed out during {step}")
+            reason = f"{python}: processor timed out during {step}"
+            # Preserve the last real step if there is no time for a fallback.
+            if monotonic() >= deadline:
+                return unmeasured(reason)
+            failures.append(reason)
             continue
         if result.returncode:
             message = result.stderr.strip().rpartition("\n")[2]

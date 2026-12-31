@@ -458,7 +458,9 @@ _MAX_WORKFLOW_DSL_BYTES = 2 * 1024 * 1024
 # Blocking SDK calls can synchronously wait for browser or asset callbacks
 # that themselves use asyncio.to_thread. Never occupy that same executor.
 _EVAL_SDK_IO = ThreadPoolExecutor(thread_name_prefix="eval-sdk")
-_WATCH_PROBE_TIMEOUT = 20
+# Cold multimodal processor startup on a mounted checkpoint can exceed 17s.
+# Keep a single overall deadline including workspace setup and result transfer.
+_WATCH_PROBE_TIMEOUT = 30
 
 
 async def _claim_eval_attempt(
@@ -4019,7 +4021,11 @@ class PiAdapter:
                     python,
                     "-I",
                     "-c",
-                    "import json, sys\n"
+                    "import json, os, sys\n"
+                    # A single offline probe should not fan out over the host's
+                    # CPU count. Scope this to the probe, never the training job.
+                    "os.environ.update(OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', "
+                    "OPENBLAS_NUM_THREADS='1', TOKENIZERS_PARALLELISM='false')\n"
                     "from pyromind_common.platform import token_budget as tb\n"
                     "report = tb.plan_token_budget(**json.loads(sys.argv[1]))\n"
                     "print(json.dumps(report))",
