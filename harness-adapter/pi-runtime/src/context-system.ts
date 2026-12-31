@@ -95,9 +95,15 @@ const optional: Record<string, string> = {
   set_iteration_plan: "iteration plan 下一轮实验计划",
 };
 
+const mainOptional: Record<string, string> = {
+  write: "create save file 新建 写入 保存文件",
+  edit: "modify replace file 修改 编辑 替换文件",
+};
+
 // This is a view over the current capability ceiling. A search cannot register
 // tools, perform RPCs, or expose a definition from a different task or phase.
 export class ExecutionCatalog {
+  private readonly keywords: Record<string, string>;
   private eligible = new Set<string>();
   private available = new Set<string>();
   private loaded = new Set<string>();
@@ -105,12 +111,13 @@ export class ExecutionCatalog {
   constructor(
     private readonly metrics: ContextMetrics,
     private readonly preload = process.env.PYROMIND_PI_PRELOAD_TOOLS !== "0",
-  ) {}
+    private readonly main = false,
+  ) { this.keywords = main ? mainOptional : optional; }
 
   reset(available: string[]) {
     const eligible = this.preload ? [...available].sort() : available;
     this.eligible = new Set(eligible);
-    this.available = new Set(eligible.filter(name => Object.hasOwn(optional, name) &&
+    this.available = new Set(eligible.filter(name => Object.hasOwn(this.keywords, name) &&
       !(this.preload && ["get_available_gpu", "get_project_reward", "sdk_describe"].includes(name))));
     this.loaded.clear();
     return eligible.filter(name => name === "tool_search" ? this.available.size > 0 : !this.available.has(name));
@@ -127,7 +134,7 @@ export class ExecutionCatalog {
       const parameters = schemas.get(name);
       const fields = isRecord(parameters) && isRecord(parameters.properties) ? parameters.properties : {};
       const operations = isRecord(fields.operation) && Array.isArray(fields.operation.enum) ? fields.operation.enum : [];
-      return [name, optional[name], ...Object.keys(fields), ...operations].some(value =>
+      return [name, this.keywords[name], ...Object.keys(fields), ...operations].some(value =>
         typeof value === "string" && terms.some(term => value.toLowerCase().includes(term)));
     });
   }
@@ -143,7 +150,7 @@ export class ExecutionCatalog {
         const q = query.trim().toLowerCase();
         const terms = q.split(/[\s,，、/]+/).filter(Boolean);
         const found = names.includes(q) ? [q] : names.filter(name =>
-          terms.some(t => (name + " " + optional[name]).toLowerCase().includes(t)));
+          terms.some(t => (name + " " + this.keywords[name]).toLowerCase().includes(t)));
         const active = q === "*" || names.includes(q) ? [] : this.activeMatches(pi, terms);
         const matches = q === "*" ? [] : [...new Set([...found.slice(0, 4), ...active.slice(0, 4)])];
         const add = matches.filter(name => this.available.has(name) && !this.loaded.has(name));
@@ -162,7 +169,7 @@ export class ExecutionCatalog {
   }
 
   hint() {
-    if (this.preload && this.available.size) {
+    if (this.preload && this.available.size && !this.main) {
       return "For optional tools not already enabled, call tool_search by name or keyword. Use * to list candidates.";
     }
     return this.available.size

@@ -423,3 +423,16 @@ test("manager retrieval uses resource mirrors and the sandbox, never the host wo
   }, undefined, undefined, context), /REMOTE_STORAGE_REACHED/);
   assert.equal(ensures, 1);
 });
+
+test("Main receives no Platform schemas even with focused reads enabled", () => {
+  const names = ["sdk_query", "studio_task_status", "eval_inspect", "artifact_read", "plan_validate"];
+  for (const tool_catalog of ["shadow", "legacy", "focused"]) {
+    const main = createMainSessionParams({
+      workspace_root: "/workspace", session_relay: { system_prompt: "Review", tool_allowlist: ["read"] },
+      tools: names.map(name => ({ name })), tool_allowlist: names, tool_catalog,
+    });
+    assert.deepEqual(main.tool_allowlist, ["read"]);
+    assert.deepEqual(main.tools, []);
+    assert.equal(main.relay_preflight, tool_catalog === "focused");
+  }
+});

@@ -236,6 +236,10 @@ export function createMainSessionParams(params: JsonObject): JsonObject {
     skill_allowlist: parseAllowlist(relay.skill_allowlist) ?? [],
     tools: [],
     workspace_only: true,
+    tool_catalog: params.tool_catalog ?? "legacy",
+    // Main can request preflight through the relay, never execute the validator.
+    relay_preflight: params.tool_catalog === "focused" &&
+      parseAllowlist(params.tool_allowlist)?.includes("plan_validate") === true,
     ...(typeof compaction === "string" && { compaction_instructions: compaction }),
   };
 }
@@ -314,11 +318,11 @@ export async function createPiSession(
   const budget = Math.max(1, Math.min(contextBudget, model.contextWindow - DEFAULT_COMPACTION_SETTINGS.reserveTokens));
   const metrics = new ContextMetrics(budget);
   if (echomind) recorder.contextReport = () => metrics.snapshot();
-  // Only the execution session can discover optional business tools.
+  // Each role searches only its own grant. Main never receives business schemas.
   const granted = config.toolAllowlist;
-  const search = !workspaceOnly && policy.progressive && granted && !granted.includes("tool_search") &&
-    (granted.includes("set_preparation_plan") || granted.includes("get_project_assets"))
-    ? new ExecutionCatalog(metrics) : undefined;
+  const search = policy.progressive && granted && !granted.includes("tool_search") &&
+    (workspaceOnly || granted.includes("set_preparation_plan") || granted.includes("get_project_assets"))
+    ? new ExecutionCatalog(metrics, undefined, workspaceOnly) : undefined;
   const visible = search && granted ? [...granted, "tool_search"] : granted;
   // Keep isolated inputs and background summaries out of the main generation trace.
   const isolatedStream = modelRuntime.streamSimple.bind(modelRuntime);
@@ -692,7 +696,7 @@ export async function createPiSession(
       { name: "no-spin", factory: createNoSpinExtension(sessionOptions.onRepetitionDetected) },
       capabilityCeiling(visible, echomind, recorder,
         params.tool_catalog === "focused" || params.tool_catalog === "shadow" ? params.tool_catalog : "legacy",
-        relayTool?.name, search),
+        relayTool?.name, search, workspaceOnly && params.relay_preflight === true),
       (pi) => {
         if (params.chat_turn_history !== true) return;
         pi.on("context", async (event) => {

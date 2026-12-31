@@ -17,7 +17,7 @@ function call(response: ServerResponse, name: string, args: object, publicText?:
 }
 
 async function pair(t: TestContext, next: (step: number, response: ServerResponse) => void,
-  businessTools: Record<string, (args: JsonObject) => string> = {}) {
+  businessTools: Record<string, (args: JsonObject) => string> = {}, focused = false) {
   t.mock.method(process, "exit", () => undefined);
   const turns: string[] = [];
   let reviews = 0;
@@ -34,7 +34,9 @@ async function pair(t: TestContext, next: (step: number, response: ServerRespons
   const projectRuns = new Set<string>();
   const artifacts = new Map<string, string>();
   t.mock.method(f.peer, "request", async (method: string, params: JsonObject) => {
+    if (focused && method === "preparation.version") return 7;
     if (method === "tool.execute") {
+      if (params.tool_name === "plan_validate") assert.equal(params.preparation_revision, 7);
       const result = businessTools[String(params.tool_name)](params.arguments as JsonObject);
       return { is_error: false, content: [{ type: "text", text: result }] };
     }
@@ -49,13 +51,15 @@ async function pair(t: TestContext, next: (step: number, response: ServerRespons
   async function start(development: boolean, defer = false) {
     runtime = new PiAgentRuntime(f.peer);
     await runtime.handle("start", {
-      ...f.config, system_prompt: "PLATFORM_PRIVATE",
+      ...f.config, system_prompt: "PLATFORM_PRIVATE", tool_catalog: focused ? "focused" : "legacy",
       tools: Object.keys(businessTools).map(name => ({ name, description: name, input_schema: { type: "object" } })),
       tool_allowlist: ["read", "terminal", "ask_user", ...Object.keys(businessTools)],
       user_input: { enabled: true, tool: { input_schema: {
         type: "object", properties: { questions: { type: "array", items: { type: "object" } } },
       } } },
-      session_relay: { system_prompt: "MAIN_PRIVATE", tool_allowlist: ["read", "ask_user"], skill_allowlist: [] },
+      session_relay: { system_prompt: "MAIN_PRIVATE",
+        tool_allowlist: focused ? ["read", "ask_user", "write", "edit", "terminal"] : ["read", "ask_user"],
+        skill_allowlist: [] },
       preparation_dialogue: !development, project_dialogue: development, queue_user_messages: development,
       await_external_tasks: true, turn_settlement_enabled: development,
       defer_automatic_turns: defer,
@@ -642,4 +646,57 @@ test("an existing Studio registration takes precedence over an interrupted trans
   assert.match(f.turns[2], /Finished existing job/);
   assert.match(f.turns[3], /Existing baseline verified/);
   assert.deepEqual(f.jobs, []);
+});
+
+
+test("Main searches workspace tools only and temporary definitions expire on handoff", async t => {
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "tool_search", { query: "training_analysis" });
+    if (step === 2) return call(response, "tool_search", { query: "编辑" });
+    if (step === 3) return call(response, "handoff_to_platform", { objective: "Review metrics" });
+    if (step === 4) return call(response, "tool_search", { query: "training_analysis" });
+    if (step === 5) return call(response, "handoff_to_main", { summary: "Reviewed" });
+    text(response, "[[echomind:reply]]Reviewed.");
+  }, {
+    get_project_assets: () => assert.fail(), run_checkpoint_eval: () => assert.fail(),
+    eval_inspect: () => assert.fail(), training_analysis: () => assert.fail(),
+  }, true);
+  await f.restart();
+  await f.prompt("review", "Review the evaluation receipt");
+  await f.settled(1);
+  const schemas = f.turns.map(body => JSON.parse(body).tools.map(
+    (tool: { function: { name: string } }) => tool.function.name));
+  assert.deepEqual(schemas.map(names => names.includes("training_analysis")),
+    [false, false, false, false, true, false]);
+  assert.deepEqual(schemas.map(names => names.includes("edit")),
+    [false, false, true, false, false, false]);
+  for (const index of [0, 1, 2, 5]) {
+    assert.ok(schemas[index].includes("tool_search"));
+    assert.ok(!schemas[index].includes("run_checkpoint_eval") && !schemas[index].includes("eval_inspect"));
+  }
+});
+
+for (const queued of [false, true]) test("Main delegates read-only preflight to Platform, queued=" + queued, async t => {
+  let checked = false;
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "handoff_to_platform", { objective: "Validate only" });
+    if (step === 2) return call(response, "plan_validate", { plan: {} });
+    text(response, "[[echomind:reply]]Checked.");
+  }, {
+    set_iteration_plan: () => assert.fail(), plan_validate: () => { checked = true; return "valid_static"; },
+    product_versions: () => assert.fail(), artifact_read: () => assert.fail(),
+    sdk_query: () => assert.fail(), studio_task_status: () => assert.fail(),
+  }, true);
+  await f.restart();
+  if (queued) await f.notify("requirement:preview", { kind: "requirement", origin: "user", visible_text: "只校验计划" },
+    "Queued requirement");
+  else await f.prompt("check", "只预检计划");
+  await f.settled(1);
+  assert.equal(checked, true);
+  assert.deepEqual(f.sessions.main.getActiveToolNames().sort(), ["handoff_to_platform", "read"]);
+  assert.deepEqual(f.sessions.session.getActiveToolNames().sort(), ["artifact_read", "plan_validate", "read", "sdk_query"]);
+  await f.notify("report-handoff:v21", { kind: "report_handoff", status: "succeeded", origin: "scheduler" },
+    "Publish report");
+  await f.settled(2);
+  assert.deepEqual(f.sessions.session.getActiveToolNames().sort(), ["artifact_read", "read"]);
 });

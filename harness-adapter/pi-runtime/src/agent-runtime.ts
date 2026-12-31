@@ -68,6 +68,7 @@ export class PiAgentRuntime {
   private hasDelegatedRoles = false;
   private queueUserMessages = false;
   private localToolSearch = false;
+  private mainToolSearch = false;
   private turnSettlementEnabled = false;
   private userIntervention?: { existingTasks?: Set<string> };
   private normalizer: PiEventNormalizer | undefined;
@@ -363,6 +364,7 @@ export class PiAgentRuntime {
           onSubagentWake: undefined,
         });
         this.main = main.session;
+        this.mainToolSearch = main.localToolSearch;
         this.mainRecorder = main.recorder;
         observe(main.session, main.recorder);
         this.installInterruptionBoundary(session);
@@ -832,7 +834,7 @@ export class PiAgentRuntime {
     // A session-local catalog lookup can be repeated under the restored grant.
     const missing = [...calls].filter(([id]) => !results.has(id));
     if (missing.some(([, call]) => !readonlyTools.has(call.name) &&
-        !(this.localToolSearch && call.owner === platform && call.name === "tool_search"))) return "submission_unknown";
+        !(call.name === "tool_search" && (call.owner === platform ? this.localToolSearch : this.mainToolSearch)))) return "submission_unknown";
     const marker = entries[0].entry;
     const notification = marker?.type === "custom" && isObject(marker.data) && typeof marker.data.notification === "string"
       ? marker.data.notification : undefined;

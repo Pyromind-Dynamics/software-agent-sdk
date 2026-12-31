@@ -86,6 +86,7 @@ export function capabilityCeiling(
   catalog: "legacy" | "shadow" | "focused" = "legacy",
   relayTool?: string,
   search?: ExecutionCatalog,
+  relayPreflight = false,
 ) {
   return (pi: ExtensionAPI) => {
     if (!allowed) return;
@@ -93,8 +94,9 @@ export function capabilityCeiling(
     search?.install(pi);
     let active = ceiling;
     let scope: keyof typeof scopes | undefined;
-    const canPreview = (echomind || catalog === "focused") && ceiling.has("plan_validate") &&
-      (ceiling.has("set_preparation_plan") || ceiling.has("set_iteration_plan"));
+    const delegatePreview = relayPreflight && relayTool === "handoff_to_platform" && ceiling.has(relayTool);
+    const canPreview = delegatePreview || ((echomind || catalog === "focused") && ceiling.has("plan_validate") &&
+      (ceiling.has("set_preparation_plan") || ceiling.has("set_iteration_plan")));
     let initialUser = false;
     let steered = false;
     const activate = (next?: keyof typeof scopes, trigger?: unknown, within?: Set<string>) => {
@@ -102,7 +104,10 @@ export function capabilityCeiling(
       active = scope ? new Set(scopes[scope].filter(name => ceiling.has(name))) : new Set(ceiling);
       // A read-only delivery or restricted repair cannot transfer control
       // into an unrestricted turn. Normal execution can return its findings.
-      if (relayTool && ceiling.has(relayTool) && !frozenScope(scope)) active.add(relayTool);
+      // Only Main may forward a preview. SessionRelay binds the same restriction
+      // to the receiving Platform turn, where delegation stays disabled.
+      if (relayTool && ceiling.has(relayTool) &&
+          (!frozenScope(scope) || (scope === "plan_preflight" && delegatePreview))) active.add(relayTool);
       if (echomind || catalog === "focused") {
         if (scope !== "plan_preflight") active.delete("plan_validate");
         if (frozenScope(scope) && active.has("product_versions") && ceiling.has("artifact_read")) {
@@ -136,7 +141,10 @@ export function capabilityCeiling(
       const details = external ? event.message.details : undefined;
       initialUser = event?.messageType === "user";
       steered = false;
+      const queued = isRecord(details) && details.origin === "user" && !notificationScope(details)
+        ? details.visible_text ?? (event.messageType === "custom" ? event.message.content : undefined) : undefined;
       const preview = canPreview && (
+        (typeof queued === "string" && isPlanPreflight(queued)) ||
         (event.messageType === "user" && isPlanPreflight(event.prompt ?? "")) ||
         (event.messageType === "custom" && ["pyromind.handoff", "pyromind.recovery"].includes(event.message.customType) &&
           isRecord(event.message.details) && event.message.details.plan_preflight === true)
