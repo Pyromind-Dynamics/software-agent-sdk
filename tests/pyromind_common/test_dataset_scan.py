@@ -182,6 +182,17 @@ def test_image_split_audit_reads_once_and_separates_role_reuse(tmp_path, monkeyp
     )
     assert summary["overlapping_inputs"] == 2
     assert summary["first_validation_lines"] == [3, 4]
+    for name, paths in (("train", (a, b)), ("validation", (b, a))):
+        assert summary["first_pair"][name] == {
+            "line": 1,
+            "ordered_media": [
+                {
+                    "path": str(path),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+                for path in paths
+            ],
+        }
     assert summary["shared_media_by_position"] == {1: 4, 2: 1}
     c.write_bytes(b"corrupt")
     with pytest.raises(OSError):

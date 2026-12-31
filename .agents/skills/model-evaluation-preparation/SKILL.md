@@ -23,6 +23,7 @@ description: 仅用于用户明确要求制定实验计划、执行 Dataset 标�
    `python -m pyromind_common.platform.dataset_scan TRAIN --validation VAL --media-root ROOT --media-field images --prompt-field prompt --select-images 2 --copy-train-system --stage-box-init MODEL --gpu-product GPU --reference-field answer`
    这是 sdk_local 暂存命令，不会提交。沿用完整审计，核对全部图片同一正方形边长，生成原图像素对照布局，系统列保持映射并用同一指令暂存预测，GT 仅作报告对照。成功后核对 manifests、audit、init.context_source，直接用 init.workflow_path 和 init.name 执行第 5 步。无需再查 SDK 源码、量图、写布局或另跑预算。输入冲突先查明原因。自定义配置、其他布局或不满足条件时仍按下文分步准备。
    对含有明确辅助图记录的任务，如目标是输入两张有序图像进行对比且独立模板行不参与训练和评测，在上条命令附加 `--select-images 2`。此时工具将两侧 id 唯一的目标行写入本会话全新目录并回读验证，无需手写过滤或重复扫图。若训练有且仅有一个非空 system_prompt，验证侧缺此列且任务要求相同指令，同时显式附加 `--copy-train-system`。存在冲突时不能覆盖。
+   双图顺序核对时直接读取 audit.first_pair 中两侧的行号、真实有序路径和 SHA-256。图片角色依据对应行的任务指令和原始字段判断。不要从样本 ID 猜测原始文件夹或重算已有哈希。
    核对返回的 manifests、排除数量、audit 的重复计数和完整摘要。选择了图像数量后按返回的原路径继续，训练用 train、Init 用 validation，禁止覆盖或再次改写。返回的 mapping 可直接传给 stage_prediction_init。Init 输入可用返回的绝对路径或当前会话的 public_data/ 相对文件路径，无需复制到数据目录。避免临时文件名或占位路径。只做只读审计时省略两个派生选项，两侧确有系统列才再加一次 `--prompt-field system_prompt`。不同媒体字段走以下只读函数。
    `from pyromind_common.platform.dataset_scan import audit_image_splits`
    `print(audit_image_splits(train, validation, media_root=root, media_field="images", prompt_fields=("prompt",)))`

@@ -529,6 +529,16 @@ def audit_image_splits(
             "duplicates": len(keys) - len(set(keys)),
             "media_count_histogram": dict(Counter(len(images) for _, images in keys)),
         }
+        for line, (_, paths) in enumerate(group, 1):
+            if len(paths) == 2:
+                result.setdefault("first_pair", {})[name] = {
+                    "line": line,
+                    "ordered_media": [
+                        {"path": str(path), "sha256": files[path].hex()}
+                        for path in paths
+                    ],
+                }
+                break
         if name == "train":
             training = set(keys)
             media = {item for _, images in keys for item in images}
