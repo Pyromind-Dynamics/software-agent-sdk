@@ -50,6 +50,17 @@ _PREFETCH_LIMIT_BYTES = 32 * 1024
 _MAX_PREFETCH_FILES = 3
 _MAX_PREFETCH_DIRECTORIES = 2
 _MAX_CACHED_PAGES = 8
+_TRAIN_FILES = {
+    "trainer_state.json": {
+        "epoch",
+        "global_step",
+        "max_steps",
+        "save_steps",
+        "train_batch_size",
+    },
+    "config.json": {"architectures", "model_type", "torch_dtype", "dtype"},
+    "adapter_config.json": {"peft_type", "r", "lora_alpha"},
+}
 _DATASET_MANIFEST = re.compile(
     r"(?:^|[_.-])(?:audit|manifest|metadata|stats|statistics|metrics|summary|report"
     r"|verification|integrity)(?:[_.-]|$)",
@@ -549,11 +560,33 @@ async def prepare_report_outputs(
         evidence["presentation"] = presentation
     prefetch_metrics: JsonObject = {"storage_request_count": 0, "bytes_read": 0}
     coverage: set[bool] = set()
-    if dataset:
+    # Only the verified model directory itself is authorized, never a sibling
+    # checkpoint inferred from its name. A trainer state may be explicitly bound.
+    model = bound_outputs.get("final_model")
+    train = (
+        role == "train_analysis"
+        and model is not None
+        and model == run.execution_outputs.get("final_model")
+        and any(o.name == "final_model" and o.kind == "model" for o in task.outputs)
+        and run.state == "succeeded"
+        and bool(run.report_evidence_key)
+        and is_current is not None
+    )
+    if dataset or train:
         miss_reason = "range_read_unsupported"
         prefetch_metrics["prefetch_candidate_count"] = 0
-        candidates = {path for path in paths if _dataset_manifest_priority(path) < 3}
-        trusted_roots = roots - {PurePosixPath("/")}
+        if train and model:
+            candidates = {
+                path
+                for path in paths
+                if PurePosixPath(path).name == "trainer_state.json"
+            }
+            trusted_roots = {PurePosixPath(model)}
+        else:
+            candidates = {
+                path for path in paths if _dataset_manifest_priority(path) < 3
+            }
+            trusted_roots = roots - {PurePosixPath("/")}
 
         def bound_to_successful_output(path: str) -> bool:
             return any(
@@ -562,7 +595,7 @@ async def prepare_report_outputs(
 
         if isinstance(storage, EvidenceRangeReader):
             directory_error = False
-            if not any(
+            if train or not any(
                 _dataset_manifest_priority(path) == 0
                 and bound_to_successful_output(path)
                 for path in candidates
@@ -592,9 +625,14 @@ async def prepare_report_outputs(
                         }:
                             continue
                         path = str(root / entry)
-                        if _dataset_manifest_priority(
-                            path
-                        ) < 3 and not is_superseded_output(path, failed_output_dirs):
+                        eligible = (
+                            entry in _TRAIN_FILES
+                            if train
+                            else _dataset_manifest_priority(path) < 3
+                        )
+                        if eligible and not is_superseded_output(
+                            path, failed_output_dirs
+                        ):
                             candidates.add(path)
             miss_reason = "directory_unavailable" if directory_error else "no_candidate"
         prefetch_metrics["prefetch_candidate_count"] = len(candidates)
@@ -658,9 +696,12 @@ async def prepare_report_outputs(
             if not isinstance(body, dict):
                 miss_reason = "not_bounded_json_object"
                 continue
-            fields = {
-                key: body[key] for key in sorted(_DATASET_EVIDENCE_FIELDS & body.keys())
-            }
+            allowed = (
+                _TRAIN_FILES[PurePosixPath(path).name]
+                if train
+                else _DATASET_EVIDENCE_FIELDS
+            )
+            fields = {key: body[key] for key in sorted(allowed & body.keys())}
             if not fields:
                 miss_reason = "no_supported_fields"
                 continue
@@ -678,7 +719,7 @@ async def prepare_report_outputs(
             inspected_paths.add(path)
             pages[(path, 0)] = chunk
             pages_to_verify.add((path, 0))
-            if bound_to_successful_output(path):
+            if dataset and bound_to_successful_output(path):
                 verdict = _missing_training_classes(fields, task)
                 if verdict is not None:
                     coverage.add(verdict)

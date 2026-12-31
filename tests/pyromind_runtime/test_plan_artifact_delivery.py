@@ -2795,3 +2795,100 @@ def test_html_evaluation_reads_metrics_from_its_bound_evidence_only(tmp_path):
             report_version_id=artifact.id,
             load_dataset_source=unavailable,
         )
+
+
+@pytest.mark.parametrize("verified", [True, False])
+async def test_train_prefetch_scopes_model_metadata_to_current_output(verified):
+    from pyromind_runtime.application.report_agent import prepare_report_outputs
+
+    model = "/workspace/run/final_model"
+    config = f"{model}/config.json"
+    raw = b'{"model_type":"qwen3vl","token":"private"}'
+    storage = Mock(
+        read_evidence_range=Mock(side_effect=[raw, b'{"model_type":"different"}'])
+    )
+    storage.list.return_value = {
+        "config.json",
+        "../trainer_state.json",
+        "weights.bin",
+        "final_model",
+        "args.json",
+    }
+    task = ExperimentTask.model_validate(
+        {
+            "id": "train",
+            "stage_id": "train",
+            "name": "Train",
+            "outputs": [
+                {"name": "final_model", "kind": "model"},
+                {"name": "report", "kind": "report"},
+            ],
+        }
+    )
+    run = ExperimentExecutionView(
+        project_id="p",
+        plan_sequence=1,
+        stage_id="train",
+        stage_snapshot={"kind": "train"},
+        run_id="run",
+        task_id=task.id,
+        task_name=task.name,
+        role_id="main",
+        state="succeeded",
+        report_state="registering",
+        report_evidence_key="current",
+        execution_outputs={"final_model": model} if verified else {},
+    )
+
+    class Checked(Exception):
+        pass
+
+    async def prepare(handle, role, evidence, context, tool):
+        if verified:
+            assert evidence["prefetched_evidence"] == [
+                {"path": config, "fields": {"model_type": "qwen3vl"}}
+            ]
+            storage.list.assert_called_once_with("/run/final_model")
+            storage.read_evidence_range.assert_called_once_with(
+                "/run/final_model/config.json", 0, 16384
+            )
+            assert (
+                await tool(
+                    "read_evidence", {"path": "/workspace/run/checkpoint-2/config.json"}
+                )
+            )["code"] == "evidence_path_out_of_scope"
+            changed = await tool(
+                "submit_report",
+                {
+                    "report": {
+                        "schema_version": 1,
+                        "summary": "Verified output model",
+                        "metrics": [],
+                    }
+                },
+            )
+            assert changed["error"] == "evidence_changed"
+        else:
+            assert "prefetched_evidence" not in evidence
+            storage.list.assert_not_called()
+            storage.read_evidence_range.assert_not_called()
+        raise Checked
+
+    with pytest.raises(Checked):
+        await prepare_report_outputs(
+            Mock(spec=ProjectReportAgent, prepare_project_report=prepare),
+            SessionHandle(
+                session_id="session",
+                adapter_session_ref="session",
+                capabilities=HarnessCapabilities(),
+            ),
+            RequestContext(user_id="42"),
+            storage,
+            task,
+            run,
+            {"verified_outputs": {"final_model": model}},
+            (),
+            lambda _: None,
+            is_current=lambda: True,
+        )
+    storage.write.assert_not_called()
