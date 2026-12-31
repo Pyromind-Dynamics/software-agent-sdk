@@ -755,6 +755,8 @@ async def test_tool_entry_points_share_runtime_semantics(version_runtime, tmp_pa
         context=context,
         loop=asyncio.get_running_loop(),
     )[0]
+    assert "set_iteration_plan" in tool.description
+    assert "revise_current_round=true" in tool.description
     result = await asyncio.to_thread(tool, ProductVersionsAction.model_validate(args))
     assert not result.is_error
     project = runtime.versions.store.bound_project("c")

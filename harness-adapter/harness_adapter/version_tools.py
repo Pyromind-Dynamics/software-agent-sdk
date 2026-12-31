@@ -28,6 +28,9 @@ type VersionCall = Callable[
 ]
 
 VERSION_DESCRIPTION = """Manage this conversation's artifact versions.
+For Project plan revisions use set_iteration_plan when available, not save
+or new_iteration here. For same-round changes set revise_current_round=true.
+Do not supply a top-level kind or save a plan as an artifact.
 Actions: list (no arguments); read (artifact_id of a frozen text file); save (kind,
 logical_key, source with storage_ref OR text and filename, optional parents and
 summary (JSON object); for Project task outputs include plan_task_id and
