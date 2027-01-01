@@ -154,6 +154,9 @@ def test_echomind_manager_planning_and_development_capabilities_are_explicit():
     assert ECHOMIND_MANAGER_PROFILE.usage_id == "echomind-manager"
     for prompt in (ECHOMIND_SESSION_RELAY.system_prompt, ECHOMIND_PREPARATION_PROMPT):
         assert "read and terminal call a short activity_title" in prompt
+    execution = ECHOMIND_SESSION_RELAY.execution_instructions
+    assert execution and "sdk_query(context).iteration.next_action" in execution
+    assert "wait_for_queue" in execution
     guidance = ECHOMIND_SESSION_RELAY.preparation_instructions
     assert guidance and "disabled rl_after_sft" in guidance
     assert "separate UI confirmation" in guidance

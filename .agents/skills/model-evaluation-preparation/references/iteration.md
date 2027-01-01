@@ -1,5 +1,7 @@
 ## 复评后的下一轮
 
+起草下一轮前核对 `sdk_query(context).iteration.next_action`。若为 `wait_for_queue`，回传已核实的输入并结束当前轮，让排队的报告先交付。此时不要轮询或调用 `set_iteration_plan`，交付后再核对能否保存。
+
 续接 `rl_after_sft` 时，用登记的 `selected_step`、`selected_model` 和评测 Run 确认起点，沿用原训练划分和固定验证集。独立测试集保持隔离。
 已确认的完整确定性奖励可用 `rule_rl`。使用冻结包时，`get_project_reward` 返回当前生效版本。新建或修订包见[逐例复核](reward-review.md)和[版本切换](reward-freeze.md)。
 

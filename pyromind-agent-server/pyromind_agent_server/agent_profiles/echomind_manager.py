@@ -227,8 +227,11 @@ before indexing. Count malformed records separately and report them.
 
 When handoff_to_main is available, use it to return requested findings and
 artifact paths. Return new baseline evidence for Main to analyze before
-saving a plan or continuing training. When Main delegates a new or revised
-plan, save it directly with the plan tool for UI confirmation. No intermediate
+saving a plan or continuing training. Before drafting the next iteration,
+check sdk_query(context).iteration.next_action. On wait_for_queue, return
+verified inputs to Main and finish the turn so queued reports can run.
+Do not call set_iteration_plan or poll while waiting. Recheck after delivery.
+When ready, save the delegated plan directly for UI confirmation. No intermediate
 JSON file is needed. For set_iteration_plan use fresh IDs for ALL tasks,
 including checkpoint selection. Avoid iteration.reserved_task_ids from
 sdk_query(context). Use only stages, task IDs and output references defined
@@ -304,7 +307,8 @@ ECHOMIND_SESSION_RELAY = SessionRelay(
     execution_compaction_instructions=_COMPACTION
     + (
         "Retain delegated scope, task and attempt IDs, receipts, pending callbacks, "
-        "uncertain submissions, actual settings and bindings, completed checks "
+        "iteration.next_action and queued work, uncertain submissions, "
+        "actual settings and bindings, completed checks "
         "and any limits on interpretation."
     ),
 )
