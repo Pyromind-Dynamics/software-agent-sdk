@@ -322,11 +322,15 @@ export class SessionRelay {
       ? "Resume the interrupted handoff already in this conversation. Reconcile existing receipts and artifacts before continuing. Do not repeat a submission."
       : (update?.content ?? "") + (intent.from === "main" ? "Main delegated this outcome" : "Platform findings") +
         " (no change to user authorization)" + (intent.payload ? ":\n" + intent.payload : ".");
+    // A fresh handoff resets the progressive catalog, even if a previous
+    // turn used the plan tool. Match the objective only, never replayed history.
+    const iteration = intent.from === "main" && !preview &&
+      /\bset_iteration_plan\b|保存.{0,20}(?:下一轮|GRPO|迭代).*?计划|save (?:the )?(?:next|iteration|GRPO) plan/i.test(intent.payload);
     this.delivering = intent;
     try {
       await target.sendCustomMessage({
         customType: HANDOFF, content: withImages(content, update?.images), display: false,
-        details: { id: intent.id, ...update?.cursor, ...(preview && { plan_preflight: true }) },
+        details: { id: intent.id, ...update?.cursor, ...(preview && { plan_preflight: true }), ...(iteration && { iteration_plan: true }) },
       }, { triggerTurn });
       if (this.current === intent && !this.suspended()) this.cancel();
     } finally {

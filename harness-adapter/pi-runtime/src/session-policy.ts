@@ -99,7 +99,7 @@ export function capabilityCeiling(
       (ceiling.has("set_preparation_plan") || ceiling.has("set_iteration_plan")));
     let initialUser = false;
     let steered = false;
-    const activate = (next?: keyof typeof scopes, trigger?: unknown, within?: Set<string>) => {
+    const activate = (next?: keyof typeof scopes, trigger?: unknown, within?: Set<string>, iterationPlan = false) => {
       scope = next;
       active = scope ? new Set(scopes[scope].filter(name => ceiling.has(name))) : new Set(ceiling);
       // A read-only delivery or restricted repair cannot transfer control
@@ -129,7 +129,7 @@ export function capabilityCeiling(
       if (search && !frozenScope(scope) && ceiling.has("tool_search")) active.add("tool_search");
       if (within) active = new Set([...active].filter(name => within.has(name)));
       const eligible = available.filter(name => active.has(name));
-      const enabled = search && active.has("tool_search") ? search.reset(eligible) : eligible;
+      const enabled = search && active.has("tool_search") ? search.reset(eligible, iterationPlan) : eligible;
       if (search && !active.has("tool_search")) search.reset([]);
       pi.setActiveTools(enabled);
       return { available: available.length, enabled: enabled.length };
@@ -149,8 +149,11 @@ export function capabilityCeiling(
         (event.messageType === "custom" && ["pyromind.handoff", "pyromind.recovery"].includes(event.message.customType) &&
           isRecord(event.message.details) && event.message.details.plan_preflight === true)
       );
+      const iteration = echomind && !preview && event.messageType === "custom" &&
+        event.message.customType === "pyromind.handoff" && isRecord(event.message.details) &&
+        event.message.details.iteration_plan === true;
       const counts = activate(preview ? "plan_preflight" : notificationScope(details),
-        isRecord(details) ? details.kind : undefined);
+        isRecord(details) ? details.kind : undefined, undefined, iteration);
       if (echomind) recorder?.toolScope(scope ?? "conversation", counts, catalog);
       const hint = search?.hint();
       if (hint) return { systemPrompt: event.systemPrompt + "\n" + hint };

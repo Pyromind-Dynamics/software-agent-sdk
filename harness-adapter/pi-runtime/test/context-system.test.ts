@@ -57,6 +57,32 @@ test("search never widens the current stage and loaded definitions expire on the
   assert.equal(call({ toolName: "tool_search", input: {} }).block, true);
 });
 
+test("iteration handoffs preload only the granted plan tool for this turn", () => {
+  const plan = "set_iteration_plan";
+  for (const granted of [true, false]) {
+    const grants = ["read", "tool_search", "plan_validate", "training_analysis", ...(granted ? [plan] : [])];
+    const events = new Map<string, Function>();
+    let active: string[] = [];
+    const search = new ExecutionCatalog(new ContextMetrics(100000), true);
+    capabilityCeiling(grants, true, undefined, "focused", undefined, search)({
+      on: (key: string, fn: Function) => events.set(key, fn), registerTool: () => {},
+      getAllTools: () => [...new Set([...grants, plan])].map(name => ({ name })),
+      setActiveTools: (tools: string[]) => { active = tools; },
+    } as any);
+    const start = (details: object) => events.get("before_agent_start")!({
+      messageType: "custom", message: { customType: "pyromind.handoff", details },
+    });
+    start({ iteration_plan: true });
+    assert.equal(active.includes(plan), granted);
+    assert(!active.includes("training_analysis"));
+    assert.equal(!!events.get("tool_call")!({ toolName: plan, input: {} })?.block, !granted);
+    start({ iteration_plan: true, plan_preflight: true });
+    assert(!active.includes(plan));
+    start({});
+    assert(!active.includes(plan));
+  }
+});
+
 test("search identifies active primary tools without granting them to later tasks", async () => {
   const metrics = new ContextMetrics(100000);
   const catalog = new ExecutionCatalog(metrics, false);

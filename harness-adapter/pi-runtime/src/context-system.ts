@@ -114,11 +114,12 @@ export class ExecutionCatalog {
     private readonly main = false,
   ) { this.keywords = main ? mainOptional : optional; }
 
-  reset(available: string[]) {
+  reset(available: string[], iterationPlan = false) {
     const eligible = this.preload ? [...available].sort() : available;
     this.eligible = new Set(eligible);
     this.available = new Set(eligible.filter(name => Object.hasOwn(this.keywords, name) &&
-      !(this.preload && ["get_available_gpu", "get_project_reward", "sdk_describe"].includes(name))));
+      !(this.preload && (["get_available_gpu", "get_project_reward", "sdk_describe"].includes(name) ||
+        (iterationPlan && !this.main && name === "set_iteration_plan")))));
     this.loaded.clear();
     return eligible.filter(name => name === "tool_search" ? this.available.size > 0 : !this.available.has(name));
   }

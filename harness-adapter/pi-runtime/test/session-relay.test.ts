@@ -152,6 +152,13 @@ test("a plan preview follows the user's request, not the delegation text or a st
   await relay.tool("main").execute("draft", { objective: "只预检计划" });
   await relay.deliver();
   assert.equal(last().details?.plan_preflight, undefined);
+  assert.equal(last().details?.iteration_plan, undefined);
+  await relay.tool("main").execute("save", { objective: "具体步骤：保存 GRPO 计划一次" });
+  await relay.deliver();
+  assert.equal(last().details?.iteration_plan, true);
+  await relay.tool("main").execute("read", { objective: "查看报告" });
+  await relay.deliver();
+  assert.equal(last().details?.iteration_plan, undefined);
 });
 
 test("handoff ends a mixed batch, returns evidence without echoing platform history and supports cancellation", async () => {
