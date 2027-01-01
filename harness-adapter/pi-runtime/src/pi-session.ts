@@ -601,6 +601,7 @@ export async function createPiSession(
       (pi) => langfusePlugin(pi, recorder),
       (pi) => {
         idleSummary?.install(pi);
+        if (echomind) pi.on("before_provider_request", event => requestActivityTitles(event.payload));
         pi.on("session_before_compact", ({ preparation, reason, signal, customInstructions }) => {
           if ((compaction || echomind && reason === "threshold") && !customInstructions) autoSummaries.add(signal);
           // With only a turn prefix, Pi would prepend the previous summary verbatim.
@@ -1058,6 +1059,25 @@ function positiveInteger(value: unknown, name: string): number | undefined {
     throw new Error(`${name} must be a positive integer`);
   }
   return value as number;
+}
+
+// Only require titles in model requests. Legacy calls without display metadata
+// must continue to validate, including when replayed after a restart.
+function requestActivityTitles(payload: unknown) {
+  if (!isRecord(payload) || !Array.isArray(payload.tools)) return;
+  const tools = payload.tools.map(tool => {
+    if (!isRecord(tool)) return tool;
+    const definition = isRecord(tool.function) ? tool.function : tool;
+    if (definition.name !== "read" && definition.name !== "terminal") return tool;
+    const key = definition.input_schema ? "input_schema" : "parameters";
+    const schema = definition[key];
+    if (!isRecord(schema) || !isRecord(schema.properties) || !schema.properties.activity_title) return tool;
+    const required = Array.isArray(schema.required) ? schema.required : [];
+    if (required.includes("activity_title")) return tool;
+    const titled = { ...definition, [key]: { ...schema, required: [...required, "activity_title"] } };
+    return definition === tool ? titled : { ...tool, function: titled };
+  });
+  return { ...payload, tools };
 }
 
 function toolDefinition(tool: AgentTool): ToolDefinition {

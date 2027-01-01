@@ -9,6 +9,28 @@ import { AgentSandbox } from "../src/sandbox-agent.js";
 import type { JsonlRpcPeer } from "../src/rpc-peer.js";
 import { fixture, frame, text } from "./fixtures/no-spin.js";
 
+test("Main and Platform request titles for read and terminal without changing execution requirements", async t => {
+  const { config, peer, requests, root } = await fixture(t, (_, response) => text(response, "Done."));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const tool_allowlist = ["read", "terminal"];
+  const params = { ...config, preparation_dialogue: true, tool_allowlist,
+    session_relay: { system_prompt: "Explore", tool_allowlist, skill_allowlist: [] } };
+  for (const input of [params, createMainSessionParams(params)]) {
+    const { session } = await createPiSession(input, peer);
+    try {
+      const start = requests.length;
+      await session.prompt("Inspect the input.");
+      const request = requests.slice(start).find(body => body.tools);
+      assert.ok(request);
+      for (const name of tool_allowlist) {
+        const schema = request.tools.find((tool: {function: {name: string}}) => tool.function.name === name).function.parameters;
+        assert.deepEqual(schema.required, [name === "read" ? "path" : "command", "activity_title"]);
+        assert.equal(schema.properties.activity_title.type, "string");
+      }
+    } finally { session.dispose(); }
+  }
+});
+
 test("native compaction uses the session's own retention instructions", async t => {
   const { config, peer, requests, root } = await fixture(t, (_, response) => text(response, "Summary."));
   t.after(() => rm(root, { recursive: true, force: true }));
