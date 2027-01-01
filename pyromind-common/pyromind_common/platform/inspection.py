@@ -175,6 +175,10 @@ class WorkflowTaskInspection(BaseModel):
     log_error: str | None = None
 
 
+class WorkflowNodeSelectionError(ValueError):
+    """The Studio task was read but its node selector was not unique."""
+
+
 class WorkflowInspectionError(RuntimeError):
     def __init__(self, status_code: int | None = None) -> None:
         self.status_code = status_code
@@ -380,7 +384,9 @@ def inspect_workflow_task(
         if options.node_id in {node.node_id, node.node_code}
     ]
     if len(selected) != 1:
-        raise ValueError("Requested node must identify exactly one node in the task")
+        raise WorkflowNodeSelectionError(
+            "Requested node must identify exactly one node in the task"
+        )
     result.selected_node = selected[0]
     if include_log:
         try:

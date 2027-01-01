@@ -23,7 +23,10 @@ from harness_adapter.pi_adapter.sdk_environment import (
     PLATFORM_SDK_VERSION,
     PLATFORM_SDK_WHEEL,
 )
-from pyromind_common.platform.inspection import inspect_workflow_task
+from pyromind_common.platform.inspection import (
+    WorkflowNodeSelectionError,
+    inspect_workflow_task,
+)
 from pyromind_common.platform.training_data import VERIFIER
 
 
@@ -106,7 +109,9 @@ class Query(BaseModel):
         default=None,
         pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}$",
         description="inspect_workflow_task only. Optional bound training node ID "
-        "or code. Return numeric trainer timing from the log, never raw logs.",
+        "or code. Copy training_nodes[].training_node_id from the completed "
+        "artifacts response for this task. Never guess from a method or stage "
+        "name. Returns numeric timing only.",
     )
     out_id: str | None = Field(default=None, min_length=1, max_length=4096)
 
@@ -155,7 +160,7 @@ TOOLS = {
         "Project, get_task also accepts bound execution task IDs. "
         "inspect_workflow_task requires a bound execution ID or the current "
         "signed workflow callback ID. It includes grpo_reader metrics when available. "
-        "For timing, pass training_node_id to read the trainer summary directly. "
+        "For timing, wait for artifacts before passing training_node_id. "
         "Use iteration_baseline "
         "only for RL iterations of an active Project (exact task_prompt "
         "before review or approved Reward and prediction "
@@ -468,6 +473,16 @@ def read_failure(
         return (
             "transport",
             "Connection failed or timed out.",
+        )
+    if (
+        isinstance(exc, WorkflowNodeSelectionError)
+        and operation == "inspect_workflow_task"
+    ):
+        return "invalid_node", (
+            "Node selector did not uniquely match this Studio task. Copy "
+            "training_nodes[].training_node_id from "
+            "training_analysis(operation=artifacts) "
+            "for the same task, or omit training_node_id to list nodes."
         )
     return phase, "Platform read failed."
 

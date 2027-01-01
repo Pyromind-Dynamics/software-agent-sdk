@@ -3130,7 +3130,10 @@ async def test_bound_trainer_timing_uses_only_selected_node_and_numeric_fields(
     assert (await inspect("20159"))["is_error"]
     client.studio.get.assert_not_called()
     scope.return_value["executions"] = [{"platform_task_ids": ["4878"]}]
-    assert (await inspect("20160"))["is_error"]
+    for selector in ("20160", "grpo"):
+        rejected = await inspect(selector)
+        assert rejected["is_error"]
+        assert "training_nodes[].training_node_id" in rejected["content"][0]["text"]
     client.studio.get_node_logs.assert_not_called()
     response = await inspect("sft_train")
     assert not response["is_error"]

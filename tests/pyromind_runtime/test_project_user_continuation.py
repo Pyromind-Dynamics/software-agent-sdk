@@ -1660,7 +1660,8 @@ async def test_successful_train_callback_groups_watch_checks_before_reporting(
     if case_name == "train":
         assert "training_analysis(operation=artifacts)" in instruction
         assert "trainer_state" in instruction
-        assert "training_node_id" in instruction
+        assert "wait for artifacts to finish" in instruction
+        assert "training_nodes[].training_node_id" in instruction
         assert "training_log_summary" in instruction
         assert "checkpoint_status" in instruction
         assert "[[echomind:reply]]" in instruction
