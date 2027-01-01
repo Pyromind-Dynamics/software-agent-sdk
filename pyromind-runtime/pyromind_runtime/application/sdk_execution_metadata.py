@@ -1508,6 +1508,45 @@ def _verified_train_config(
     return from_storage_api_path(path)
 
 
+def _verified_trainer_log(
+    storage: WorkflowStorageReader, graph: _TrainGraphOutputs, target: int | None
+) -> str | None:
+    """Bind only a complete final state under the accepted trainer output root."""
+    try:
+        names = storage.list(to_storage_api_path(graph.output_root))
+        step = max(
+            (
+                int(name[11:])
+                for name in names
+                if re.fullmatch(r"checkpoint-[1-9][0-9]{0,18}", name)
+            ),
+            default=0,
+        )
+        if not step or (target and target != step):
+            return None
+        path = f"{graph.output_root}/checkpoint-{step}/trainer_state.json"
+        state = _read_train_manifest(storage, to_storage_api_path(path))
+    except (EvaluationStorageMissingError, FileNotFoundError, ValueError):
+        return None
+    if (
+        not isinstance(state, dict)
+        or any(
+            type(state.get(k)) is not int or state[k] != step
+            for k in ("global_step", "max_steps")
+        )
+        or not isinstance(history := state.get("log_history"), list)
+        or not history
+        or not all(
+            isinstance(row, dict)
+            and type(row.get("step")) is int
+            and 0 <= row["step"] <= step
+            for row in history
+        )
+    ):
+        return None
+    return path
+
+
 async def verified_sdk_train_outputs(
     store: FileProductStore,
     project: ProjectView,
@@ -1555,6 +1594,7 @@ async def verified_sdk_train_outputs(
             _TrainGraphOutputs,
             WorkflowExecutionRequest,
             ExperimentExecutionView,
+            bool,
         ]
         | None
     ):
@@ -1600,7 +1640,8 @@ async def verified_sdk_train_outputs(
             plan_sequence=project.plan_sequence,
             attempt=run.plan_attempt or 1,
         )
-        request = _train_receipts(store).get(f"sdk:{terminal.task_id}")
+        receipts = _train_receipts(store)
+        request = receipts.get(f"sdk:{terminal.task_id}")
         if request is None:
             raise ValueError("本轮训练工作流尚未归档，模型产物登记等待归档完成")
         receipt = _verified_sdk_receipt(
@@ -1613,12 +1654,20 @@ async def verified_sdk_train_outputs(
         )
         if receipt is None or (graph := _train_graph_outputs(receipt.workflow)) is None:
             return None
-        return terminal, graph, receipt, latest
+        log_unambiguous = any(
+            o.name == "trainer_log" and o.kind == "config" for o in task.outputs
+        ) and not any(
+            other.task_id != terminal.task_id
+            and (prior := _train_graph_outputs(other.workflow)) is not None
+            and prior.output_root == graph.output_root
+            for other in receipts.values()
+        )
+        return terminal, graph, receipt, latest, log_unambiguous
 
     verified = await asyncio.to_thread(selected)
     if verified is None:
         return None
-    terminal, graph, receipt, latest = verified
+    terminal, graph, receipt, latest, log_unambiguous = verified
     if "merged_model" in names and not graph.merge:
         return None
     if final_with_steps and graph.merge:
@@ -1630,12 +1679,22 @@ async def verified_sdk_train_outputs(
     )
     storage = storage_factory(context)
     outputs: dict[str, str] = {}
+    if log_unambiguous:
+        log = await asyncio.to_thread(
+            _verified_trainer_log,
+            storage,
+            graph,
+            _training_target(receipt.workflow, graph.trainer),
+        )
+        if log:
+            outputs["trainer_log"] = log
     if config_versions:
         config = await asyncio.to_thread(
             _verified_train_config, receipt, config_versions, storage
         )
         if config:
             outputs["training_config"] = config
+    if config_versions or log_unambiguous:
         if (
             latest.platform_task_id == terminal.task_id
             and names <= latest.execution_outputs.keys()

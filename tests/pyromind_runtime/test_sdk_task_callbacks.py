@@ -1096,11 +1096,24 @@ async def test_recover_train_report_after_outputs_persisted(
 
 
 @pytest.mark.parametrize(
-    "case", ["fresh", "recover", "no_versions", "other_task", "changed"]
+    "case",
+    [
+        "fresh",
+        "recover",
+        "no_versions",
+        "other_task",
+        "changed",
+        "log",
+        "log_partial",
+        "log_empty",
+        "log_missing",
+        "log_stale",
+    ],
 )
 async def test_train_delivery_uses_only_the_accepted_config(
     sdk_project_runtime, version_runtime, monkeypatch, case
 ):
+    output_name = "trainer_log" if case.startswith("log") else "training_config"
     runtime, context, original = sdk_project_runtime
     context = replace(context, cookie="session=owner", x_cluster=original.cluster)
     project = ProjectView.model_validate(
@@ -1115,7 +1128,7 @@ async def test_train_delivery_uses_only_the_accepted_config(
                         "name": "SFT",
                         "outputs": [
                             {"name": "final_model", "kind": "model"},
-                            {"name": "training_config", "kind": "config"},
+                            {"name": output_name, "kind": "config"},
                         ],
                     }
                 ],
@@ -1152,6 +1165,23 @@ async def test_train_delivery_uses_only_the_accepted_config(
         '{"base_model_name_or_path":"/workspace/base"}'
     )
     (directory / "adapter_model.safetensors").write_bytes(b"weights")
+    expected = f"/workspace{config.manifest.storage_ref}"
+    if case.startswith("log"):
+        expected = "/workspace/run/adapter/checkpoint-132/trainer_state.json"
+        log = directory.parent / "checkpoint-132" / "trainer_state.json"
+        log.parent.mkdir()
+        if case != "log_missing":
+            log.write_text(
+                json.dumps(
+                    {
+                        "global_step": 131 if case == "log_stale" else 132,
+                        "max_steps": 133 if case == "log_partial" else 132,
+                        "log_history": []
+                        if case == "log_empty"
+                        else [{"step": 130, "loss": 0.254}],
+                    }
+                )
+            )
     storage = Mock(spec=EvaluationStorage)
     storage.list.side_effect = lambda p: {
         f.name for f in snapshots.path(p, context).iterdir()
@@ -1169,6 +1199,8 @@ async def test_train_delivery_uses_only_the_accepted_config(
         "business_status": "in_progress",
         "evidence_paths": ["/workspace/draft/training_config.json"],
     }
+    if case.startswith("log"):
+        row["verified_outputs"] = {"trainer_log": "/workspace/draft/old_log.json"}
     plan.write_text(json.dumps({"tasks": [row]}))
     train = runtime._ensure_plan_attempt(store, project, "sft")
     assert train is not None
@@ -1218,7 +1250,7 @@ async def test_train_delivery_uses_only_the_accepted_config(
                 }
             ),
             "missing_output",
-            "verified_outputs.training_config",
+            f"verified_outputs.{output_name}",
         )
     runtime._record_execution(store, train)
     store.append(
@@ -1231,9 +1263,17 @@ async def test_train_delivery_uses_only_the_accepted_config(
     current = runtime._plan_attempt(store.load_snapshot(), project, "sft")
     assert current is not None
     assert reader.await_count == int(case == "fresh")
-    if case in {"no_versions", "other_task", "changed"}:
+    if case in {
+        "no_versions",
+        "other_task",
+        "changed",
+        "log_partial",
+        "log_empty",
+        "log_missing",
+        "log_stale",
+    }:
         assert current.report_state == "registration_failed"
-        assert current.delivery_error_field == "verified_outputs.training_config"
+        assert current.delivery_error_field == f"verified_outputs.{output_name}"
         assert current.execution_outputs == {"final_model": model}
         assert current.report_delivery_attempt is None
         return
@@ -1244,14 +1284,14 @@ async def test_train_delivery_uses_only_the_accepted_config(
         == current.delivery_outputs
         == {
             "final_model": model,
-            "training_config": f"/workspace{config.manifest.storage_ref}",
+            output_name: expected,
         }
     )
     artifacts = versions.store.list_versions(owner.id)
     report = next(item for item in artifacts if item.kind == "report")
     assert {p.relation for p in report.manifest.parents} == {
         "final_model",
-        "training_config",
+        output_name,
     }
     await runtime._capture_plan_progress(active, store)
     assert versions.store.list_versions(owner.id) == artifacts

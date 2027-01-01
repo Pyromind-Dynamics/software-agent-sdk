@@ -10014,7 +10014,18 @@ class ConversationRuntime:
             else:
                 recorded = {k: v for k, v in recorded.items() if k != "training_config"}
                 config_versions = artifacts
-        if not model_names.issubset(outputs) or config_versions:
+        needs_log = any(
+            o.name == "trainer_log" and o.kind == "config" for o in task.outputs
+        )
+        if needs_log:
+            recorded = {k: v for k, v in recorded.items() if k != "trainer_log"}
+            if "trainer_log" in bound:
+                outputs["trainer_log"] = bound["trainer_log"]
+        if (
+            not model_names.issubset(outputs)
+            or config_versions
+            or (needs_log and "trainer_log" not in outputs)
+        ):
             manual_paths = all(
                 isinstance(path := recorded.get(name), str)
                 and path.startswith("/workspace/")
@@ -10069,14 +10080,18 @@ class ConversationRuntime:
         )
 
     @staticmethod
-    def _missing_train_config(run: ExperimentExecutionView) -> bool:
-        return (
+    def _missing_train_config(run: ExperimentExecutionView) -> str | None:
+        key = (run.delivery_error_field or "").removeprefix("verified_outputs.")
+        if (
             (run.stage_snapshot or {}).get("kind") == "train"
             and run.report_state == "registration_failed"
             and run.delivery_error == "missing_output"
-            and run.delivery_error_field == "verified_outputs.training_config"
-            and "training_config" not in run.execution_outputs
-        )
+            and run.delivery_error_field == f"verified_outputs.{key}"
+            and key in {"training_config", "trainer_log"}
+            and key not in run.execution_outputs
+        ):
+            return key
+        return None
 
     def _record_unrecoverable_delivery(
         self,
@@ -10223,8 +10238,8 @@ class ConversationRuntime:
             retry = retry or bool(previous and previous.report_evidence_key != key)
         if (
             previous
-            and self._missing_train_config(previous)
-            and "training_config" in run.execution_outputs
+            and (missing := self._missing_train_config(previous))
+            and missing in run.execution_outputs
         ):
             retry = True
         if delegate and previous and previous.run_id == run.run_id:
@@ -17016,6 +17031,7 @@ class ConversationRuntime:
                     and (
                         run.report_required
                         or "training_config" in run.execution_outputs
+                        or "trainer_log" in run.execution_outputs
                     )
                     and (
                         run.report_state in {"not_started", "registering"}
