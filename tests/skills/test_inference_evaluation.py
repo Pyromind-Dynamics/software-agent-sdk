@@ -3191,3 +3191,43 @@ def test_rule_reward_self_check_uses_paired_oracle(bug):
     else:
         with pytest.raises(ValueError):
             check(Rule(), [""] * len(labels) if bug == "flat" else texts, labels)
+
+
+def test_reward_batch_with_repeated_labels_and_mixed_messages():
+    from pyromind_common.platform.rule_reward import check_rule_reward
+
+    class Rule:
+        @staticmethod
+        def score_case(case, text):
+            return float(text == case["gt"])
+
+        def studio_reward(self, completions, cases):
+            def text(c):
+                if isinstance(c, str):
+                    return c
+                content = c[0]["content"]
+                return content if isinstance(content, str) else content[0]["text"]
+
+            return [
+                self.score_case(case, text(c))
+                for c, case in zip(completions, cases, strict=True)
+            ]
+
+    answers = [
+        "a",
+        "",
+        [{"role": "assistant", "content": "b"}],
+        [{"role": "assistant", "content": [{"type": "text", "text": ""}]}],
+        "?",
+    ]
+    labels = [{"gt": v} for v in "aabba"]
+    check_rule_reward(Rule(), answers, labels)
+    with pytest.raises(ValueError, match="Inconclusive"):
+        check_rule_reward(Rule(), answers, [{"gt": "a"}] * 5)
+    for invalid in (
+        [{"role": "user", "content": "a"}],
+        [{"role": "assistant", "content": [{"type": "text", "text": "a"}] * 2}],
+        [{"role": "assistant", "content": [{"type": "image", "text": "a"}]}],
+    ):
+        with pytest.raises(ValueError, match="assistant"):
+            check_rule_reward(Rule(), [invalid, "a"], [labels[0], labels[2]])

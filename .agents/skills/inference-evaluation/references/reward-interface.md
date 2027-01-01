@@ -20,7 +20,9 @@
 
 ```python
 from pyromind_common.platform.rule_reward import check_rule_reward
-check_rule_reward(reward, texts, cases)  # 已导入的候选模块、回答字符串列表、等长标签字典列表
+# 文本标注可直接作为正确回答时，挑选回答 a 只匹配第一条的两个真实标签。
+a, b = first_row["gt"], second_row["gt"]
+check_rule_reward(reward, [a, a], [{"gt": a}, {"gt": b}])
 ```
 
 此检查覆盖逐条、批次、双侧逆序、单侧错位、assistant 文本和单个 text 块。另验异常输入。仅适用于直接支持这三种回答形式的确定性回调，勿用于模型 Judge。

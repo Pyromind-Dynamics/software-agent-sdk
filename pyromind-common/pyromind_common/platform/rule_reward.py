@@ -18,12 +18,32 @@ def _score(value: Any) -> float:
     return float(value)
 
 
-def check_rule_reward(reward: Any, texts: list[str], cases: list[dict]) -> None:
+def _response_text(response: Any) -> str:
+    if isinstance(response, str):
+        return response
+    if isinstance(response, list) and len(response) == 1:
+        message = response[0]
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            content = message.get("content")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list) and len(content) == 1:
+                block = content[0]
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "text"
+                    and isinstance(text := block.get("text"), str)
+                ):
+                    return text
+    raise ValueError("Provide strings or one assistant message with one text block")
+
+
+def check_rule_reward(reward: Any, texts: list[Any], cases: list[dict]) -> None:
     """Verify only deterministic callbacks. No model calls or dataset changes."""
     if len(texts) < 2 or len(texts) != len(cases):
         raise ValueError("Provide at least two aligned responses and cases")
-    if not all(isinstance(text, str) for text in texts):
-        raise ValueError("Provide response strings, preserving malformed outputs")
+    original = texts
+    texts = [_response_text(item) for item in original]
 
     def verify(label, completions, labels, expected):
         actual = reward.studio_reward(completions, labels)
@@ -38,13 +58,21 @@ def check_rule_reward(reward: Any, texts: list[str], cases: list[dict]) -> None:
     expected = [
         _score(reward.score_case(c, t)) for c, t in zip(cases, texts, strict=True)
     ]
+    if original != texts:
+        verify("supplied batch", original, cases, expected)
     verify("text", texts, cases, expected)
     verify("reverse pairs", texts[::-1], cases[::-1], expected[::-1])
-    shifted = cases[1:] + cases[:1]
-    paired = [
-        _score(reward.score_case(c, t)) for c, t in zip(shifted, texts, strict=True)
-    ]
-    verify("shift labels", texts, shifted, paired)
+    # Repeated labels are common after generation expansion. A single shift
+    # can leave every informative response paired with an equivalent label.
+    paired = expected
+    for shift in dict.fromkeys((1, len(cases) // 2, len(cases) - 1)):
+        shifted = cases[shift:] + cases[:shift]
+        paired = [
+            _score(reward.score_case(c, t)) for c, t in zip(shifted, texts, strict=True)
+        ]
+        verify("shift labels", texts, shifted, paired)
+        if expected != paired:
+            break
     messages = [[{"role": "assistant", "content": t}] for t in texts]
     blocks = [
         [{"role": "assistant", "content": [{"type": "text", "text": t}]}] for t in texts
@@ -53,6 +81,7 @@ def check_rule_reward(reward: Any, texts: list[str], cases: list[dict]) -> None:
     verify("text block", blocks, cases, expected)
     if len(set(expected)) == 1 or expected == paired:
         raise ValueError(
-            "Use a diagnostic fixture with distinct labels, a match and a mismatch "
-            "whose scores change after shifting labels. Keep real rewards unchanged."
+            "Inconclusive label check. Use texts=[a,a] and cases=[{'gt':a},{'gt':b}] "
+            "where the same answer a scores differently for labels a and b. "
+            "Keep real rewards unchanged."
         )
