@@ -9,6 +9,7 @@ from pyromind_common.platform.training_data import (
     VERIFIER,
     TrainingDataSpec,
     check_base_cache,
+    check_grpo_epoch,
     estimate_sft_schedule,
     inspect_training_model,
     verify_training_data,
@@ -355,3 +356,24 @@ def test_check_base_cache_only_checks_named_candidates(tmp_path):
     ]:
         with pytest.raises(ValueError, match="provider/model"):
             check_base_cache(invalid, mount=str(tmp_path))
+
+
+def test_grpo_epoch_distinguishes_tail_prompts_from_complete_updates():
+    args = dict(train_rows=1050, batch_size=2, data_parallel=1, num_generations=4)
+    assert check_grpo_epoch(**args, grad_accum=16) == {
+        "prompts_per_update": 8,
+        "full_updates": 131,
+        "tail_prompts": 2,
+        "exact_updates_per_epoch": None,
+    }
+    assert check_grpo_epoch(**args, grad_accum=14)["exact_updates_per_epoch"] == 150
+    assert (
+        check_grpo_epoch(**{**args, "data_parallel": 2}, grad_accum=7)[
+            "exact_updates_per_epoch"
+        ]
+        == 150
+    )
+    with pytest.raises(ValueError, match="divisible"):
+        check_grpo_epoch(**args, grad_accum=13)
+    with pytest.raises(ValueError, match="grad_accum"):
+        check_grpo_epoch(**args, grad_accum=True)

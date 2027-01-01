@@ -340,7 +340,10 @@ def describe(request: Describe) -> dict[str, Any]:
                 "For workflow DSL use TrainingConfigBuilderNode for batch_size, "
                 "grad_accum, num_epochs and save_steps, DatasetExtraConfigBuilderNode "
                 "for train_max_samples, and GRPOTrainingExtraConfigBuilderNode "
-                "for max_steps and num_generations. For unpacked SFT use "
+                "for max_steps and num_generations. Check full GRPO epochs with "
+                "pyromind_common.platform.training_data.check_grpo_epoch. "
+                "Do not round partial batches up to max_steps. "
+                "For unpacked SFT use "
                 "pyromind_common.platform.training_data.estimate_sft_schedule. "
                 "See the workflow-contracts.md tables in generate-workflow-dsl."
             )

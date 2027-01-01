@@ -114,8 +114,10 @@ assert prepared["execution_argos"] == [{"execution_mode": "test"}]
 assert source["execution_argos"] == []
 from PIL import Image
 from pyromind_common.platform.training_data import (
-    TrainingDataSpec, inspect_training_model, verify_training_data,
+    TrainingDataSpec, check_grpo_epoch, inspect_training_model, verify_training_data,
 )
+assert check_grpo_epoch(train_rows=1050, batch_size=2, grad_accum=16,
+                        data_parallel=1, num_generations=4)["tail_prompts"] == 2
 base = root / "base"
 base.mkdir()
 (base / "config.json").write_text('{"model_type":"vision"}')

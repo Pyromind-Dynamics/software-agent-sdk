@@ -52,6 +52,8 @@ Project 创建后，再衔接工作流生成与已获授权的执行流程。
 已有明确有效批约束时保持它；没有该约束时允许动态选择新的有效批，并复核学习效果和更新次数。
 
 交付前计算预计更新步数、验证次数、保存次数及 warmup 占比，核对 max_steps 与 epoch 的优先关系。
+
+GRPO 每次更新生成一批时，在现有 sdk_local 核验中用 `pyromind_common.platform.training_data.check_grpo_epoch` 传入过滤后的 prompt 行数 train_rows、batch_size、grad_accum、data_parallel 和 num_generations。若 tail_prompts 非零，先查训练器如何丢弃或补齐尾批，不能把向上取整的步数写成完整一轮。参数未锁定时优先让每步 prompt 数整除训练行数，再安排保存间隔。保留已审核参数，报告 trainer_state 的实际 epoch、global_step 和末步保存证据。
 结合完整验证开销估算总耗时，不能只计算训练步耗时，也不能以少做训练伪装吞吐提升。
 
 普通未打包 SFT 每轮保留尾批时，在已有 sdk_local 检查中用实际值计算更新次数。计划和回复使用同一结果。

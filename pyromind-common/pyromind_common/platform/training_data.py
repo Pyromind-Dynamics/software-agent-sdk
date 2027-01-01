@@ -103,6 +103,42 @@ def inspect_training_model(
     }
 
 
+def check_grpo_epoch(
+    *,
+    train_rows: int,
+    batch_size: int,
+    grad_accum: int,
+    data_parallel: int,
+    num_generations: int,
+) -> dict[str, int | None]:
+    """Check one epoch when a GRPO generation batch spans one update.
+
+    Count prompt rows after filtering. A partial group can be dropped or
+    padded by the sampler, so do not convert it to a positive max_steps.
+    This does not change the approved batch or assume a sampler policy.
+    """
+    for name, value in (
+        ("train_rows", train_rows),
+        ("batch_size", batch_size),
+        ("grad_accum", grad_accum),
+        ("data_parallel", data_parallel),
+        ("num_generations", num_generations),
+    ):
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    completions = batch_size * grad_accum * data_parallel
+    prompts, remainder = divmod(completions, num_generations)
+    if remainder:
+        raise ValueError("GRPO generation batch must be divisible by num_generations")
+    full, tail = divmod(train_rows, prompts)
+    return {
+        "prompts_per_update": prompts,
+        "full_updates": full,
+        "tail_prompts": tail,
+        "exact_updates_per_epoch": None if tail else full,
+    }
+
+
 def estimate_sft_schedule(
     *,
     train_rows: int,
