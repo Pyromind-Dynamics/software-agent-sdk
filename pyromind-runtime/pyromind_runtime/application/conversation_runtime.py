@@ -760,6 +760,18 @@ class _RetainedConversation:
     task: asyncio.Task[None]
 
 
+def _project_task_out_id_args(
+    project_id: str, task_id: str, attempt: int, *, sft_init: bool
+) -> JsonObject:
+    """Keep sdk_query(context) and platform terminal argument names identical."""
+    return {
+        "project_id": project_id,
+        "task_id": task_id,
+        "attempt": attempt,
+        "task_kind": "evaluation" if sft_init else "workflow_run",
+    }
+
+
 class ConversationRuntime:
     def __init__(
         self,
@@ -5755,14 +5767,12 @@ class ConversationRuntime:
                     and run.state in {"queued", "preparing", "needs_input"}
                 ):
                     # Arguments only. The signed address stays in platform mode.
-                    row["project_task_out_id_args"] = {
-                        "project_id": project.project_id,
-                        "task_id": task.id,
-                        "attempt": attempt,
-                        "task_kind": "evaluation"
-                        if task.id == project.sft_init_task_id
-                        else "workflow_run",
-                    }
+                    row["project_task_out_id_args"] = _project_task_out_id_args(
+                        project.project_id,
+                        task.id,
+                        attempt,
+                        sft_init=task.id == project.sft_init_task_id,
+                    )
                 if task.id == project.sft_init_task_id:
                     row["requires_fresh_init"] = True
                 elif project.sft_init_task_id and task.kind == "train_run":
@@ -6208,6 +6218,22 @@ class ConversationRuntime:
                     "platform_task_ids": identities,
                     "out_ids": contexts,
                 }
+                if (
+                    (sft_init or task.kind == "train_run")
+                    and current
+                    and current.state in {"queued", "preparing", "needs_input"}
+                    and not identities
+                    and not waiting_for
+                    and not blocked_by
+                    and not submission_on_hold
+                    and ("evaluation" if sft_init else "workflow_run") in contexts
+                ):
+                    entry["project_task_out_id_args"] = _project_task_out_id_args(
+                        execution.project_id,
+                        execution.task_id,
+                        execution.attempt,
+                        sft_init=sft_init,
+                    )
                 if sft_init and contexts and project.baseline:
                     graphs = sft_init_graphs(project, snapshot)
                     init_digests: list[JsonValue] = [

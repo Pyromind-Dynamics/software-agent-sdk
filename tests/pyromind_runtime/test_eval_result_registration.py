@@ -390,7 +390,19 @@ async def test_train_context_gives_exact_sdk_arguments_without_signed_addresses(
         {"managed": True, "node_id": "eval", "sample_data": "/workspace/val.jsonl"},
     )
     bound = {"directory": "/workspace/chosen"}
-    assert await read(bound)
+
+    async def terminal_args():
+        env = await runtime.platform_sdk_context(
+            scope, replace(context, x_cluster=project.cluster)
+        )
+        return {
+            row["task_id"]: row["project_task_out_id_args"]
+            for row in json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])
+            if "project_task_out_id_args" in row
+        }
+
+    expected = await read(bound)
+    assert expected and await terminal_args() == expected
     runtime._record_execution(
         store,
         train.model_copy(
@@ -398,6 +410,7 @@ async def test_train_context_gives_exact_sdk_arguments_without_signed_addresses(
         ),
     )
     assert await read(bound) == {}
+    assert await terminal_args() == {}
 
 
 @pytest.mark.parametrize("case", ["valid", "no_eval", "test", "unmanaged", "no_ledger"])
