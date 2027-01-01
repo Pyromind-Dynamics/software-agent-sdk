@@ -231,8 +231,9 @@ saving a plan or continuing training. Before drafting the next iteration,
 check sdk_query(context).iteration.next_action. On wait_for_queue, return
 verified inputs to Main and finish the turn so queued reports can run.
 Do not call set_iteration_plan or poll while waiting. Recheck after delivery.
-When ready, save the delegated plan directly for UI confirmation. No intermediate
-JSON file is needed. For set_iteration_plan use fresh IDs for ALL tasks,
+When Main delegates a new or revised plan, save it directly for UI confirmation
+once the required evidence is ready and queued reports have been delivered.
+No intermediate JSON file is needed. For set_iteration_plan use fresh IDs for ALL tasks,
 including checkpoint selection. Avoid iteration.reserved_task_ids from
 sdk_query(context). Use only stages, task IDs and output references defined
 in the new plan. Omit previous
