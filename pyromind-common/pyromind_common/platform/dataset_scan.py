@@ -944,7 +944,12 @@ def prepare_image_splits(
 
 
 def prepare_vision_grpo(
-    source: Path, sft: Path, image_count: int, *, media_root: Path | None = None
+    source: Path,
+    sft: Path,
+    image_count: int,
+    *,
+    media_root: Path | None = None,
+    validation: Path | None = None,
 ) -> dict:
     """Apply the approved uniform instruction without changing the GRPO split."""
     if image_count < 1 or not source.is_file() or not sft.is_file():
@@ -952,6 +957,9 @@ def prepare_vision_grpo(
     root = media_root.resolve(strict=True) if media_root is not None else None
     if root is not None and not root.is_dir():
         raise ValueError("Expected a directory for --media-root")
+    if validation is not None and root is None:
+        raise ValueError("GRPO validation requires --media-root")
+    audit = None
     before = _stamp(source), _stamp(sft)
     system = None
     with sft.open("rb") as stream:
@@ -1004,7 +1012,7 @@ def prepare_vision_grpo(
                         f"GRPO line {i}: expected unique id, {image_count} image "
                         "paths, text prompt and gt"
                     )
-                if root is not None:
+                if root is not None and validation is None:
                     _images(row, "images", root, i)
                 if row.get("system_prompt", system) != system:
                     raise ValueError(f"GRPO line {i}: conflicting system_prompt")
@@ -1021,6 +1029,27 @@ def prepare_vision_grpo(
                 out_hash.update(encoded)
                 output.write(encoded)
             output.close()
+            if validation is not None and root is not None:
+                # Check the bytes about to be published. Different IDs, labels or
+                # system instructions cannot hide reused inputs across splits.
+                audit = audit_image_splits(
+                    temp,
+                    validation,
+                    media_root=root,
+                    media_field="images",
+                    prompt_fields=("prompt",),
+                )
+                if audit["sha256"]["train"] != out_hash.hexdigest():
+                    raise ValueError("Derived GRPO manifest changed during audit")
+                if set(audit["validation"]["media_count_histogram"]) != {image_count}:
+                    raise ValueError(
+                        f"Expected {image_count} images per validation row"
+                    )
+                if audit["overlapping_inputs"]:
+                    raise ValueError(
+                        "GRPO and validation share inputs at validation lines "
+                        f"{audit['first_validation_lines']}"
+                    )
             if not ids or before != (_stamp(source), _stamp(sft)):
                 raise ValueError("Empty GRPO manifest or source changed")
             os.replace(temp, target)
@@ -1034,8 +1063,11 @@ def prepare_vision_grpo(
         "system_prompts_copied": copied,
         "images_per_row": image_count,
         "media_paths_checked": root is not None,
+        **({"split_audit": audit} if audit is not None else {}),
         "scope": (
-            "Manifest and media paths only. Content and split checks remain separate."
+            "Manifest, paths and exact prompt + ordered media content overlap."
+            if audit is not None
+            else "Manifest and media paths only. Content and split checks are separate."
             if root is not None
             else "Manifest only. Media and split checks remain separate."
         ),
@@ -1059,7 +1091,9 @@ def main() -> None:
         metavar="SFT",
         help="Copy one uniform SFT system_prompt to a fresh vision GRPO manifest "
         "with id/images/prompt/gt. Requires --expect-images K. Never filters rows. "
-        "Optional --media-root checks that every image file is under ROOT.",
+        "Optional --media-root checks that every image file is under ROOT. "
+        "Add --validation VAL with --media-root to reject overlapping prompts "
+        "with identical ordered image content before publishing.",
     )
     parser.add_argument("--expect-images", type=int)
     parser.add_argument("--media-field")
@@ -1105,31 +1139,6 @@ def main() -> None:
             "Run dataset_scan from the conversation directory, not the shared "
             "/workspace root. Remove cd /workspace and pass absolute input paths."
         )
-    if args.grpo_system_from is not None or args.expect_images is not None:
-        if (
-            args.grpo_system_from is None
-            or not args.expect_images
-            or any(
-                value is not None and value is not False
-                for key, value in vars(args).items()
-                if key
-                not in {"source", "grpo_system_from", "expect_images", "media_root"}
-            )
-        ):
-            parser.error(
-                "Use GRPO --grpo-system-from SFT --expect-images K [--media-root ROOT]"
-            )
-        print(
-            json.dumps(
-                prepare_vision_grpo(
-                    args.source,
-                    args.grpo_system_from,
-                    args.expect_images,
-                    media_root=args.media_root,
-                )
-            )
-        )
-        return
     validations = args.validation or []
     if args.validation_path is not None:
         validations.append(args.validation_path)
@@ -1138,6 +1147,45 @@ def main() -> None:
             "Provide one validation manifest using TRAIN --validation VAL or TRAIN VAL"
         )
     args.validation = validations[0] if validations else None
+    if args.grpo_system_from is not None or args.expect_images is not None:
+        if (
+            args.grpo_system_from is None
+            or not args.expect_images
+            or (args.validation is not None and args.media_root is None)
+            or args.media_field not in (None, "images")
+            or args.prompt_field not in (None, ["prompt"])
+            or any(
+                value is not None and value is not False
+                for key, value in vars(args).items()
+                if key
+                not in {
+                    "source",
+                    "grpo_system_from",
+                    "expect_images",
+                    "media_root",
+                    "validation",
+                    "validation_path",
+                    "media_field",
+                    "prompt_field",
+                }
+            )
+        ):
+            parser.error(
+                "Use GRPO --grpo-system-from SFT --expect-images K "
+                "[--media-root ROOT [--validation VAL]]. Fields: images and prompt."
+            )
+        print(
+            json.dumps(
+                prepare_vision_grpo(
+                    args.source,
+                    args.grpo_system_from,
+                    args.expect_images,
+                    media_root=args.media_root,
+                    validation=args.validation,
+                )
+            )
+        )
+        return
     if args.validation_count is not None and (
         not args.validation or args.select_images is None or args.validation_count < 1
     ):

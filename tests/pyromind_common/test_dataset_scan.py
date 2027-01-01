@@ -1020,3 +1020,66 @@ def test_paired_preview_disambiguates_media_and_images_across_directories(tmp_pa
     assert result["train"] == ["sft_train.jsonl"]
     assert result["validation"] == ["prepared_paired/validation.jsonl"]
     assert "secret" not in str(result)
+
+
+def test_grpo_combined_export_audits_ordered_content_before_publish(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    for name, color in (("a", "blue"), ("b", "yellow"), ("alias", "blue")):
+        Image.new("RGB", (2, 2), color).save(tmp_path / f"{name}.png")
+    Path("sft.jsonl").write_text(json.dumps({"system_prompt": "check"}))
+    row = dict(id=1, images=["a.png", "b.png"], prompt="inspect", gt="one")
+    Path("rl.jsonl").write_text(json.dumps(row))
+    val = Path("val.jsonl")
+    args = [
+        "scan",
+        "rl.jsonl",
+        "--grpo-system-from",
+        "sft.jsonl",
+        "--expect-images",
+        "2",
+        "--validation",
+        "val.jsonl",
+        "--media-field",
+        "images",
+        "--prompt-field",
+        "prompt",
+        "--media-root",
+        str(tmp_path),
+    ]
+    monkeypatch.setattr("sys.argv", args)
+
+    def validation(images):
+        val.write_text(json.dumps(dict(id="other", images=images, prompt="inspect")))
+
+    validation(["alias.png", "b.png"])
+    with pytest.raises(ValueError, match="share inputs"):
+        dataset_scan.main()
+    validation(["a.png"])
+    with pytest.raises(ValueError, match="images per validation row"):
+        dataset_scan.main()
+    validation(["a.png", "missing.png"])
+    with pytest.raises((ValueError, FileNotFoundError)):
+        dataset_scan.main()
+    assert not list(Path("public_data").iterdir())
+    validation(["b.png", "a.png"])
+    dataset_scan.main()
+    result = json.loads(capsys.readouterr().out)
+    audit = result["split_audit"]
+    assert audit["overlapping_inputs"] == 0
+    assert audit["sha256"]["train"] == result["sha256"]
+    assert audit["sha256"]["validation"] == hashlib.sha256(val.read_bytes()).hexdigest()
+    assert json.loads(Path(result["manifest"]).read_text()) == {
+        **row,
+        "system_prompt": "check",
+    }
+    for flag, value in [
+        ("--media-field", "media"),
+        ("--prompt-field", "gt"),
+        ("--limit", "1"),
+    ]:
+        monkeypatch.setattr("sys.argv", args + [flag, value])
+        with pytest.raises(SystemExit):
+            dataset_scan.main()
+    assert len(list(Path("public_data").iterdir())) == 1
