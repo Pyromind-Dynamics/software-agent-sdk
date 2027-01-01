@@ -85,10 +85,17 @@ export function createTerminalTool(
   cwd: string,
   options: BashToolOptions & {
     operations: TerminalOperations;
+    analysisOnly?: boolean;
     environmentProvider?: TerminalEnvironmentProvider;
     interpreterProvider?: TerminalEnvironmentProvider;
   },
 ) {
+  const analysisHint = options.analysisOnly && !options.environmentProvider && !options.interpreterProvider
+    ? " This analysis terminal uses plain Python without the platform SDK (pyromind_common). " +
+      "Do not search /, shared directories or SDK installation paths, or change sys.path. " +
+      "Use recorded receipts and this conversation's artifacts for analysis. " +
+      "If an SDK operation is required, ask Platform only for that specific step and retain model selection here."
+    : "";
   const native = createBashTool(cwd, options);
   const timeout = Type.Optional(Type.Number({
     description: "Optional seconds. Omit for routine commands. For two minutes use 120. Sandbox maximum is 3600.",
@@ -108,7 +115,7 @@ export function createTerminalTool(
     description: "Run Bash from the workspace root. Omit timeout for routine commands, or specify seconds. " +
       "Prefer counts, summaries and representative samples over file lists or per-row logs. " +
       "Long output is previewed with a file for read (offset/limit) or grep. " +
-      "Run scripts directly to preserve their exit status.",
+      "Run scripts directly to preserve their exit status." + analysisHint,
     parameters: options.interpreterProvider ? parameters : { ...parameters, properties } as typeof parameters,
     prepareArguments(raw: unknown) {
       if (isRecord(raw) && "activity_title" in raw) {
@@ -311,6 +318,13 @@ export function createTerminalTool(
             };
           }
           outcome.error_code ??= issue ?? "command_exit_nonzero";
+          if (analysisHint && result.content.some(block => block.type === "text" &&
+              /ModuleNotFoundError: No module named ['"]pyromind_common['"]/.test(block.text))) {
+            return {
+              ...result, details: outcome,
+              content: [...result.content, { type: "text" as const, text: analysisHint.trim() }],
+            };
+          }
         } else if (issue && outcome.exitCode === 0) {
           outcome.resultCategory = "warning";
           outcome.warning_code = issue;

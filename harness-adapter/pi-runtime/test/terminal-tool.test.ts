@@ -45,6 +45,22 @@ test("only an exact nested offline SDK terminal call is unwrapped before validat
   ]) assert.equal(tool.prepareArguments!(raw), raw);
 });
 
+test("analysis terminal explains missing platform SDK without hiding failures or affecting other imports", async () => {
+  for (const analysisOnly of [true, false]) {
+    const terminal = createTerminalTool(".", { operations: createLocalBashOperations(), analysisOnly });
+    assert.equal(terminal.description.includes("plain Python"), analysisOnly);
+    for (const pkg of ["pyromind_common", "unrelated"]) {
+      const command = "echo \"ModuleNotFoundError: No module named '" + pkg + "'\" >&2; exit 1";
+      const result = await terminal.execute("missing", { command });
+      assert.equal(result.details?.exitCode, 1);
+      assert.equal(result.details?.resultCategory, "failure");
+      const output = JSON.stringify(result.content);
+      assert.match(output, /ModuleNotFoundError/);
+      assert.equal(output.includes("Do not search /"), analysisOnly && pkg === "pyromind_common");
+    }
+  }
+});
+
 test("terminal preserves native shell status and starts every call at its configured cwd", async (context) => {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-terminal-result-")));
   context.after(() => rm(cwd, { recursive: true, force: true }));

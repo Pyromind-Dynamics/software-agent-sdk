@@ -220,7 +220,10 @@ test("workspace write and edit results report mutations while reads do not", asy
   const edited = await edit.execute("edit", { path, edits: [{ oldText: "before", newText: "after" }] });
   assert.equal(edited.details.workspace_changed, true);
   assert.equal(typeof edited.details.diff, "string");
-  const observed = await read.execute("read", { path });
+  assert.match(JSON.stringify(read.parameters), /activity_title/);
+  assert.doesNotMatch(JSON.stringify(write.parameters), /activity_title/);
+  const observed = await read.execute("read", { path, activity_title: "核对工作流" });
+  assert.doesNotMatch(JSON.stringify(observed), /核对工作流/);
   assert.equal(observed.details?.workspace_changed, undefined);
   assert.equal(persisted.toString(), "after");
   persisted = Buffer.from("line\n".repeat(202));
