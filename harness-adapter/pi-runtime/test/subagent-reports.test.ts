@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import test from "node:test";
+import { SubagentHost } from "../src/subagent-host.js";
 import { SubagentReports } from "../src/subagent-reports.js";
 import { createTools } from "../src/tools.js";
 import { ToolCoordinator } from "../src/tool-coordinator.js";
@@ -86,4 +87,31 @@ test('report records enforce conversation identity, source containment, and sour
   const outside='/another/conversation/pi/subagent-artifacts/'+basename(ordinary.source);
   const content=[{type:'text',text:'Full output: '+outside}];
   assert.deepEqual((await f.reports.transform(content,{})).content,content);
+});
+
+test("a report published after the card finishes remains linked across context replay", async t => {
+  const f = await fixture(t);
+  const r = await f.record();
+  const events: any[] = [];
+  const peer = { emit: (event: unknown) => events.push(event) } as unknown as JsonlRpcPeer;
+  const host = new SubagentHost(f.root, f.parent, peer, [f.writer], {} as any, {} as any, "");
+  const handlers = new Map();
+  host.extension({ on: (key: string, fn: unknown) => handlers.set(key, fn), events: { on() {} } } as any);
+  Object.assign(host, { session: { sessionId: f.parent } });
+  host["observe"](r.id, "complete", "search", { result: "Original summary" });
+  await host["finalizing"].get(r.id);
+  const target = `public_data/subagents/${r.id}/report.md`;
+  assert.equal(events.at(-1).payload.result, "Original summary");
+  const message = { role: "custom", customType: "subagent-notify", content: r.content,
+    details: { runs: [{ runId: r.id, status: "completed" }] } };
+  for (let turn = 0; turn < 2; turn++) await handlers.get("context")({ messages: [message] }, {});
+  const linked = events.filter(e => e.payload.result?.includes(target));
+  assert.equal(linked.length, 1);
+  assert.equal(linked[0].payload.details.subagent.report_uri, target);
+  assert.match(linked[0].payload.result, /Original summary/);
+  assert.equal(events.filter(e => e.kind === "subagent.finished").length, 1);
+  assert.equal(f.writes(), 1);
+  await host["observeCompletion"]({ runId: r.id, summary: "Updated summary" });
+  assert.match(events.at(-1).payload.result, /Updated summary/);
+  assert.ok(events.at(-1).payload.result.includes(target));
 });

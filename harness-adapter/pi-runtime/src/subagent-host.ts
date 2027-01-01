@@ -204,6 +204,11 @@ export class SubagentHost {
           messages.push({ ...message, ...await this.reports.transform(message.content, message.details, ctx.signal) });
         } else if (message.role === "custom" && message.customType === "subagent-notify") {
           const handoff = await this.reports.transform(message.content, message.details, ctx.signal);
+          if (isRecord(handoff.details) && Array.isArray(handoff.details.runs)) {
+            for (const run of handoff.details.runs) {
+              if (isRecord(run) && typeof run.runId === "string") this.linkPublishedReport(run.runId);
+            }
+          }
           messages.push({ ...message, ...handoff });
         } else messages.push(message);
       }
@@ -452,6 +457,25 @@ export class SubagentHost {
     return this.refreshPending;
   }
 
+  // The native notification can publish the file after the terminal card.
+  // Replaying the context must neither emit a second completion nor mix sibling reports.
+  private linkPublishedReport(id: string) {
+    if (this.disposed || this.states.get(id) !== "complete" || this.finalizing.has(id)) return;
+    const report = this.reports.publishedPath(id);
+    if (!report || this.display.value(id, "report_uri") === report || this.awaitingExternalTask(id)) return;
+    this.display.update(id, { report_uri: report });
+    this.emit(id, "subagent.progress", {
+      result: this.cardResult(this.handoffs.get(id) ?? "", report), details: this.display.details(id),
+    });
+  }
+
+  private cardResult(text: string, report?: string) {
+    const preview = redactSignedUrls(text).slice(0, 32768);
+    if (!report || preview.includes(report)) return preview;
+    const link = `\nFull output: ${report}`;
+    return preview.slice(0, 32768 - link.length) + link;
+  }
+
   private async observeCompletion(data: unknown) {
     if (!isRecord(data) || typeof data.runId !== "string" || typeof data.summary !== "string") return;
     const id = data.runId;
@@ -465,7 +489,7 @@ export class SubagentHost {
     if (!reportChanged && this.handoffs.get(id) === handoff) return;
     this.handoffs.set(id, handoff);
     if (this.states.has(id) && !this.finalizing.has(id)) {
-      this.emit(id, "subagent.progress", { result: handoff,
+      this.emit(id, "subagent.progress", { result: this.cardResult(handoff, report),
         ...(report || this.observedLive.has(id) || this.display.value(id, "activity") ? { details: this.display.details(id) } : {}) });
     }
   }
@@ -539,11 +563,13 @@ export class SubagentHost {
     await Promise.resolve();
     result = this.handoffs.get(id) ?? result;
     if (this.disposed) return;
-    const report = this.reports.publishedPath(id);
+    const report = awaitingExternalTask ? undefined : this.reports.publishedPath(id);
     if (report) this.display.update(id, { report_uri: report });
+    const preview = this.cardResult(typeof result === "string" ? result : "", report);
+    if (preview && !this.handoffs.has(id)) this.handoffs.set(id, preview);
     this.emit(id, "subagent.finished", { status: state, label,
       mutated: label === "general_purpose" || this.mutatedSessions.size > 0,
-      ...extra, result: typeof result === "string" ? redactSignedUrls(result).slice(0, 32768) : "",
+      ...extra, result: preview,
       ...(report || this.observedLive.has(id) || this.display.value(id, "session_key") ? { details: this.display.details(id) } : {}) });
   }
 
