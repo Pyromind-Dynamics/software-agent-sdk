@@ -27,6 +27,47 @@ export function isReportReply(message: AssistantMessage, body: unknown, version:
       .some(match => match[1] === version);
 }
 
+// Only use fixed labels for missing display metadata. Never echo a path or
+// change the model's arguments, tool validation, or persisted Pi transcript.
+function readTitle(path: string): string {
+  if (path.startsWith("pi/terminal-output/")) return "查看工具输出";
+  if (path.startsWith("knowledge/nodes/")) {
+    const node = path.split("/")[2] ?? "";
+    if (node.startsWith("ModelTrainGRPO")) return "核对 GRPO 训练节点";
+    if (node.startsWith("GRPO")) return "核对 GRPO 训练参数";
+    if (node.startsWith("ModelTrainSFT")) return "核对 SFT 训练节点";
+    if (node.startsWith("RewardItem")) return "查看奖励函数参数";
+    if (node.startsWith("Reward")) return "核对奖励配置";
+    if (node.startsWith("ModelValidateReward")) return "查看奖励验证规则";
+    if (node.startsWith("DatasetConfigBuilderVision")) return "核对图像数据字段";
+    if (node.startsWith("Dataset")) return "核对数据集配置";
+    if (node.startsWith("Training")) return "核对训练参数";
+    if (node.startsWith("ModelConfig")) return "查看模型配置";
+    return "查阅工作流节点说明";
+  }
+  if (path.startsWith("knowledge/")) return "查阅平台文档";
+  if (path.startsWith(".agents/skills/")) {
+    const skill = path.split("/")[2];
+    if (skill === "training-resource-config") return "查看训练资源要求";
+    if (skill === "generate-workflow-dsl") return "查阅工作流配置规范";
+    if (skill === "workflow-execution") return "核对工作流提交要求";
+    if (skill === "inference-evaluation" || skill === "model-evaluation-preparation") return "查阅评测说明";
+    return "查阅操作指南";
+  }
+  if (/\.jsonl?$/i.test(path)) return "读取结构化数据";
+  if (/\.py$/i.test(path)) return "查看脚本内容";
+  if (/\.mdx?$/i.test(path)) return "查阅文档";
+  return "读取文件";
+}
+
+function displayReadArgs(raw: unknown): unknown {
+  if (!isRecord(raw)) return raw;
+  const args = raw.mode === "functions.read" && isRecord(raw.parameters) ? raw.parameters : raw;
+  if (typeof args.path !== "string" || !args.path ||
+      [raw.activity_title, args.activity_title].some(value => typeof value === "string" && value.trim())) return raw;
+  return { ...raw, activity_title: readTitle(args.path) };
+}
+
 export class PiEventNormalizer {
   private messageId: string | undefined;
   private commandId: string | undefined;
@@ -105,12 +146,14 @@ export class PiEventNormalizer {
         const callbackReply = preparation && !!this.taskId && /^(?:preparation-evidence|preparation-review):/.test(this.taskId);
         return this.endMessage(event.message, directReply, projectReply, callbackReply, source);
       }
-      case "tool_execution_start":
-        this.toolArguments.set(event.toolCallId, { args: sanitizeJson(event.args), turnId: this.turnId });
+      case "tool_execution_start": {
+        const args = sanitizeJson(source && event.toolName === "read" ? displayReadArgs(event.args) : event.args);
+        this.toolArguments.set(event.toolCallId, { args, turnId: this.turnId });
         return [this.make("tool.started", {
           ...(source ? { agent_role: source } : {}),
-          tool_call_id: event.toolCallId, tool_name: visibleToolName(event.toolName), arguments: sanitizeJson(event.args),
+          tool_call_id: event.toolCallId, tool_name: visibleToolName(event.toolName), arguments: args,
         })];
+      }
       case "tool_execution_update": return [this.make("tool.progress", {
         tool_call_id: event.toolCallId, tool_name: visibleToolName(event.toolName), ...resultPayload(event.partialResult),
       }, this.toolArguments.get(event.toolCallId)?.turnId ?? null)];

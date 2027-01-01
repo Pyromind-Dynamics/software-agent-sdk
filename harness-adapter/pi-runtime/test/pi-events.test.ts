@@ -3,6 +3,30 @@ import test from "node:test";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { PiEventNormalizer, sanitizeJson } from "../src/pi-events.js";
 
+test("EchoMind read events keep the same activity title from start to finish without changing raw calls", () => {
+  const normalizer = new PiEventNormalizer("s", "r");
+  for (const source of ["main", "platform", undefined] as const) {
+    for (const [args, title] of [
+      [{ path: "knowledge/nodes/ModelTrainGRPONode/demo.md" }, "核对 GRPO 训练节点"],
+      [{ path: ".agents/skills/training-resource-config/SKILL.md", activity_title: "  " }, "查看训练资源要求"],
+      [{ path: "/workspace/private-example/secret.py" }, "查看脚本内容"],
+      [{ path: "/workspace/private-example/key", activity_title: "核实训练数据" }, "核实训练数据"],
+      [{ mode: "functions.read", parameters: { path: "pi/terminal-output/result.txt" } }, "查看工具输出"],
+    ] as const) {
+      const raw = structuredClone(args);
+      const start = normalizer.translate({
+        type: "tool_execution_start", toolCallId: "r", toolName: "read", args,
+      } as AgentSessionEvent, false, false, false, source)[0]!;
+      const end = normalizer.translate({
+        type: "tool_execution_end", toolCallId: "r", toolName: "read", result: { content: [] }, isError: false,
+      } as AgentSessionEvent)[0]!;
+      assert.deepEqual(start.payload.arguments, source ? { ...raw, activity_title: title } : raw);
+      assert.deepEqual(end.payload.arguments, start.payload.arguments);
+      assert.deepEqual(args, raw);
+    }
+  }
+});
+
 test("event payloads redact credentials and normalize unsupported details", () => {
   assert.deepEqual(sanitizeJson({ cookie: "secret", nested: { api_key: "key" } }), { cookie: "[REDACTED]", nested: { api_key: "[REDACTED]" } });
 });
