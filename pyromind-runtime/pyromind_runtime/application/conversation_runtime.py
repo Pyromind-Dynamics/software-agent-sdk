@@ -10428,6 +10428,17 @@ class ConversationRuntime:
                         storage = factory(context)
                         delivery_snapshot = store.load_snapshot()
                         external_tasks = delivery_snapshot.external_tasks
+                        training_counters = None
+                        if (run.stage_snapshot or {}).get("kind") == "train":
+                            training_counters = await asyncio.to_thread(
+                                training_report_counters,
+                                run,
+                                delivery_snapshot,
+                                context.x_cluster,
+                                store.verify_task_correlation,
+                                self.checkpoint_evaluations,
+                                context.user_id,
+                            )
                         directories = platform_output_directories(run, external_tasks)
                         report = None
                         if (
@@ -10516,18 +10527,7 @@ class ConversationRuntime:
                                         row,
                                         directories,
                                         on_tool,
-                                        training_counters=await asyncio.to_thread(
-                                            training_report_counters,
-                                            run,
-                                            delivery_snapshot,
-                                            context.x_cluster,
-                                            store.verify_task_correlation,
-                                            self.checkpoint_evaluations,
-                                            context.user_id,
-                                        )
-                                        if (run.stage_snapshot or {}).get("kind")
-                                        == "train"
-                                        else None,
+                                        training_counters=training_counters,
                                         platform_task_statuses={
                                             platform_task.task_id: platform_task.status
                                             for platform_task in external_tasks
@@ -10579,6 +10579,7 @@ class ConversationRuntime:
                                         run, store.load_snapshot().external_tasks
                                     ),
                                     failed_output_dirs=failed_output_dirs,
+                                    training_counters=training_counters,
                                 )
                                 if report is not None:
                                     result["report_version_id"] = report.id
@@ -11780,6 +11781,8 @@ class ConversationRuntime:
                                 bound,
                                 project.cluster,
                                 store.verify_task_correlation,
+                                ledger,
+                                context.user_id,
                             )
                             + instruction
                         )

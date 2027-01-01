@@ -2892,3 +2892,84 @@ async def test_train_prefetch_scopes_model_metadata_to_current_output(verified):
             is_current=lambda: True,
         )
     storage.write.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["matching", "wrong_task", "wrong_model", "missing"])
+def test_model_only_training_report_binds_terminal_facts(tmp_path, mode):
+    context = RequestContext(user_id="owner")
+    snapshots = FileArtifactSnapshots(tmp_path / "storage")
+    versions = Versions(SQLiteVersionStore(tmp_path / "versions.db"), snapshots)
+    root = snapshots.user_root(context)
+    (root / "run/final_model").mkdir(parents=True)
+    (root / "run/final_model/config.json").write_text("{}")
+    model = "/workspace/run/final_model"
+    storage = Mock(spec=EvaluationStorage)
+    storage.list.side_effect = lambda path: {
+        p.name for p in snapshots.path(path, context).iterdir()
+    }
+    task = ExperimentTask.model_validate(
+        {
+            "id": "train",
+            "stage_id": "train",
+            "name": "Train",
+            "kind": "train_run",
+            "outputs": [{"name": "final_model", "kind": "model"}],
+        }
+    )
+    run = ExperimentExecutionView(
+        project_id="p",
+        plan_sequence=1,
+        stage_id="train",
+        stage_snapshot={"kind": "train"},
+        run_id="run",
+        task_id=task.id,
+        task_name=task.name,
+        role_id="main",
+        state="succeeded",
+        report_state="registering",
+        platform_task_id="4913",
+        execution_outputs={
+            "final_model": model
+            if mode != "wrong_model"
+            else "/workspace/other/final_model"
+        },
+    )
+    counters = {
+        "platform_task_id": "4913" if mode != "wrong_task" else "other",
+        "trainer_state": {"global_step": 2, "max_steps": 2, "epoch": 0.125},
+        "training_log_summary": {
+            "reward": {"mean": 0, "count": 2},
+            "loss": {"mean": 0.75, "count": 1},
+        },
+    }
+    row = {"verified_outputs": {"final_model": model}}
+    report = register_plan_delivery(
+        versions,
+        storage,
+        task,
+        run,
+        row,
+        "session",
+        context,
+        training_counters=counters if mode != "missing" else None,
+    )
+    document = json.loads(snapshots.read_text(snapshot_result(report), context))
+    storage.read.assert_not_called()
+    expected = (
+        {
+            "global_step": 2,
+            "max_steps": 2,
+            "epoch": 0.125,
+            "reward_logged_mean": 0,
+            "reward_log_count": 2,
+            "loss_logged_mean": 0.75,
+            "loss_log_count": 1,
+        }
+        if mode == "matching"
+        else {}
+    )
+    assert {m["label"]: m["value"] for m in document["metrics"]} == expected
+    again = register_plan_delivery(
+        versions, storage, task, run, row, "session", context
+    )
+    assert again.id == report.id

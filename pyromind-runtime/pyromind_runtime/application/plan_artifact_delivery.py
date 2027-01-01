@@ -165,6 +165,38 @@ def registered_plan_report_outputs(
     return outputs
 
 
+def _model_only_metrics(counters: Mapping) -> list[dict]:
+    """Describe logged values separately from step counts and Eval scores."""
+    metrics = []
+    state = counters.get("trainer_state") or {}
+    for key in ("global_step", "max_steps", "epoch", "save_steps", "train_batch_size"):
+        if key in state:
+            metrics.append(
+                dict(
+                    label=key,
+                    value=state[key],
+                    unit="number" if key == "epoch" else "count",
+                )
+            )
+    logs = counters.get("training_log_summary") or {}
+    for key in (
+        "loss",
+        "grad_norm",
+        "reward",
+        "reward_std",
+        "train_runtime",
+        "step_time",
+    ):
+        if entry := logs.get(key):
+            metrics.append(
+                dict(label=f"{key}_logged_mean", value=entry["mean"], unit="number")
+            )
+            metrics.append(
+                dict(label=f"{key}_log_count", value=entry["count"], unit="count")
+            )
+    return metrics
+
+
 def register_plan_delivery(
     versions: Versions,
     storage: EvaluationStorage,
@@ -176,6 +208,7 @@ def register_plan_delivery(
     *,
     platform_output_dirs: tuple[str, ...] = (),
     failed_output_dirs: tuple[str, ...] = (),
+    training_counters: JsonObject | None = None,
 ) -> ArtifactVersion:
     with stage_step(
         "delivery.registration_index", parent="delivery.register_artifacts"
@@ -248,6 +281,27 @@ def register_plan_delivery(
             require_schema_version=report_output is not None,
             freeze_attribution=True,
         )
+        # In a model-only task no report agent is invoked. Preserve explicit
+        # reports and legacy values. Only annotate the verified model itself.
+        if (
+            training_counters
+            and not report_output
+            and stage == "train"
+            and run.state == "succeeded"
+            and run.platform_task_id
+            and training_counters.get("platform_task_id") == run.platform_task_id
+            and kinds == {"final_model": "model"}
+            and set(paths) == {"final_model"}
+            and run.execution_outputs.get("final_model")
+            == f"/workspace{paths['final_model']}"
+            and document == {"metrics": []}
+        ):
+            document = _report_document(
+                {"metrics": _model_only_metrics(training_counters)},
+                stage,
+                paths,
+                strict=True,
+            )
 
     binding: JsonObject = {"plan_execution": [run.plan_sequence, run.run_id]}
     if (

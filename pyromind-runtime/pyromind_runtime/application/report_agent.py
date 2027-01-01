@@ -305,13 +305,17 @@ def training_review_notice(
     bound: set[str],
     cluster: str,
     verify: Callable[[TaskCorrelation], bool],
+    ledger: CheckpointEvaluationStore | None = None,
+    owner: str | None = None,
 ) -> str:
     """Attach recent trainer observations to Main without another tool round."""
     observations = []
     for run in reversed(snapshot.experiment_executions or ()):
         if run.run_id not in bound:
             continue
-        if counters := training_report_counters(run, snapshot, cluster, verify):
+        if counters := training_report_counters(
+            run, snapshot, cluster, verify, ledger, owner
+        ):
             observations.append(counters)
         if len(observations) == 2:
             break
