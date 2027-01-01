@@ -365,6 +365,39 @@ async def test_handoff_only_includes_current_registered_selection(dashboard_hand
         assert "init_replay" not in checkpoint_comparison_metrics(
             {**comparison, **changed}
         )
+    aggregate = {
+        "micro_precision": 0.82,
+        "micro_recall": 0.68,
+        "tp": 122,
+        "fp": 27,
+        "fn": 57,
+        "format_error_count": 0,
+        "per_class": {"pin-hole": {"precision": 0.7, "recall": 0.7, "f1": 0.7}},
+    }
+    measured = {
+        **winner,
+        **proof,
+        "metrics": {
+            **winner["metrics"],
+            **aggregate,
+            "mean_sample_f1": 1.6,
+            "format_error_line_count": True,
+            "raw": "private",
+        },
+    }
+    full = {**comparison, "reports": [measured]}
+    assert evidence(raw=full)["detection_metrics"] == aggregate
+    assert checkpoint_comparison_metrics(full)["detection_metrics"] == aggregate
+    assert "detection_metrics" not in checkpoint_comparison_metrics(
+        {**full, "failed_steps": [3]}
+    )
+    for invalid in (
+        {"bad/label": {}},
+        {"good": {"precision": 0, "recall": 1, "f1": -1}},
+        {str(i): {} for i in range(13)},
+    ):
+        measured["metrics"]["per_class"] = invalid
+        assert "per_class" not in evidence(raw=full)["detection_metrics"]
     assert evidence(raw=comparison)["init_replay"] == {
         "init_value": 0.0,
         "selected_value": 0.74386,

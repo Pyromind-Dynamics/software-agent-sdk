@@ -237,7 +237,50 @@ def checkpoint_comparison_metrics(body: dict) -> dict:
         ):
             result["init_replay"] = facts["init_replay"]
             result["run_id"] = facts["run_id"]
+            if "detection_metrics" in facts:
+                result["detection_metrics"] = facts["detection_metrics"]
     return result
+
+
+def _detection_metrics(metrics: dict) -> dict:
+    """Keep the winner's aggregate evidence bounded; exclude rows and free text."""
+    if (
+        type(metrics.get("micro_f1")) not in (int, float)
+        or not 0 <= metrics["micro_f1"] <= 1
+    ):
+        return {}
+
+    def ratios(row: dict, names: tuple[str, ...]) -> dict:
+        return {
+            name: value
+            for name in names
+            if isinstance(value := row.get(name), (float, int))
+            and not isinstance(value, bool)
+            and 0 <= value <= 1
+        }
+
+    details = ratios(metrics, ("micro_precision", "micro_recall", "mean_sample_f1"))
+    for key in ("tp", "fp", "fn", "format_error_count", "format_error_line_count"):
+        if type(value := metrics.get(key)) is int and 0 <= value < 2**63:
+            details[key] = value
+    classes = metrics.get("per_class")
+    if isinstance(classes, dict) and 0 < len(classes) <= 12:
+        per_class = {}
+        for label, row in classes.items():
+            if (
+                not isinstance(label, str)
+                or not 1 <= len(label) <= 32
+                or not all(char.isalnum() or char in "-_" for char in label)
+                or not isinstance(row, dict)
+            ):
+                break
+            scores = ratios(row, ("precision", "recall", "f1"))
+            if len(scores) != 3:
+                break
+            per_class[label] = scores
+        else:
+            details["per_class"] = per_class
+    return details
 
 
 def _selection_facts(body: dict, step: int, model: str) -> dict | None:
@@ -277,6 +320,12 @@ def _selection_facts(body: dict, step: int, model: str) -> dict | None:
         }
     if replay := init_replay_comparison(body.get("baseline"), winner, order):
         facts["init_replay"] = replay
+        if (
+            replay.get("metric") == "micro_f1"
+            and isinstance(metrics, dict)
+            and (details := _detection_metrics(metrics))
+        ):
+            facts["detection_metrics"] = details
     if type(identity.get("run_id")) is int:
         facts["run_id"] = identity["run_id"]
     return facts
@@ -710,7 +759,10 @@ def ready_plan_continuation(
             "where needed. Reuse verified metrics and the Init comparison from "
             "the reports. checkpoint_comparison.init_replay, when present, "
             "already verifies the scorer, dataset and sample IDs for both "
-            "values. Use the registered comparison directly. Do not rescore "
+            "values. Reuse detection_metrics when present for the selected "
+            "model's counts, precision, recall and class scores. Only read "
+            "predictions for missing evidence such as paired examples. "
+            "Use the registered comparison directly. Do not rescore "
             "or rehash files solely to confirm it. Workflow timings include "
             "scheduling, execution and "
             "detection. Never add overlapping evaluation time or call these GPU "
