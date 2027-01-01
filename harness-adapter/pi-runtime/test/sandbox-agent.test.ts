@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { PiAgentRuntime } from "../src/agent-runtime.js";
@@ -55,6 +55,13 @@ test("agent endpoint uses SDK exec for commands and chunked binary files without
   assert.deepEqual(await runtime.handle("execution.read", { path, limit: 65537 }), { content });
   assert.deepEqual(calls.slice(3), ["sandbox.ensure", "sandbox.exec"]);
   await assert.rejects(runtime.handle("execution.read", { path, limit: 65536 }), /size limit/);
+  const read = (path: string) => runtime.handle("execution.read", { path, limit: 32 });
+  calls.length = 0;
+  await assert.rejects(read("public_data/a 'quoted'/new.txt"), { code: "ENOENT" });
+  assert.deepEqual(calls, ["sandbox.exec"]);
+  await assert.rejects(read(path + "/child"), /sandbox read failed/);
+  await symlink("missing-target", join(workspace, "public_data/dangling"));
+  await assert.rejects(read("public_data/dangling"), /sandbox read failed/);
   await runtime.handle("execution.write", { path, content: "" });
   assert.deepEqual(await runtime.handle("execution.read", { path, limit: 1 }), { content: "" });
   const run = await runtime.handle("execution.run", {

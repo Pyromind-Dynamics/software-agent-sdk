@@ -185,12 +185,24 @@ function quote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+// Keep successful reads on the head fast path. On failure verify absence
+// inside the same sandbox execution. A generic non-zero status, permission
+// error, non-directory parent or dangling final symlink is not proof of ENOENT.
+const CHECK_MISSING = `import os, sys
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    sys.exit(44)
+except OSError:
+    pass
+sys.exit(1)`;
+
 export async function readAgentFile(
   endpoints: SandboxEndpointSession, endpoint: AgentEndpoint, path: string, limit: number, signal?: AbortSignal,
 ): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
-  const command = `head -c ${limit + 1} < ${quote(path)} 2>/dev/null`;
+  const command = `head -c ${limit + 1} 2>/dev/null < ${quote(path)} || python3 -I -S -c ${quote(CHECK_MISSING)} ${quote(path)}`;
   const result = await endpoint.agent.exec(endpoints, endpoint, command, endpoint.workspacePath, {
     signal,
     onData: (bytes) => {
@@ -198,6 +210,9 @@ export async function readAgentFile(
       if (size <= limit) chunks.push(bytes);
     },
   });
+  if (result.exitCode === 44 && size === 0) {
+    throw Object.assign(new Error(`File not found: ${path}`), { code: "ENOENT" });
+  }
   if (result.exitCode !== 0) throw new Error(`sandbox read failed (${result.exitCode}): ${path}`);
   if (size > limit) throw new Error("file exceeds size limit");
   return Buffer.concat(chunks);
