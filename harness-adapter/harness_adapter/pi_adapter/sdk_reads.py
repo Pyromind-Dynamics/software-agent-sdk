@@ -86,13 +86,13 @@ class Query(BaseModel):
     names: list[Name] = Field(
         default_factory=list,
         max_length=16,
-        description="get_node_info only. Studio DSL node types, never with query. "
+        description="get_node_info only. Studio DSL node types. Optional with query. "
         "For plan task IDs, stage names or blockers use operation=context alone.",
     )
     query: Search | None = Field(
         default=None,
         description="get_node_info only. Search by node name, category, input "
-        "field or keyword. Omit names. Use * to browse, context for plan tasks.",
+        "field or keyword. Add names for schemas. Use * to browse, context for tasks.",
     )
     offset: int = Field(
         default=0, ge=0, le=100000, description="Next offset for a node search only."
@@ -131,8 +131,8 @@ class Query(BaseModel):
         ):
             raise ValueError("Receipt lookups require the original signed out_id")
         if self.operation == "get_node_info":
-            if bool(self.names) == bool(self.query):
-                raise ValueError("Provide either names or a search query")
+            if not self.names and not self.query:
+                raise ValueError("Provide names, a search query, or both")
         elif self.names or self.query:
             raise ValueError("Specify names or query for get_node_info only")
         if self.offset and not self.query:
@@ -168,7 +168,7 @@ TOOLS = {
         "test status in test_attempts and available verified "
         "checkpoint timings in ms. Use attempts[].id "
         "as attempt_id for run_checkpoint_eval inspect. get_node_info accepts "
-        "query for discovery or names for schemas. For uncertain submissions "
+        "query for discovery, names for schemas, or both. For uncertain submissions "
         "only, list_tasks_by_out_id/list_jobs "
         "require the original signed out_id. For managed echomind-eval-* keys use "
         "checkpoint_status. A missing receipt or failed query "
@@ -546,17 +546,20 @@ def _trainer_stats(log: str) -> dict[str, float]:
 def read_platform(client: PyroMindAPIClient, request: Query) -> dict[str, Any]:
     if request.operation == "get_node_info":
         if request.query:
-            return _search_nodes(
-                client.studio.get_node_info(), request.query, request.offset
-            )
-        nodes = client.studio.get_node_info(",".join(request.names))
-        lookup: dict[str, Any] = {
-            "nodes": {k: nodes[k] for k in request.names if k in nodes}
-        }
+            # One user-scoped catalog read supports both a bounded search page
+            # and exact schemas. Never include schemas for other matches.
+            nodes = client.studio.get_node_info()
+            lookup = _search_nodes(nodes, request.query, request.offset)
+            if not request.names:
+                return lookup
+        else:
+            nodes = client.studio.get_node_info(",".join(request.names))
+            lookup = {}
+        lookup["nodes"] = {k: nodes[k] for k in request.names if k in nodes}
         if missing := [k for k in request.names if k not in nodes]:
             lookup["missing_names"] = missing
             lookup["next_action"] = (
-                "Search get_node_info with query instead of names. "
+                "Check matches or search get_node_info with query. "
                 "Use the returned name, not display_name, for the schema."
             )
         return lookup

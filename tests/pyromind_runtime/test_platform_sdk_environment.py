@@ -2888,8 +2888,8 @@ async def test_sdk_queries_reauthorize_and_only_join_inflight(
     assert (await call(operation="create"))["is_error"]
     assert (await call(operation="get_task", task_id="../foreign"))["is_error"]
     assert (await call(operation="context", query="*"))["is_error"]
-    mixed = await call(operation="get_node_info", names=["A"], query="*")
-    assert mixed["is_error"] and "query" in mixed["content"][0]["text"]
+    empty = await call(operation="get_node_info")
+    assert empty["is_error"] and "query" in empty["content"][0]["text"]
     assert not (await call(operation="context"))["is_error"]
     mock.assert_not_called()
     args = {"operation": "get_task", "task_id": "owned"}
@@ -3020,6 +3020,16 @@ def test_node_lookup_uses_visible_names_and_separates_search_from_details(
     assert list(details["nodes"]) == ["ModelTrainSFTNode"]
     assert details["missing_names"] == ["CustomCommandGPUNode"]
     assert lookup(query="not_in_catalog")["total"] == 0
+    client.studio.get_node_info.reset_mock()
+    joint = lookup(query="命令", names=["ModelTrainSFTNode", "UnknownNode"])
+    client.studio.get_node_info.assert_called_once_with()
+    assert joint["matches"] == results["matches"]
+    assert joint["nodes"] == details["nodes"]
+    assert joint["missing_names"] == ["UnknownNode"]
+    assert "large" not in str(joint)
+    page = lookup(query="*", names=["ModelTrainSFTNode"], offset=1)
+    assert page["matches"] == lookup(query="*", offset=1)["matches"]
+    assert page["nodes"] == details["nodes"]
 
 
 async def test_grpo_reader_callback_exposes_only_task_metrics(
@@ -3959,9 +3969,9 @@ async def test_focused_task_resolution_and_shadow(read_session, monkeypatch, cap
     assert "get_task" not in specs["sdk_query"]["properties"]["operation"]["enum"]
     fields = specs["sdk_query"]["properties"]
     assert "get_node_info only" in fields["names"]["description"]
-    assert "never with query" in fields["names"]["description"]
+    assert "Optional with query" in fields["names"]["description"]
     assert "operation=context" in fields["names"]["description"]
-    assert "Omit names" in fields["query"]["description"]
+    assert "Add names for schemas" in fields["query"]["description"]
     assert "signed receipt" in fields["out_id"]["description"]
     invalid = await adapter._runner_request(
         session,

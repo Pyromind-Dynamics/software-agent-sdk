@@ -8205,7 +8205,7 @@ class PiAdapter:
                         "For source=true use symbols alone or a single exact query."
                     )
                 elif arguments.get("operation") == "get_node_info":
-                    hint = "Use query for discovery or names for schemas. Choose one."
+                    hint = "Provide query, names, or both for node lookup."
                 elif arguments.get("operation") in ("context", "checkpoint_status"):
                     hint = "Pass only operation. Omit names, task_id and out_id."
             elif self._read_cohort(session) == "focused":
