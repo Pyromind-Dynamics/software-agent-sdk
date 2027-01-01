@@ -495,7 +495,9 @@ def checkpoint_quality_notice(rows: list[dict], training_runs: set[str]) -> str:
         return ""
     return (
         "Verified checkpoint results by run_id. Distinguish inference failures "
-        "from output format errors. Use the approved scorer unchanged. "
+        "from output format errors. Label units explicitly. Never compare "
+        "unparsed lines or individual anomalies with affected sample counts. "
+        "Omit an unverified count. Use the approved scorer unchanged. "
         "Raw prediction is model text, not necessarily JSON. Only inspect "
         "samples for unresolved questions. Guard parsing per sample. "
         + json.dumps(quality[-12:])

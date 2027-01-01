@@ -1296,6 +1296,9 @@ def test_iteration_quality_uses_bound_counts_only():
         "receipt": receipt,
     }
     result = checkpoint_quality_notice([row], {"train"})
+    assert (
+        "unparsed lines or individual anomalies with affected sample counts" in result
+    )
     assert '"format_error_count": 16' in result
     assert '"num_inference_failures": 0' in result
     assert "private" not in result
