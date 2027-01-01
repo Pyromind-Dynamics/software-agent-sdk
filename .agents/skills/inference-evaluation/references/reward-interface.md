@@ -22,7 +22,15 @@
 from pyromind_common.platform.rule_reward import check_rule_reward
 # 文本标注可直接作为正确回答时，挑选回答 a 只匹配第一条的两个真实标签。
 a, b = first_row["gt"], second_row["gt"]
-check_rule_reward(reward, [a, a], [{"gt": a}, {"gt": b}])
+# reward 是同时定义 score_case 和 studio_reward 的模块或对象。
+cases = [{"gt": a}, {"gt": b}]
+check_rule_reward(reward, [a, a], cases)
+```
+
+如果训练脚本只定义了接收 `ground_truth` 的批量函数，需显式提供独立的逐条评分函数 `score_case(case, text)`。它应使用已核验的评分逻辑，直接比较 `case["gt"]` 和回答，不能调用待测的批量入口。用下面的调用替换上例最后一行。
+
+```python
+check_rule_reward(business_reward, [a, a], cases, score_case=score_case)
 ```
 
 此检查覆盖逐条、批次、双侧逆序、单侧错位、assistant 文本和单个 text 块。另验异常输入。仅适用于直接支持这三种回答形式的确定性回调，勿用于模型 Judge。

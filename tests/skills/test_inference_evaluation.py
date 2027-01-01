@@ -3231,3 +3231,34 @@ def test_reward_batch_with_repeated_labels_and_mixed_messages():
     ):
         with pytest.raises(ValueError, match="assistant"):
             check_rule_reward(Rule(), [invalid, "a"], [labels[0], labels[2]])
+
+
+def test_rule_reward_checks_standalone_entry_against_independent_oracle():
+    from pyromind_common.platform.rule_reward import check_rule_reward
+
+    def per_case(case, text):
+        return float(case["gt"] == text)
+
+    def entry(completions, *, ground_truth):
+        values = []
+        for item, gt in zip(completions, ground_truth, strict=True):
+            if isinstance(item, list):
+                item = item[0]["content"]
+            if isinstance(item, list):
+                item = item[0]["text"]
+            values.append(float(item == gt))
+        return values
+
+    texts = ["A", "A"]
+    labels = [{"gt": "A"}, {"gt": "B"}]
+    check_rule_reward(entry, texts, labels, score_case=per_case)
+    with pytest.raises(ValueError, match="score_case="):
+        check_rule_reward(entry, texts, labels)
+    with pytest.raises(ValueError, match="cases with gt"):
+        check_rule_reward(entry, texts, [{}, {}], score_case=per_case)
+
+    def wrong(completions, *, ground_truth):
+        return entry(completions, ground_truth=ground_truth[::-1])
+
+    with pytest.raises(ValueError, match="expected"):
+        check_rule_reward(wrong, texts, labels, score_case=per_case)

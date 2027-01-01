@@ -97,7 +97,7 @@ assert business_reward(completions, ground_truth=labels) == expected
 assert business_reward(completions, gt=labels) == expected
 ```
 
-- 上面的入口测试检查消息格式。如果另用 [check_rule_reward](../../inference-evaluation/references/reward-interface.md) 检查逐条配对，请使用两种标签使同一回答得到不同分数。单标签批次无法验证标签错位。
+- 上面的入口测试检查消息格式。如果另用 [check_rule_reward](../../inference-evaluation/references/reward-interface.md) 检查逐条配对，请使用两种标签使同一回答得到不同分数。单标签批次无法验证标签错位。对独立批量函数使用 `check_rule_reward(business_reward, [a, a], [{"gt": a}, {"gt": b}], score_case=score_case)`，其中 `score_case(case, text)` 按已核验规则独立评分。
 - 标签可由第二个位置参数、`ground_truth` 或清单列 `gt` 传入。缺失或数量不符时中止核查，
   避免用空串填充或静默截断。不要强制要求 `ground_truths` 参数。
 - 规则评分保持确定性；使用模型 Judge 时沿用已复核的模型、规则和调用配置。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from math import isclose, isfinite
 from typing import Any
 
@@ -38,15 +39,43 @@ def _response_text(response: Any) -> str:
     raise ValueError("Provide strings or one assistant message with one text block")
 
 
-def check_rule_reward(reward: Any, texts: list[Any], cases: list[dict]) -> None:
-    """Verify only deterministic callbacks. No model calls or dataset changes."""
+def check_rule_reward(
+    reward: Any,
+    texts: list[Any],
+    cases: list[dict],
+    *,
+    score_case: Callable[[dict, str], Any] | None = None,
+) -> None:
+    """Check a reward module, or a ground_truth batch function with an oracle."""
+    if score_case is None:
+        oracle = getattr(reward, "score_case", None)
+        studio = getattr(reward, "studio_reward", None)
+        if not callable(oracle) or not callable(studio):
+            raise ValueError(
+                "Pass a module with score_case and studio_reward. For a standalone "
+                "batch function accepting ground_truth, also pass "
+                "score_case=your_per_case_scorer (case, text)."
+            )
+        batch = studio
+    else:
+        if (
+            not callable(reward)
+            or not callable(score_case)
+            or any(not isinstance(case, dict) or "gt" not in case for case in cases)
+        ):
+            raise ValueError("Expected a batch function, a scorer and cases with gt")
+        oracle = score_case
+
+        def batch(completions, labels):
+            return reward(completions, ground_truth=[case["gt"] for case in labels])
+
     if len(texts) < 2 or len(texts) != len(cases):
         raise ValueError("Provide at least two aligned responses and cases")
     original = texts
     texts = [_response_text(item) for item in original]
 
     def verify(label, completions, labels, expected):
-        actual = reward.studio_reward(completions, labels)
+        actual = batch(completions, labels)
         if not isinstance(actual, list) or len(actual) != len(expected):
             raise ValueError(f"{label}: expected {len(expected)} rewards")
         for i, (value, target) in enumerate(zip(actual, expected, strict=True)):
@@ -55,9 +84,7 @@ def check_rule_reward(reward: Any, texts: list[Any], cases: list[dict]) -> None:
             ):
                 raise ValueError(f"{label} row {i}: expected {target}, got {value!r}")
 
-    expected = [
-        _score(reward.score_case(c, t)) for c, t in zip(cases, texts, strict=True)
-    ]
+    expected = [_score(oracle(c, t)) for c, t in zip(cases, texts, strict=True)]
     if original != texts:
         verify("supplied batch", original, cases, expected)
     verify("text", texts, cases, expected)
@@ -67,9 +94,7 @@ def check_rule_reward(reward: Any, texts: list[Any], cases: list[dict]) -> None:
     paired = expected
     for shift in dict.fromkeys((1, len(cases) // 2, len(cases) - 1)):
         shifted = cases[shift:] + cases[:shift]
-        paired = [
-            _score(reward.score_case(c, t)) for c, t in zip(shifted, texts, strict=True)
-        ]
+        paired = [_score(oracle(c, t)) for c, t in zip(shifted, texts, strict=True)]
         verify("shift labels", texts, shifted, paired)
         if expected != paired:
             break
