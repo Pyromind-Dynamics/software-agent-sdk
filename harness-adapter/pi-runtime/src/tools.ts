@@ -636,6 +636,11 @@ function preparePlanArguments(args: unknown, iteration: boolean): unknown {
     delete outer[key];
   }
   if (!Array.isArray(plan.tasks)) return nestedMethod ? { ...outer, plan } : decoded;
+  // Some model clients serialize an empty map as []. Only the empty
+  // collection is equivalent to the schema default, never a list of links.
+  if (Array.isArray(plan.stage_executions) && plan.stage_executions.length === 0) {
+    plan.stage_executions = {};
+  }
   // stage_executions holds optional display links, not task dependencies.
   // Previous-stage receipts stay on the old plan when the stage is absent.
   if (iteration && Array.isArray(plan.stages) && plan.stages.length &&

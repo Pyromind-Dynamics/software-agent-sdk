@@ -789,6 +789,22 @@ test("normalize an explicit nested training method without inferring routing or 
   }
 });
 
+test("normalize only empty stage link lists before plan schema validation", () => {
+  for (const name of ["set_preparation_plan", "set_iteration_plan", "plan_validate"]) {
+    const prepare = businessTool({} as JsonlRpcPeer,
+      { name, description: "", inputSchema: {} }).prepareArguments!;
+    const plan = {tasks: [{id: "train"}], stages: [{id: "rl"}], stage_executions: []};
+    const expected = {plan: {...plan, stage_executions: {}}};
+    assert.deepEqual(prepare({plan}), expected);
+    assert.deepEqual(prepare({plan: JSON.stringify(plan)}), expected);
+    assert.deepEqual(plan.stage_executions, []);
+    for (const stage_executions of [null, ["train"], [{}], "rl"]) {
+      const raw = {plan: {...plan, stage_executions}};
+      assert.deepEqual(prepare(structuredClone(raw)), raw);
+    }
+  }
+});
+
 test("iteration drops stale display links without rewriting receipts or dependencies", () => {
   const prepare = (name: string) => businessTool({} as JsonlRpcPeer,
     { name, description: "", inputSchema: {} }).prepareArguments!;
