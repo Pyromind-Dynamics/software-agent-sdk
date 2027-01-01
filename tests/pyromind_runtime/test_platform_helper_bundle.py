@@ -99,6 +99,15 @@ assert Path(pyromind_common.__file__).resolve().is_relative_to(root)
 for name in json.loads(sys.argv[1]):
     module = importlib.import_module(name)
     assert Path(module.__file__).resolve().is_relative_to(root), name
+# The lazy parser import must work in the installed wheel, without Host files.
+from pyromind_common.platform.rule_reward import numbered_xyxy_reward_source
+reward = {}
+exec(numbered_xyxy_reward_source(
+    ["open", "short"], no_defect="无缺陷模板", iou_threshold=0.5,
+), reward)
+label = "0. open xyxy=[1.00, 2.00, 25.00, 32.00]"
+other = label.replace("open", "short")
+assert reward["business_reward"]([label, label], [label, other]) == [1.0, 0.0]
 source = {"name": "installed", "execution_argos": []}
 prepared = workflows.prepare_debug_workflow(source)
 assert prepared["execution_argos"] == [{"execution_mode": "test"}]
