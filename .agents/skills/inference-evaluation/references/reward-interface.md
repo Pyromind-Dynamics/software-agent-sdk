@@ -40,3 +40,15 @@ check_rule_reward(business_reward, [a, a], cases, score_case=score_case)
 此检查覆盖逐条、批次、双侧逆序、单侧错位、assistant 文本和单个 text 块。另验异常输入。仅适用于直接支持这三种回答形式的确定性回调，勿用于模型 Judge。
 
 构造批次只能验证函数接口。实际 reader 的字段、采样展开和多图顺序可在获准的训练或试跑中核实。单独检查 GRPO reader 的参数见[独立读取检查](../../workflow-execution/references/submission-context.md#grpo-独立读取检查)。
+
+## 编号像素框的逐样本 F1
+
+仅当规则为整像素、编号从 0 或 1 开始的 `0. 类别 xyxy=[x1, y1, x2, y2]`，同类框按 IoU 降序贪心一对一、阈值含等号且空分母记零时使用。先核对数据中的类别拼写、无缺陷回答和批准的阈值。此规则和最大匹配数不同。
+
+```python
+from pyromind_common.platform.rule_reward import numbered_xyxy_reward_source
+
+source = numbered_xyxy_reward_source(classes, no_defect=no_defect, iou_threshold=threshold)
+```
+
+将源码保存到会话目录下的全新文件。在本地导入该模块，用 `check_rule_reward` 验证后选用同文件的 `business_reward` 作为自定义训练入口。模块提供 `studio_reward` 和 `score_case({"gt": label}, prediction)`。在基线和候选评测中按同一规则累计 tp、fp、fn 后计算全局 F1。分别累计 format_error_samples 和 format_error_lines。真值无法解析时先核对格式，不能用预测结果替代真值。

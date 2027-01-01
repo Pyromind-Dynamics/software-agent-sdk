@@ -3262,3 +3262,54 @@ def test_rule_reward_checks_standalone_entry_against_independent_oracle():
 
     with pytest.raises(ValueError, match="expected"):
         check_rule_reward(wrong, texts, labels, score_case=per_case)
+
+
+def test_numbered_xyxy_source_is_standalone_and_uses_descending_iou(tmp_path):
+    from pyromind_common.platform.rule_reward import (
+        check_rule_reward,
+        numbered_xyxy_reward_source,
+    )
+
+    source = numbered_xyxy_reward_source(
+        ["A", "B"], no_defect="none", iou_threshold=0.5
+    )
+    assert "pyromind_common" not in source
+    path = tmp_path / "reward.py"
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location("reward_test", path)
+    assert spec and spec.loader
+    rule = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rule)
+    a = "0. A xyxy=[0.00, 0, 10, 10]"
+    b = a.replace("A", "B")
+    half = "0. A xyxy=[0, 0, 5, 10]"
+    miss = "0. A xyxy=[0, 0, 4, 10]"
+    labels = [{"gt": a}, {"gt": b}]
+    check_rule_reward(rule, [a, a], labels)
+    check_rule_reward(rule.business_reward, [a, a], labels, score_case=rule.score_case)
+    assert rule.business_reward([a, a, half, miss, "none"], gt=[a, b, a, a, a]) == [
+        1,
+        0,
+        1,
+        0,
+        0,
+    ]
+    duplicate = a + "\n" + a.replace("0.", "1.", 1)
+    result = rule.score_case(labels[0], duplicate)
+    assert (result["tp"], result["fp"], result["fn"]) == (1, 1, 0)
+    # The exact pair must win even though a maximum-cardinality matching
+    # can take both half-overlapping edges.
+    target = a + "\n1. A xyxy=[0, 0, 5, 10]"
+    pred = "0. A xyxy=[5, 0, 10, 10]\n1. A xyxy=[0, 0, 10, 10]"
+    assert rule.score_case({"gt": target}, pred)["tp"] == 1
+    result = rule.score_case(labels[0], "invalid\ninvalid")
+    assert result["format_error_samples"] == 1 and result["format_error_lines"] == 2
+    with pytest.raises(ValueError, match="Invalid reference"):
+        rule.score_case({"gt": "invalid"}, a)
+    with pytest.raises(ValueError, match="Conflicting"):
+        rule.business_reward([a], gt=[b], ground_truth=[a])
+    with pytest.raises(ValueError):
+        rule.business_reward([a], gt=[])
+    for cutoff in (0, 1.1, float("nan"), True):
+        with pytest.raises(ValueError):
+            numbered_xyxy_reward_source(["A"], no_defect="none", iou_threshold=cutoff)

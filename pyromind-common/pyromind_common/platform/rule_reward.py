@@ -110,3 +110,97 @@ def check_rule_reward(
             "where the same answer a scores differently for labels a and b. "
             "Keep real rewards unchanged."
         )
+
+
+def _greedy_counts(targets, predictions, threshold):
+    """Descending IoU with stable target, prediction order at ties."""
+    from fractions import Fraction
+
+    cutoff = Fraction(str(threshold))
+    pairs = []
+    for i, (label, x1, y1, x2, y2) in enumerate(targets):
+        for j, (other, u1, v1, u2, v2) in enumerate(predictions):
+            if label != other:
+                continue
+            width = min(x2, u2) - max(x1, u1)
+            height = min(y2, v2) - max(y1, v1)
+            if width <= 0 or height <= 0:
+                continue
+            area = width * height
+            union = (x2 - x1) * (y2 - y1) + (u2 - u1) * (v2 - v1) - area
+            iou = Fraction(area, union)
+            if iou >= cutoff:
+                pairs.append((-iou, i, j))
+    matched, used = set(), set()
+    for _, i, j in sorted(pairs):
+        if i not in matched and j not in used:
+            matched.add(i)
+            used.add(j)
+    return len(matched), len(predictions) - len(used), len(targets) - len(matched)
+
+
+def numbered_xyxy_reward_source(
+    classes: list[str], *, no_defect: str, iou_threshold: float
+) -> str:
+    """Standalone greedy F1 callbacks for the approved numbered whole-pixel format."""
+    from inspect import getsource
+
+    from pyromind_common.platform.evaluation_dataset_loader import (
+        echomind_parse_numbered_xyxy,
+    )
+
+    if (
+        type(classes) is not list
+        or not classes
+        or not all(type(c) is str and c.strip() for c in classes)
+        or len(set(classes)) != len(classes)
+        or type(no_defect) is not str
+        or not no_defect.strip()
+        or type(iou_threshold) not in (int, float)
+        or not 0 < iou_threshold <= 1
+    ):
+        raise ValueError("Specify unique classes, a no-defect answer and 0 < IoU <= 1")
+    return "\n\n".join(
+        (
+            "from typing import Any",
+            f"CLASSES = {classes!r}\nNO_DEFECT = {no_defect!r}\n"
+            f"IOU = {iou_threshold!r}",
+            getsource(echomind_parse_numbered_xyxy),
+            getsource(_greedy_counts),
+            getsource(_response_text),
+            _XYXY_ENTRY,
+        )
+    )
+
+
+_XYXY_ENTRY = """
+def score_case(case, response):
+    targets, _, invalid = echomind_parse_numbered_xyxy(case["gt"], CLASSES, NO_DEFECT)
+    if invalid:
+        raise ValueError("Invalid reference boxes")
+    predictions, _, errors = echomind_parse_numbered_xyxy(
+        _response_text(response), CLASSES, NO_DEFECT
+    )
+    tp, fp, fn = _greedy_counts(targets, predictions, IOU)
+    denom = 2 * tp + fp + fn
+    return dict(overall_score=2 * tp / denom if denom else 0.0,
+                tp=tp, fp=fp, fn=fn, format_error_lines=len(errors),
+                format_error_samples=int(bool(errors)))
+
+
+def studio_reward(completions, cases):
+    return [score_case(case, answer)["overall_score"]
+            for answer, case in zip(completions, cases, strict=True)]
+
+
+def business_reward(completions, ground_truth=None, **kwargs):
+    gt = kwargs.get("gt")
+    if gt is not None and ground_truth is not None and gt != ground_truth:
+        raise ValueError("Conflicting ground_truth and gt labels")
+    labels = gt if ground_truth is None else ground_truth
+    if not isinstance(labels, (list, tuple)) or not all(
+        isinstance(x, str) for x in labels
+    ):
+        raise ValueError("Expected text labels")
+    return studio_reward(completions, [{"gt": label} for label in labels])
+"""
