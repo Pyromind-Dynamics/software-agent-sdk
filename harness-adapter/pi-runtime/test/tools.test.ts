@@ -222,7 +222,12 @@ test("workspace write and edit results report mutations while reads do not", asy
   assert.equal(typeof edited.details.diff, "string");
   assert.match(JSON.stringify(read.parameters), /activity_title/);
   assert.doesNotMatch(JSON.stringify(write.parameters), /activity_title/);
-  const observed = await read.execute("read", { path, activity_title: "核对工作流" });
+  const raw = { path, activity_title: "核对工作流" };
+  const input = read.prepareArguments!(raw);
+  assert.deepEqual(input, { path });
+  assert.equal(raw.activity_title, "核对工作流");
+  assert.deepEqual(read.prepareArguments!({ path, offset: 2, limit: 4, activity_title: 42 }), { path, offset: 2, limit: 4 });
+  const observed = await read.execute("read", input);
   assert.doesNotMatch(JSON.stringify(observed), /核对工作流/);
   assert.equal(observed.details?.workspace_changed, undefined);
   assert.equal(persisted.toString(), "after");

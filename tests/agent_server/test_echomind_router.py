@@ -9,6 +9,7 @@ from pyromind_agent_server.agent_profiles.echomind_manager import (
     ECHOMIND_MANAGER_DEVELOPMENT_SKILLS,
     ECHOMIND_MANAGER_DEVELOPMENT_TOOLS,
     ECHOMIND_MANAGER_PROFILE,
+    ECHOMIND_PREPARATION_PROMPT,
     ECHOMIND_SESSION_RELAY,
 )
 from pyromind_agent_server.api import echomind_observations
@@ -151,6 +152,8 @@ def test_echomind_manager_planning_and_development_capabilities_are_explicit():
         "workflow-execution",
     )
     assert ECHOMIND_MANAGER_PROFILE.usage_id == "echomind-manager"
+    for prompt in (ECHOMIND_SESSION_RELAY.system_prompt, ECHOMIND_PREPARATION_PROMPT):
+        assert "read and terminal call a short activity_title" in prompt
     guidance = ECHOMIND_SESSION_RELAY.preparation_instructions
     assert guidance and "disabled rl_after_sft" in guidance
     assert "separate UI confirmation" in guidance

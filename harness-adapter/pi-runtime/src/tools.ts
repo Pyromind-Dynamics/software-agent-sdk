@@ -44,7 +44,7 @@ import {
 } from "./workspace-policy.js";
 
 import type { ExecutionAccess } from "./workflow-execution.js";
-import { createTerminalTool, type TerminalEnvironmentProvider } from "./terminal-tool.js";
+import { activityTitleParameter, createTerminalTool, type TerminalEnvironmentProvider, withoutActivityTitle } from "./terminal-tool.js";
 import { platformSdkNetworkDomains, platformSdkReadRoots } from "./sdk-environment.js";
 import { bounded } from "./terminal-channel.js";
 
@@ -499,15 +499,18 @@ function bindPathTool(
   if (isRecord(parameters.properties) && isRecord(parameters.properties.path)) {
     parameters.properties.path.description = pathScope;
     if (operation === "read") {
-      parameters.properties.activity_title = {
-        type: "string",
-        description: "Name the purpose of this read in the user's language, e.g. 核对 SFT 训练参数. Omit paths and secrets.",
-      };
+      parameters.properties.activity_title = activityTitleParameter;
     }
   }
   return {
     ...tool,
     parameters,
+    ...(operation === "read" && {
+      prepareArguments: (raw: unknown) => {
+        const input = withoutActivityTitle(raw);
+        return tool.prepareArguments ? tool.prepareArguments(input) : input;
+      },
+    }),
     description: operation === "read"
       ? tool.description + " Continue paging only if the result gives a next offset. A later offset returns an empty page at EOF."
       : tool.description,
@@ -518,10 +521,8 @@ function bindPathTool(
         path: await resolvePath(params.path, operation, signal),
       };
       if (operation === "read") {
-        // Keep presentation metadata on the event only.
-        const { activity_title: _, ...input } = safe as Record<string, unknown>;
         try {
-          return await tool.execute(callId, input, signal, onUpdate);
+          return await tool.execute(callId, safe, signal, onUpdate);
         } catch (error) {
           // Pi reports a past-end page as an exception after the authorized read.
           const eof = error instanceof Error && /^Offset (\d+) is beyond end of file \((\d+) lines total\)$/.exec(error.message);

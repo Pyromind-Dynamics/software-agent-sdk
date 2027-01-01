@@ -16,6 +16,16 @@ import { isRecord } from "./protocol.js";
 
 export type TerminalEnvironmentProvider = (signal?: AbortSignal) => Promise<Record<string, string>>;
 
+export const activityTitleParameter = Type.Optional(Type.String({
+  description: "Describe the purpose in the user's language with a short verb phrase. Omit commands, paths and secrets.",
+}));
+
+export function withoutActivityTitle(raw: unknown) {
+  if (!isRecord(raw) || !("activity_title" in raw)) return raw;
+  const { activity_title: _, ...args } = raw;
+  return args;
+}
+
 interface TerminalExecutionResult {
   exitCode: number | null;
   execution?: TerminalExecutionEvidence;
@@ -103,9 +113,7 @@ export function createTerminalTool(
   const knownSecrets = new Set<string>();
   const properties = {
     ...native.parameters.properties, timeout,
-    activity_title: Type.Optional(Type.String({
-      description: "Describe the purpose in the user's language with a short verb phrase. Omit commands, paths and secrets.",
-    })),
+    activity_title: activityTitleParameter,
   };
   const parameters = Type.Object({ ...properties, mode });
   const terminal: AgentTool<typeof parameters, TerminalToolDetails> = {
@@ -118,10 +126,7 @@ export function createTerminalTool(
       "Run scripts directly to preserve their exit status." + analysisHint,
     parameters: options.interpreterProvider ? parameters : { ...parameters, properties } as typeof parameters,
     prepareArguments(raw: unknown) {
-      if (isRecord(raw) && "activity_title" in raw) {
-        const { activity_title: _, ...args } = raw;
-        raw = args;
-      }
+      raw = withoutActivityTitle(raw);
       // Some providers wrap an SDK tool call a second time. Only flatten a
       // single exact envelope. Schema, routing and approval still run on it.
       if (!options.interpreterProvider || !isRecord(raw) || Object.keys(raw).length !== 2 ||

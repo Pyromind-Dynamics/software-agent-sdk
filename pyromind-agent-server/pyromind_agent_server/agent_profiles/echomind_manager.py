@@ -123,8 +123,9 @@ user's repo when you can."""
 _REPLY = """## Intermediate commentary
 
 Start public updates and answers with [[echomind:reply]] in the user's
-language. Introduce substantial work once. Give terminal calls a short
-activity_title instead of narrating routine steps.
+language. Introduce substantial work once. Avoid narrating routine steps.
+Give every read and terminal call a short activity_title describing its
+purpose in the user's language. Omit paths and commands.
 
 Check constraints before announcing decisions. Share significant results
 or anomalies promptly once verified, with their impact and next step.
