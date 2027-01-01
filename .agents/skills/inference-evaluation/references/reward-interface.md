@@ -27,9 +27,13 @@ cases = [{"gt": a}, {"gt": b}]
 check_rule_reward(reward, [a, a], cases)
 ```
 
-如果训练脚本只定义了接收 `ground_truth` 的批量函数，需显式提供独立的逐条评分函数 `score_case(case, text)`。它应使用已核验的评分逻辑，直接比较 `case["gt"]` 和回答，不能调用待测的批量入口。用下面的调用替换上例最后一行。
+如果训练脚本只定义了接收 `ground_truth` 的批量函数，需显式提供独立的逐条评分函数 `score_case(case, text)`。它应使用已核验的评分逻辑，直接比较 `case["gt"]` 和回答，不能调用待测的批量入口。用下面的示例验证实际的批量入口。
 
 ```python
+from pyromind_common.platform.rule_reward import check_rule_reward
+
+a, b = first_row["gt"], second_row["gt"]
+cases = [{"gt": a}, {"gt": b}]
 check_rule_reward(business_reward, [a, a], cases, score_case=score_case)
 ```
 
