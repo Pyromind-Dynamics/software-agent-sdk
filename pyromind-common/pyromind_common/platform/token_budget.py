@@ -302,7 +302,11 @@ def plan_token_budget(
     processor_timeout: float = 90,
     _init_batch: InitImageBatch | None = None,
 ) -> dict[str, Any]:
-    """Size a new configuration only. Dataset limits are row counts (0 = all)."""
+    """Size a new configuration only. Dataset limits are row counts (0 = all).
+
+    Set reserve to the positive completion token budget for GRPO, Init or Eval
+    (for example, reserve=1024 for max_completion_length=1024). Use 0 for SFT.
+    """
     # Planning tools also receive lowercase method names from the project.
     # Canonicalize before checking reserves or assembling supervised answers.
     stages = {"init": "Init", "eval": "Eval", "sft": "SFT", "grpo": "GRPO"}
@@ -310,7 +314,8 @@ def plan_token_budget(
     if not stage:
         raise ValueError("Expected Init, Eval, SFT or GRPO")
     if type(reserve) is not int or (reserve != 0 if stage == "SFT" else reserve <= 0):
-        raise ValueError("Reserve output tokens for generation only (zero for SFT)")
+        expected = "reserve=0" if stage == "SFT" else "reserve > 0 (completion tokens)"
+        raise ValueError(f"Reserve output tokens: {stage} requires {expected}")
     request = _input_request(stage, model, datasets, fields, instruction, mount)
     if (
         chat_template_kwargs

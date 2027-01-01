@@ -727,7 +727,10 @@ def test_plan_before_configuration_uses_real_inputs_and_preserves_output(
     budget = token_budget.plan_token_budget(**kwargs)
     lower = {**kwargs, "stage": stage.lower()}
     assert token_budget.plan_token_budget(**lower) == budget
-    with pytest.raises(ValueError, match="Reserve output tokens"):
+    requirement = "reserve=0" if stage == "SFT" else "reserve > 0"
+    with pytest.raises(
+        ValueError, match=f"Reserve output tokens: {stage} requires {requirement}"
+    ):
         token_budget.plan_token_budget(**{**lower, "reserve": 1 if not reserve else 0})
     with pytest.raises(ValueError, match="Expected Init"):
         token_budget.plan_token_budget(**{**kwargs, "stage": "unknown"})
