@@ -720,3 +720,53 @@ def test_review_timing_requires_a_matching_workflow_attempt(deferred_plan_case):
             if expected
             else []
         )
+
+
+@pytest.mark.parametrize(
+    "cluster, status, visible",
+    [
+        ("test", "completed", True),
+        ("other", "completed", False),
+        ("test", "submitted", False),
+    ],
+)
+async def test_iteration_review_includes_only_bound_init_elapsed(
+    deferred_plan_case, cluster, status, visible
+):
+    from pyromind_runtime.domain.preparation import PreparationBaseline
+    from pyromind_runtime.domain.snapshot import ExternalTaskState
+
+    case = deferred_plan_case
+    task = ExternalTaskState(
+        task_id="4912",
+        x_cluster=cluster,
+        kind="workflow_run",
+        status="succeeded",
+        submitted_at="2027-01-01T04:00:00Z",
+        updated_at="2027-01-01T04:03:04Z",
+    )
+    init = PreparationBaseline.model_validate(
+        dict(
+            task_id=task.task_id,
+            run_id="init",
+            status=status,
+            cluster=cluster,
+            output_dir="/workspace/init",
+            request=dict(
+                source_path="/workspace/source",
+                dataset_path="/workspace/val.jsonl",
+                dataset_sha256="a" * 64,
+                model_path="/workspace/model",
+                task_prompt="detect",
+                dataset_mapping={},
+            ),
+        )
+    )
+    snap = case.store.load_snapshot().model_copy(update={"external_tasks": (task,)})
+    project = case.project.model_copy(update={"baseline": init})
+    result = ready_plan_continuation(snap, project, review=True)
+    assert result
+    evidence = json.loads(result[1].split("\n", 1)[1])
+    assert ("baseline_timing" in evidence) == visible
+    if visible:
+        assert evidence["baseline_timing"]["submission_to_observation_ms"] == 184000

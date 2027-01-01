@@ -99,6 +99,7 @@ from pyromind_runtime.application.echomind_chat import EchoMindChat
 from pyromind_runtime.application.echomind_notices import (
     DEFERRED_PLAN_PREFIX,
     REPORT_HANDOFF_PREFIX,
+    baseline_timing,
     checkpoint_comparison_metrics,
     checkpoint_quality_notice,
     evaluation_submissions,
@@ -5939,7 +5940,7 @@ class ConversationRuntime:
                             "baseline_run_id": baseline.run_id,
                             "baseline_status": baseline.status,
                             **_init_label_source(baseline.report_reference_field),
-                            **_baseline_timing(
+                            **baseline_timing(
                                 snapshot.external_tasks, baseline.task_id, cluster
                             ),
                             "baseline_dataset_sha256": baseline.request.dataset_sha256,
@@ -22305,30 +22306,4 @@ def _init_label_source(field: str | None) -> JsonObject:
             "Verify unique IDs, full coverage and non-null labels before scoring. "
             "Preserve absolute /workspace/ media paths without prefixing again."
         ),
-    }
-
-
-def _baseline_timing(
-    tasks: tuple[ExternalTaskState, ...], task_id: str, cluster: str
-) -> JsonObject:
-    """Report the observed interval, never label it as inference or GPU time."""
-    matches = [
-        task
-        for task in tasks
-        if task.task_id == task_id
-        and task.x_cluster == cluster
-        and task.kind == "workflow_run"
-    ]
-    if len(matches) != 1 or matches[0].status != "succeeded":
-        return {}
-    task = matches[0]
-    elapsed = task.submission_to_observation_ms()
-    if elapsed is None:
-        return {}
-    return {
-        "baseline_timing": {
-            "submission_to_observation_ms": elapsed,
-            "scope": "Includes scheduling, execution and detection. "
-            "Do not add inference or poll task lists for this duration.",
-        }
     }

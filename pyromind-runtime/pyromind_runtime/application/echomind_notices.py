@@ -14,10 +14,12 @@ from pyromind_runtime.application.native_evaluation_delivery import (
 )
 from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PENDING
 from pyromind_runtime.application.project_observations import init_replay_comparison
+from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.snapshot import (
     ConversationSnapshot,
+    ExternalTaskState,
     TimelineMessage,
 )
 from pyromind_runtime.domain.versions import ArtifactVersion
@@ -375,6 +377,32 @@ def report_handoff_instruction(
     )
 
 
+def baseline_timing(
+    tasks: tuple[ExternalTaskState, ...], task_id: str, cluster: str
+) -> JsonObject:
+    """Report the observed interval, never label it as inference or GPU time."""
+    matches = [
+        task
+        for task in tasks
+        if task.task_id == task_id
+        and task.x_cluster == cluster
+        and task.kind == "workflow_run"
+    ]
+    if len(matches) != 1 or matches[0].status != "succeeded":
+        return {}
+    task = matches[0]
+    elapsed = task.submission_to_observation_ms()
+    if elapsed is None:
+        return {}
+    return {
+        "baseline_timing": {
+            "submission_to_observation_ms": elapsed,
+            "scope": "Includes scheduling, execution and detection. "
+            "Do not add inference or poll task lists for this duration.",
+        }
+    }
+
+
 def _workflow_timings(
     snapshot: ConversationSnapshot, project: ProjectView
 ) -> list[dict]:
@@ -664,6 +692,16 @@ def ready_plan_continuation(
                 "run_id": project.baseline.run_id,
                 "output_dir": project.baseline.output_dir,
             }
+            init = project.baseline
+            if (
+                init.status == "completed"
+                and init.task_id
+                and init.cluster == project.cluster
+                and project.conversation_id == snapshot.conversation_id
+            ):
+                evidence.update(
+                    baseline_timing(snapshot.external_tasks, init.task_id, init.cluster)
+                )
         return task_id, (
             "The active experiment has completed. Review the evidence against "
             "the user's objective and earlier hypotheses. Check original results "

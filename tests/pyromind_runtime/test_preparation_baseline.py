@@ -15,9 +15,9 @@ from pyromind_common.platform.evaluation_jobs import CheckpointEvalWatch
 from pyromind_runtime.application.baseline_reports import build_baseline_document
 from pyromind_runtime.application.conversation_runtime import (
     ConversationRuntime,
-    _baseline_timing,
     _init_label_source,
 )
+from pyromind_runtime.application.echomind_notices import baseline_timing
 from pyromind_runtime.application.plan_execution import plan_executions
 from pyromind_runtime.application.plan_task_update import (
     PlanTaskUpdate,
@@ -2443,10 +2443,10 @@ def test_baseline_timing_is_scoped_and_includes_platform_wait():
         submitted_at="2027-01-01T01:26:55.669892+08:00",
         updated_at="2026-12-31T17:30:04.840647Z",
     )
-    result = _baseline_timing((task,), "4887", "same")
+    result = baseline_timing((task,), "4887", "same")
     timing = result["baseline_timing"]
     assert isinstance(timing, dict) and timing["submission_to_observation_ms"] == 189171
-    assert not _baseline_timing((task, task), "4887", "same")
+    assert not baseline_timing((task, task), "4887", "same")
     for changes in (
         {"task_id": "other"},
         {"status": "running"},
@@ -2456,7 +2456,7 @@ def test_baseline_timing_is_scoped_and_includes_platform_wait():
         {"updated_at": "2026-12-31T17:30:04"},
         {"updated_at": "2026-12-31T16:00:00Z"},
     ):
-        assert not _baseline_timing((task.model_copy(update=changes),), "4887", "same")
+        assert not baseline_timing((task.model_copy(update=changes),), "4887", "same")
 
 
 def test_prediction_only_label_source_is_explicit_without_exposing_labels():
