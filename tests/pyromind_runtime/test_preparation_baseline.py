@@ -2259,6 +2259,7 @@ async def test_signed_init_dispatches_only_verified_evidence(
     evidence = json.loads(data)
     policy = product.preparation_policy()
     assert policy is not None
+    assert "stage_task_kinds is a read-only catalog" in instruction
     assert evidence["stage_task_kinds"] == {
         node.id: [task.id for task in node.tasks] for node in policy.workflow_nodes
     }

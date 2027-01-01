@@ -11,7 +11,7 @@ goal、resources、stages、tasks、edges 和 constraints 放在 plan 对象内�
 
 仅在 `set_preparation_plan` 明确返回 `repair_id` 时，用该值重发包括 `entry_task_id` 在内的本次顶层字段。`plan` 中只传变更的段落，列表整段替换。仅改顶层字段时传 `plan={}`。没有修订标识或标识失效时提交完整计划。
 
-核验回执的 `stage_task_kinds` 是本会话节点目录的简表，键为 stage.kind，值为该阶段的 task.kind 列表。已有简表时直接使用，无需另查目录。缺失或需要了解任务详细约束时，用 read 一次读取[节点目录](../workflow-nodes.json)的 `workflow_nodes` 数组。不要在终端反复枚举字段。
+核验回执的 `stage_task_kinds` 是本会话节点目录的简表，键为 stage.kind，值为该阶段的 task.kind 列表。简表仅供选择合法类型，禁止把 `stage_task_kinds` 字段写入 `set_preparation_plan` 或 `set_iteration_plan`。已有简表时无需另查目录。缺失或需要了解任务详细约束时，用 read 一次读取[节点目录](../workflow-nodes.json)的 `workflow_nodes` 数组。不要在终端反复枚举字段。
 stage.kind 选择节点 id，task.kind 选择该节点的任务 id，task.stage_id 引用 stage.id。任务可省略 completion_conditions。填写时每项必须同时给出非空 kind 和 description，例如 `{"kind":"artifact","description":"已登记全部保存的 checkpoint"}`。
 Dataset 的格式转换、字段映射、清洗或标注均使用 `clean_label`；Train 使用 `train_run`，Eval 结果汇总使用 `analysis`。任务类型校验失败时按目录能力说明修正后重提，类型名不匹配不代表能力缺失。
 从交付物反推每项决定所需的证据。外部资源用 `resource_id`，上游产物在 `tasks[].inputs` 用

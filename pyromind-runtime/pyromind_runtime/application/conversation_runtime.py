@@ -3100,7 +3100,8 @@ class ConversationRuntime:
             else "Verified preparation evidence is available for analysis. "
             "Respect the latest user constraints. Use init_files for predictions, "
             "report and manifest. Preserve the fixed dataset byte-for-byte. "
-            + _BASELINE_HANDOFF
+            "stage_task_kinds is a read-only catalog. Use it to choose kinds, "
+            "never copy it into a preparation or iteration plan. " + _BASELINE_HANDOFF
         )
         if baseline.report_reference_field:
             instruction += (
